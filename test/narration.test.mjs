@@ -1506,3 +1506,86 @@ test('screen-kit narrate CLI and screen-kit run --narration en render muxed-audi
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('buildNarrationTracks and narrateTimeline agree on cwd audio resolution and forced alignment', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-narr-cwd-align-'));
+  try {
+    const audioPath = join(dir, 'step-0.wav');
+    await writeFile(
+      audioPath,
+      encodePcm16Wav(makeSinePcm16Buffer({ duration: 1.5, sampleRate: 24000, amplitude: 0.25 }), {
+        sampleRate: 24000,
+        channels: 1,
+      })
+    );
+
+    const alignRunner = async ({ audioFile }) => {
+      assert.equal(audioFile, audioPath);
+      return {
+        backend: 'mlx-whisper',
+        segments: [
+          {
+            id: 0,
+            start: 0.05,
+            end: 1.4,
+            text: 'click the save button',
+            words: [
+              { word: 'click', start: 0.05, end: 0.35 },
+              { word: 'the', start: 0.35, end: 0.55 },
+              { word: 'save', start: 0.55, end: 0.95 },
+              { word: 'button', start: 0.95, end: 1.4 },
+            ],
+          },
+        ],
+      };
+    };
+
+    const built = await buildNarrationTracks({
+      steps: [
+        {
+          index: 0,
+          label: 'Save',
+          actionDuration: 2.0,
+          narration: 'Click the Save button.',
+          audioFile: 'step-0.wav',
+        },
+      ],
+      cwd: dir,
+      aligner: 'whisper',
+      alignRunner,
+      writeSubtitles: false,
+    });
+
+    const baseTimeline = makeBaseTimeline({ video: join(dir, 'take.mp4'), duration: 2.0 });
+    baseTimeline.steps = [
+      {
+        t: 0,
+        index: 0,
+        label: 'Save',
+        narration: 'Click the Save button.',
+        audioFile: 'step-0.wav',
+      },
+    ];
+
+    const narrated = await narrateTimeline({
+      timeline: baseTimeline,
+      cwd: dir,
+      padVideo: false,
+      writeSubtitles: false,
+      writeTimeline: false,
+      aligner: 'whisper',
+      alignRunner,
+    });
+
+    assert.equal(built.aligner, 'whisper');
+    assert.equal(narrated.aligner, 'whisper');
+    assert.equal(built.segments[0].src, audioPath);
+    assert.equal(narrated.segments[0].src, audioPath);
+    assert.deepEqual(built.captionTracks, narrated.captionTracks);
+    assert.deepEqual(built.subtitles.en.cues[0].words, narrated.subtitles.en.cues[0].words);
+    assert.equal(built.subtitles.en.cues[0].words[0].start, Number((DEFAULT_STEP_LEAD_IN + 0.05).toFixed(4)));
+    assert.equal(built.subtitles.en.cues[0].words[3].end, Number((DEFAULT_STEP_LEAD_IN + 1.4).toFixed(4)));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

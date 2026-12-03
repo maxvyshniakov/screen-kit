@@ -1,6 +1,6 @@
-export const GOOGLE_GENAI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+import { isNonEmptyString } from './values.mjs';
 
-const isNonEmptyString = (value) => typeof value === 'string' && value.trim().length > 0;
+export const GOOGLE_GENAI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 
 function toAbortError(signal) {
   if (signal?.reason instanceof Error) return signal.reason;

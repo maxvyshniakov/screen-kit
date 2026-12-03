@@ -14,9 +14,14 @@ import {
 } from './internal/fs-paths.mjs';
 import {
   postGoogleGenAiJson,
-  resolveGoogleApiKey,
   stripJsonCodeFence,
 } from './internal/google-genai.mjs';
+import {
+  isFiniteNumber,
+  isNonEmptyString,
+  isObject,
+  round,
+} from './internal/values.mjs';
 import {
   DEFAULT_LOUDNESS_BOUNDS,
   buildColorEncodeArgs,
@@ -72,16 +77,6 @@ export const NETFLIX_CAPTION_RULES = Object.freeze({
 });
 
 const EPS = 1e-6;
-const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
-const isNonEmptyString = (value) => typeof value === 'string' && value.trim().length > 0;
-
-function round(value, digits = 4) {
-  if (!Number.isFinite(value)) return value;
-  const factor = 10 ** digits;
-  const result = Math.round(value * factor) / factor;
-  return Object.is(result, -0) ? 0 : result;
-}
 
 const BCP47_DEFAULTS = {
   en: 'en-US',
@@ -522,7 +517,8 @@ export async function synthesizeSpeech(options = {}) {
 
 /**
  * Compute step duration enforcing `max(actionDuration, leadIn + speechDuration + leadOut)`
- * per `docs/SPEC.md` (default lead-in `0.2 s`, lead-out `0.4 s`).
+ * per `docs/SPEC.md` (default `max(action, 0.12 + speech + 0.22)` using
+ * `DEFAULT_STEP_LEAD_IN` / `DEFAULT_STEP_LEAD_OUT`).
  * When `speechDuration` is 0 (silent step), returns `actionDuration`.
  */
 export function computeStepDuration({
@@ -1228,16 +1224,6 @@ export async function alignWithGemini({
   if (typeof text !== 'string') {
     throw Error('alignWithGemini requires text to be a string');
   }
-  const resolvedKey = resolveGoogleApiKey({
-    apiKey,
-    env,
-    label: 'Gemini audio alignment',
-    missingKeyMessage:
-      'Gemini audio alignment requires API credentials: set GEMINI_API_KEY (or GOOGLE_API_KEY), pass apiKey explicitly, or use aligner="whisper" or "proportional".',
-  });
-  if (typeof fetchImpl !== 'function') {
-    throw Error('fetch is not available for Gemini audio alignment');
-  }
 
   const tokens = text.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) {
@@ -1295,11 +1281,13 @@ export async function alignWithGemini({
         temperature: 0,
       },
     },
-    apiKey: resolvedKey,
+    apiKey,
     env,
     fetchImpl,
     signal,
     label: 'Gemini audio alignment',
+    missingKeyMessage:
+      'Gemini audio alignment requires API credentials: set GEMINI_API_KEY (or GOOGLE_API_KEY), pass apiKey explicitly, or use aligner="whisper" or "proportional".',
   });
   const rawText = (data?.candidates?.[0]?.content?.parts ?? [])
     .map((p) => p?.text ?? '')
@@ -1841,7 +1829,13 @@ export async function buildNarrationTracks({
   languages,
   provider = 'gemini',
   providerOptions = {},
+  providerOverrides = {},
+  aligner = 'proportional',
+  alignerOptions = {},
+  cwd,
   outDir,
+  audioOutDir,
+  timelineTargetDir,
   leadIn = DEFAULT_STEP_LEAD_IN,
   leadOut = DEFAULT_STEP_LEAD_OUT,
   captionRules = {},
@@ -1849,16 +1843,32 @@ export async function buildNarrationTracks({
   writeSubtitles = true,
   burnInCaptions = true,
   volume = 1,
+  apiKey,
+  fetchImpl,
+  alignRunner,
+  whisperExecutable,
+  whisperModel,
+  geminiModel,
+  enforceCaptionWindow = false,
+  retimeSteps = false,
+  env = process.env,
+  signal,
 } = {}) {
   if (!Array.isArray(steps) || steps.length === 0) {
     throw Error('buildNarrationTracks requires a non-empty steps array');
   }
+  if (!WORD_ALIGNERS.includes(aligner)) {
+    throw Error(`Unsupported word aligner: ${String(aligner)} (expected one of ${WORD_ALIGNERS.join(', ')})`);
+  }
 
+  const workingCwd = cwd ? resolve(cwd) : process.cwd();
   const targetLanguages = Array.isArray(languages) && languages.length > 0
     ? [...new Set(languages.map((l) => String(l).trim()).filter(Boolean))]
     : [String(language).trim()];
   const primaryLanguage = targetLanguages[0];
-  const resolvedOutDir = outDir ? resolve(outDir) : null;
+  const resolvedOutDir = outDir ? resolve(workingCwd, outDir) : null;
+  const resolvedAudioBaseDir = audioOutDir ? resolve(workingCwd, audioOutDir) : resolvedOutDir;
+  const resolvedTimelineTargetDir = timelineTargetDir ? resolve(workingCwd, timelineTargetDir) : null;
   if (resolvedOutDir) {
     await mkdir(resolvedOutDir, { recursive: true });
   }
@@ -1871,6 +1881,7 @@ export async function buildNarrationTracks({
   // 1. Synthesize or inspect audio per step per language first so step timing covers speech
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
+    const stepIndex = Number.isInteger(step.index) ? step.index : i;
     for (const lang of targetLanguages) {
       const text = resolveStepTextForLanguage(step, lang, primaryLanguage);
       const existingAudio = resolveStepAudioForLanguage(step, lang, primaryLanguage);
@@ -1882,10 +1893,10 @@ export async function buildNarrationTracks({
       }
 
       if (existingAudio) {
-        const audioPath = resolve(existingAudio);
+        const audioPath = resolve(workingCwd, existingAudio);
         const probed = await probeAudio(audioPath);
         if (!probed.hasAudio || !(probed.duration > 0)) {
-          throw Error(`Step ${i} (${lang}) audio file has no valid audio stream: ${audioPath}`);
+          throw Error(`Step ${stepIndex} (${lang}) audio file has no valid audio stream: ${audioPath}`);
         }
         perLanguageStepData.get(lang).push({
           text,
@@ -1895,9 +1906,9 @@ export async function buildNarrationTracks({
         });
       } else {
         const langSlug = lang.toLowerCase().replace(/[^a-z0-9-]+/g, '-');
-        const stepSlug = String(i).padStart(3, '0');
-        const audioOutputFile = resolvedOutDir
-          ? join(resolvedOutDir, 'audio', `${langSlug}-step-${stepSlug}.wav`)
+        const stepSlug = String(stepIndex).padStart(3, '0');
+        const audioOutputFile = resolvedAudioBaseDir
+          ? join(resolvedAudioBaseDir, 'audio', `${langSlug}-step-${stepSlug}.wav`)
           : undefined;
 
         const langProviderOpts = isObject(providerOptions[lang])
@@ -1906,10 +1917,15 @@ export async function buildNarrationTracks({
 
         const synth = await synthesizeSpeech({
           ...langProviderOpts,
+          ...providerOverrides,
           provider,
           text,
           language: lang,
           outputFile: audioOutputFile,
+          ...(apiKey ? { apiKey } : {}),
+          ...(fetchImpl ? { fetchImpl } : {}),
+          env,
+          signal,
         });
 
         perLanguageStepData.get(lang).push({
@@ -1923,10 +1939,20 @@ export async function buildNarrationTracks({
   }
 
   // 2. Schedule step windows using `computeStepDuration`
+  const minCueDuration = captionRules.minDuration ?? NETFLIX_CAPTION_RULES.minDuration;
+  const maxCpsRule = captionRules.maxCps ?? NETFLIX_CAPTION_RULES.maxCps;
+  const maxLinesRule = captionRules.maxLines ?? NETFLIX_CAPTION_RULES.maxLines;
+  const maxCharsRule = captionRules.maxCharsPerLine ?? NETFLIX_CAPTION_RULES.maxCharsPerLine;
+  const minGapRule = captionRules.minGap ?? NETFLIX_CAPTION_RULES.minGap;
+
   const scheduledSteps = [];
   let cursor = 0;
+  let cumulativeShift = 0;
+
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
+    const stepIndex = Number.isInteger(step.index) ? step.index : i;
+    const label = isNonEmptyString(step.label) ? step.label.trim() : `step-${stepIndex}`;
     const actionDuration = isFiniteNumber(step.actionDuration)
       ? step.actionDuration
       : isFiniteNumber(step.duration)
@@ -1936,29 +1962,91 @@ export async function buildNarrationTracks({
       0,
       ...targetLanguages.map((lang) => perLanguageStepData.get(lang)[i].speechDuration)
     );
-    const stepStart = isFiniteNumber(step.start)
-      ? step.start
-      : isFiniteNumber(step.t)
-        ? step.t
-        : cursor;
-    const stepDuration = computeStepDuration({
+
+    let maxRequiredReadingSec = 0;
+    if (enforceCaptionWindow) {
+      for (const lang of targetLanguages) {
+        const item = perLanguageStepData.get(lang)[i];
+        if (item.text && item.speechDuration > 0) {
+          const charLen = item.text.trim().replace(/\s+/g, ' ').length;
+          const approxCueCapacity = Math.max(20, Math.floor(maxLinesRule * maxCharsRule * 0.7));
+          const estCues = Math.max(1, Math.ceil(charLen / approxCueCapacity));
+          const safeCps = Math.max(1, maxCpsRule - 0.5);
+          const reqSec = Math.max(
+            minCueDuration,
+            charLen / safeCps + (estCues - 1) * (minGapRule + 0.05)
+          );
+          if (reqSec > maxRequiredReadingSec) maxRequiredReadingSec = reqSec;
+        }
+      }
+    }
+
+    const baseStepDuration = computeStepDuration({
       actionDuration,
       speechDuration: maxSpeechDuration,
       leadIn,
       leadOut,
     });
-    const stepEnd = round(stepStart + stepDuration, 4);
-    scheduledSteps.push({
-      index: Number.isInteger(step.index) ? step.index : i,
-      label: isNonEmptyString(step.label) ? step.label.trim() : `step-${i}`,
-      t: round(stepStart, 4),
-      start: round(stepStart, 4),
-      end: stepEnd,
-      actionDuration: round(actionDuration, 4),
-      speechDuration: round(maxSpeechDuration, 4),
-      duration: stepDuration,
-    });
-    cursor = Math.max(cursor, stepEnd);
+    const minCaptionStepWindow = maxRequiredReadingSec > 0
+      ? round(leadIn + maxRequiredReadingSec + 0.05, 4)
+      : 0;
+    const stepDuration = round(Math.max(baseStepDuration, minCaptionStepWindow), 4);
+
+    if (retimeSteps) {
+      const origStart = isFiniteNumber(step.origStart)
+        ? step.origStart
+        : isFiniteNumber(step.start)
+          ? step.start
+          : isFiniteNumber(step.t)
+            ? step.t
+            : cursor;
+      const origEnd = isFiniteNumber(step.origEnd)
+        ? step.origEnd
+        : round(origStart + actionDuration, 4);
+      const padDuration = round(Math.max(0, stepDuration - actionDuration), 4);
+      const shiftBefore = round(cumulativeShift, 4);
+      const shiftAfter = round(cumulativeShift + padDuration, 4);
+      const newStart = round(origStart + shiftBefore, 4);
+      const newEnd = round(newStart + stepDuration, 4);
+
+      scheduledSteps.push({
+        index: stepIndex,
+        label,
+        ...(step.narration !== undefined ? { narration: structuredClone(step.narration) } : {}),
+        origStart: round(origStart, 4),
+        origEnd: round(origEnd, 4),
+        shiftBefore,
+        shiftAfter,
+        padDuration,
+        t: newStart,
+        start: newStart,
+        end: newEnd,
+        actionDuration: round(actionDuration, 4),
+        speechDuration: round(maxSpeechDuration, 4),
+        duration: stepDuration,
+      });
+
+      cumulativeShift = shiftAfter;
+      cursor = Math.max(cursor, newEnd);
+    } else {
+      const stepStart = isFiniteNumber(step.start)
+        ? step.start
+        : isFiniteNumber(step.t)
+          ? step.t
+          : cursor;
+      const stepEnd = round(stepStart + stepDuration, 4);
+      scheduledSteps.push({
+        index: stepIndex,
+        label,
+        t: round(stepStart, 4),
+        start: round(stepStart, 4),
+        end: stepEnd,
+        actionDuration: round(actionDuration, 4),
+        speechDuration: round(maxSpeechDuration, 4),
+        duration: stepDuration,
+      });
+      cursor = Math.max(cursor, stepEnd);
+    }
   }
 
   // 3. Build audio tracks, word alignments, Netflix cues, and SRT/VTT files per language
@@ -1966,12 +2054,14 @@ export async function buildNarrationTracks({
   const captionTracks = [];
   const subtitles = {};
   const segments = [];
+  const usedAligners = new Set();
+  const effectiveAlignRunner = alignerOptions.runner ?? alignRunner;
 
   for (const lang of targetLanguages) {
     const langCues = [];
     const langSteps = perLanguageStepData.get(lang);
 
-    for (let i = 0; i < steps.length; i += 1) {
+    for (let i = 0; i < scheduledSteps.length; i += 1) {
       const sched = scheduledSteps[i];
       const info = langSteps[i];
       if (!info.text && !info.audioFile) continue;
@@ -1980,10 +2070,13 @@ export async function buildNarrationTracks({
       const speechEnd = round(speechStart + info.speechDuration, 4);
 
       if (info.audioFile) {
+        const srcRef = resolvedTimelineTargetDir
+          ? rebaseMediaRef(info.audioFile, workingCwd, resolvedTimelineTargetDir)
+          : info.audioFile;
         audioTracks.push({
           id: `narration-${lang}-${String(sched.index).padStart(3, '0')}`,
           kind: 'narration',
-          src: info.audioFile,
+          src: srcRef,
           start: speechStart,
           volume,
           language: lang,
@@ -2003,12 +2096,50 @@ export async function buildNarrationTracks({
       });
 
       if (info.text && info.speechDuration > 0) {
-        const alignedWords = alignWords({
-          text: info.text,
-          duration: info.speechDuration,
-          startOffset: speechStart,
-          wordTimings: info.wordTimings,
-        });
+        let alignedWords;
+        if (Array.isArray(info.wordTimings) && info.wordTimings.length > 0) {
+          alignedWords = alignWords({
+            text: info.text,
+            duration: info.speechDuration,
+            startOffset: speechStart,
+            wordTimings: info.wordTimings,
+          });
+          usedAligners.add('explicit');
+        } else if (aligner === 'proportional') {
+          alignedWords = alignWords({
+            text: info.text,
+            duration: info.speechDuration,
+            startOffset: speechStart,
+          });
+          usedAligners.add('proportional');
+        } else {
+          const alignment = await alignAudioWords({
+            ...alignerOptions,
+            audioFile: info.audioFile,
+            text: info.text,
+            duration: info.speechDuration,
+            startOffset: speechStart,
+            aligner,
+            provider,
+            allowCloudAuto: provider !== 'kokoro',
+            language: lang,
+            ...(apiKey ? { apiKey } : {}),
+            ...(fetchImpl ? { fetchImpl } : {}),
+            ...(effectiveAlignRunner ? { runner: effectiveAlignRunner } : {}),
+            ...(whisperExecutable !== undefined ? { executable: whisperExecutable } : {}),
+            ...(geminiModel ? { geminiModel } : {}),
+            ...(aligner === 'gemini' && geminiModel
+              ? { model: geminiModel }
+              : whisperModel
+                ? { model: whisperModel }
+                : {}),
+            env,
+            signal,
+          });
+          alignedWords = alignment.words;
+          usedAligners.add(alignment.aligner);
+        }
+
         const stepCues = formatNetflixCues({
           words: alignedWords,
           stepEnd: sched.end,
@@ -2086,10 +2217,16 @@ export async function buildNarrationTracks({
     assertValidTimeline(updatedTimeline);
   }
 
+  const alignersUsed = [...usedAligners];
+  const effectiveAligner = alignersUsed.length === 1 ? alignersUsed[0] : (alignersUsed[0] ?? aligner);
+
   return {
     provider,
+    aligner: effectiveAligner,
+    alignersUsed,
     languages: targetLanguages,
     totalDuration: round(cursor, 4),
+    ...(retimeSteps ? { totalExtraPad: round(cumulativeShift, 4) } : {}),
     steps: scheduledSteps,
     segments,
     audioTracks,
@@ -2455,7 +2592,7 @@ function retimeEventTrackWithHolds(eventTrack, scheduledSteps, origCursor, video
  * End-to-end timeline narration pipeline:
  * 1. Loads `timeline.json` (and optional `event-track.json` / `recipe`)
  * 2. Synthesizes per-step WAVs via Gemini TTS (`x-goog-api-key`) or Kokoro offline fallback
- * 3. Computes step durations via `computeStepDuration` (`max(action, 0.2 + speech + 0.4)`) and pads
+ * 3. Computes step durations via `computeStepDuration` (`max(action, 0.12 + speech + 0.22)`) and pads
  *    take video + retimes timeline overlays/camera cleanly when speech exceeds action duration
  * 4. Aligns words (`whisper` / `gemini` / `proportional` / `auto`), formats Netflix SRT/VTT files,
  *    populates `timeline.audio.tracks` and `timeline.overlays.captions.tracks`, and writes `timeline.json`.
@@ -2705,279 +2842,68 @@ export async function narrateTimeline({
   const effectiveAlignRunner =
     alignerOptions.runner ?? alignRunner ?? (aligner === 'whisper' ? runner : undefined);
 
-  // 1. Synthesize or probe per-step audio for each requested language
-  const perLanguageStepData = new Map();
-  for (const lang of targetLanguages) {
-    perLanguageStepData.set(lang, []);
-  }
-
-  const audioStagingBaseDir = resolvedOutDir ?? timelineSourceDir;
-
-  for (let i = 0; i < rawStepEntries.length; i += 1) {
-    const step = rawStepEntries[i];
-    for (const lang of targetLanguages) {
-      const text = resolveStepTextForLanguage(step, lang, primaryLanguage);
-      const existingAudio = resolveStepAudioForLanguage(step, lang, primaryLanguage);
-      const explicitTimings = resolveStepWordTimings(step, lang, primaryLanguage);
-
-      if (!text && !existingAudio) {
-        perLanguageStepData.get(lang).push({
-          text: '',
-          audioFile: null,
-          speechDuration: 0,
-          wordTimings: null,
-        });
-        continue;
-      }
-
-      if (existingAudio) {
-        const audioPath = resolve(workingCwd, existingAudio);
-        const probed = await probeAudio(audioPath);
-        if (!probed.hasAudio || !(probed.duration > 0)) {
-          throw Error(`Step ${step.index} (${lang}) audio file has no valid audio stream: ${audioPath}`);
-        }
-        perLanguageStepData.get(lang).push({
-          text,
-          audioFile: audioPath,
-          speechDuration: probed.duration,
-          wordTimings: explicitTimings,
-        });
-      } else {
-        const langSlug = lang.toLowerCase().replace(/[^a-z0-9-]+/g, '-');
-        const stepSlug = String(step.index).padStart(3, '0');
-        const audioOutputFile = join(audioStagingBaseDir, 'audio', `${langSlug}-step-${stepSlug}.wav`);
-        const langOpts = isObject(providerOptions[lang])
-          ? { ...providerOptions, ...providerOptions[lang] }
-          : providerOptions;
-
-        const synth = await synthesizeSpeech({
-          ...langOpts,
-          provider,
-          text,
-          language: lang,
-          outputFile: audioOutputFile,
-          ...(effectiveTtsModel ? { model: effectiveTtsModel } : {}),
-          ...(effectiveVoice ? { voice: effectiveVoice } : {}),
-          ...(effectiveStyle !== undefined ? { style: effectiveStyle } : {}),
-          ...(tone ? { tone } : {}),
-          ...(pacing ? { pacing } : {}),
-          ...(instructions ? { instructions } : {}),
-          ...(effectiveSpeed !== undefined ? { speed: effectiveSpeed } : {}),
-          ...(apiKey ? { apiKey } : {}),
-          ...(fetchImpl ? { fetchImpl } : {}),
-          ...(effectiveTtsRunner ? { runner: effectiveTtsRunner } : {}),
-          env,
-          signal,
-        });
-
-        perLanguageStepData.get(lang).push({
-          text,
-          audioFile: synth.file,
-          speechDuration: synth.duration,
-          wordTimings: explicitTimings ?? synth.wordTimings ?? null,
-        });
-      }
-    }
-  }
-
-  // 2. Compute step durations (`max(actionDuration, leadIn + speechDuration + leadOut)`) & cumulative shifts
-  const minCueDuration = captionRules.minDuration ?? NETFLIX_CAPTION_RULES.minDuration;
-  const maxCpsRule = captionRules.maxCps ?? NETFLIX_CAPTION_RULES.maxCps;
-  const maxLinesRule = captionRules.maxLines ?? NETFLIX_CAPTION_RULES.maxLines;
-  const maxCharsRule = captionRules.maxCharsPerLine ?? NETFLIX_CAPTION_RULES.maxCharsPerLine;
-  const minGapRule = captionRules.minGap ?? NETFLIX_CAPTION_RULES.minGap;
-  const scheduledSteps = [];
-  let cumulativeShift = 0;
-
-  for (let i = 0; i < rawStepEntries.length; i += 1) {
-    const rawStep = rawStepEntries[i];
+  // 1-3. Delegate per-step synthesis, scheduling, alignment, and caption formatting to buildNarrationTracks
+  const preparedSteps = rawStepEntries.map((rawStep, i) => {
     const origStart = Math.max(0, Math.min(origDuration, rawStep.t));
     const origEnd = i + 1 < rawStepEntries.length
       ? Math.max(origStart, Math.min(origDuration, rawStepEntries[i + 1].t))
       : Math.max(origStart, origDuration);
-    const actionDuration = round(Math.max(0, origEnd - origStart), 4);
-    const maxSpeechDuration = Math.max(
-      0,
-      ...targetLanguages.map((lang) => perLanguageStepData.get(lang)[i].speechDuration)
-    );
-    let maxRequiredReadingSec = 0;
-    for (const lang of targetLanguages) {
-      const item = perLanguageStepData.get(lang)[i];
-      if (item.text && item.speechDuration > 0) {
-        const charLen = item.text.trim().replace(/\s+/g, ' ').length;
-        const approxCueCapacity = Math.max(20, Math.floor(maxLinesRule * maxCharsRule * 0.7));
-        const estCues = Math.max(1, Math.ceil(charLen / approxCueCapacity));
-        const safeCps = Math.max(1, maxCpsRule - 0.5);
-        const reqSec = Math.max(
-          minCueDuration,
-          charLen / safeCps + (estCues - 1) * (minGapRule + 0.05)
-        );
-        if (reqSec > maxRequiredReadingSec) maxRequiredReadingSec = reqSec;
-      }
-    }
-
-    const baseStepDuration = computeStepDuration({
-      actionDuration,
-      speechDuration: maxSpeechDuration,
-      leadIn,
-      leadOut,
-    });
-    const minCaptionStepWindow = maxRequiredReadingSec > 0
-      ? round(leadIn + maxRequiredReadingSec + 0.05, 4)
-      : 0;
-    const stepDuration = round(Math.max(baseStepDuration, minCaptionStepWindow), 4);
-    const padDuration = round(Math.max(0, stepDuration - actionDuration), 4);
-    const shiftBefore = round(cumulativeShift, 4);
-    const shiftAfter = round(cumulativeShift + padDuration, 4);
-    const newStart = round(origStart + shiftBefore, 4);
-    const newEnd = round(newStart + stepDuration, 4);
-
-    scheduledSteps.push({
-      index: rawStep.index,
-      label: rawStep.label,
-      ...(rawStep.narration !== undefined ? { narration: structuredClone(rawStep.narration) } : {}),
-      origStart: round(origStart, 4),
-      origEnd: round(origEnd, 4),
-      shiftBefore,
-      shiftAfter,
-      padDuration,
-      t: newStart,
-      start: newStart,
-      end: newEnd,
-      actionDuration,
-      speechDuration: round(maxSpeechDuration, 4),
-      duration: stepDuration,
-    });
-
-    cumulativeShift = shiftAfter;
-  }
-
-  const totalExtraPad = round(cumulativeShift, 4);
-  let finalDuration = round(origDuration + totalExtraPad, 4);
-
-  // 3. Word alignment + Netflix caption cue generation + SRT/VTT files
-  const timelineTargetDir = resolvedTimelineOut ? dirname(resolvedTimelineOut) : resolvedOutDir;
-  const rawAudioTracks = [];
-  const captionTracks = [];
-  const subtitles = {};
-  const segments = [];
-  const usedAligners = new Set();
-
-  for (const lang of targetLanguages) {
-    const langCues = [];
-    const langSteps = perLanguageStepData.get(lang);
-
-    for (let i = 0; i < scheduledSteps.length; i += 1) {
-      const sched = scheduledSteps[i];
-      const info = langSteps[i];
-      if (!info.text && !info.audioFile) continue;
-
-      const speechStart = round(sched.start + leadIn, 4);
-      const speechEnd = round(speechStart + info.speechDuration, 4);
-
-      if (info.audioFile) {
-        const srcRef = timelineTargetDir
-          ? rebaseMediaRef(info.audioFile, workingCwd, timelineTargetDir)
-          : info.audioFile;
-        rawAudioTracks.push({
-          id: `narration-${lang}-${String(sched.index).padStart(3, '0')}`,
-          kind: 'narration',
-          src: srcRef,
-          absSrc: info.audioFile,
-          start: speechStart,
-          volume,
-          language: lang,
-          stepIndex: sched.index,
-          duration: info.speechDuration,
-        });
-      }
-
-      segments.push({
-        language: lang,
-        stepIndex: sched.index,
-        label: sched.label,
-        start: speechStart,
-        end: speechEnd,
-        duration: info.speechDuration,
-        src: info.audioFile,
-      });
-
-      if (info.text && info.speechDuration > 0) {
-        let alignedWords;
-        if (Array.isArray(info.wordTimings) && info.wordTimings.length > 0) {
-          alignedWords = alignWords({
-            text: info.text,
-            duration: info.speechDuration,
-            startOffset: speechStart,
-            wordTimings: info.wordTimings,
-          });
-          usedAligners.add('explicit');
-        } else {
-          const alignment = await alignAudioWords({
-            ...alignerOptions,
-            audioFile: info.audioFile,
-            text: info.text,
-            duration: info.speechDuration,
-            startOffset: speechStart,
-            aligner,
-            provider,
-            allowCloudAuto: provider !== 'kokoro',
-            language: lang,
-            ...(apiKey ? { apiKey } : {}),
-            ...(fetchImpl ? { fetchImpl } : {}),
-            ...(effectiveAlignRunner ? { runner: effectiveAlignRunner } : {}),
-            ...(whisperExecutable !== undefined ? { executable: whisperExecutable } : {}),
-            ...(geminiModel ? { geminiModel } : {}),
-            ...(aligner === 'gemini' && geminiModel
-              ? { model: geminiModel }
-              : whisperModel
-                ? { model: whisperModel }
-                : {}),
-            env,
-            signal,
-          });
-          alignedWords = alignment.words;
-          usedAligners.add(alignment.aligner);
-        }
-
-        const stepCues = formatNetflixCues({
-          words: alignedWords,
-          stepEnd: sched.end,
-          ...captionRules,
-        });
-        for (const cue of stepCues) {
-          langCues.push({ ...cue, stepIndex: sched.index });
-        }
-      }
-    }
-
-    const srt = formatSrt(langCues);
-    const vtt = formatVtt(langCues);
-    let srtFile = null;
-    let vttFile = null;
-
-    if (resolvedOutDir && writeSubtitles) {
-      const langSlug = lang.toLowerCase().replace(/[^a-z0-9-]+/g, '-');
-      srtFile = join(resolvedOutDir, `captions-${langSlug}.srt`);
-      vttFile = join(resolvedOutDir, `captions-${langSlug}.vtt`);
-      await writeFile(srtFile, srt, 'utf8');
-      await writeFile(vttFile, vtt, 'utf8');
-    }
-
-    subtitles[lang] = {
-      language: lang,
-      cues: langCues,
-      srt,
-      vtt,
-      ...(srtFile ? { srtFile } : {}),
-      ...(vttFile ? { vttFile } : {}),
+    return {
+      ...rawStep,
+      origStart,
+      origEnd,
+      actionDuration: round(Math.max(0, origEnd - origStart), 4),
     };
+  });
 
-    captionTracks.push({
-      language: lang,
-      cues: langCues.map(({ start, end, text }) => ({ start, end, text })),
-    });
-  }
+  const timelineTargetDir = resolvedTimelineOut ? dirname(resolvedTimelineOut) : resolvedOutDir;
+  const builtTracks = await buildNarrationTracks({
+    steps: preparedSteps,
+    languages: targetLanguages,
+    provider,
+    providerOptions,
+    providerOverrides: {
+      ...(effectiveTtsModel ? { model: effectiveTtsModel } : {}),
+      ...(effectiveVoice ? { voice: effectiveVoice } : {}),
+      ...(effectiveStyle !== undefined ? { style: effectiveStyle } : {}),
+      ...(tone ? { tone } : {}),
+      ...(pacing ? { pacing } : {}),
+      ...(instructions ? { instructions } : {}),
+      ...(effectiveSpeed !== undefined ? { speed: effectiveSpeed } : {}),
+      ...(effectiveTtsRunner ? { runner: effectiveTtsRunner } : {}),
+    },
+    aligner,
+    alignerOptions,
+    cwd: workingCwd,
+    outDir: resolvedOutDir,
+    audioOutDir: resolvedOutDir ?? timelineSourceDir,
+    timelineTargetDir,
+    leadIn,
+    leadOut,
+    captionRules,
+    writeSubtitles,
+    volume,
+    apiKey,
+    fetchImpl,
+    alignRunner: effectiveAlignRunner,
+    whisperExecutable,
+    whisperModel,
+    geminiModel,
+    enforceCaptionWindow: true,
+    retimeSteps: true,
+    env,
+    signal,
+  });
+
+  const scheduledSteps = builtTracks.steps;
+  const totalExtraPad = builtTracks.totalExtraPad ?? 0;
+  let finalDuration = round(origDuration + totalExtraPad, 4);
+  const rawAudioTracks = builtTracks.audioTracks;
+  const captionTracks = builtTracks.captionTracks;
+  const subtitles = builtTracks.subtitles;
+  const segments = builtTracks.segments;
+  const resolvedAlignerList = builtTracks.alignersUsed;
+  const effectiveAligner = builtTracks.aligner;
 
   // 4. Pad source take video if step speech windows extended timeline duration
   const updatedTimeline = structuredClone(baseTimeline);
@@ -3138,9 +3064,7 @@ export async function narrateTimeline({
     ...(s.narration !== undefined ? { narration: structuredClone(s.narration) } : {}),
   }));
 
-  const primaryAudioTracks = rawAudioTracks
-    .filter((t) => t.language === primaryLanguage)
-    .map(({ absSrc: _abs, ...track }) => track);
+  const primaryAudioTracks = rawAudioTracks.filter((t) => t.language === primaryLanguage);
   const nonNarrationTracks = (baseTimeline.audio?.tracks ?? [])
     .filter((track) => track.kind !== 'narration')
     .map((track) => ({
@@ -3166,9 +3090,6 @@ export async function narrateTimeline({
   if (resolvedTimelineOut && writeTimeline) {
     await writeFileAtomic(resolvedTimelineOut, `${JSON.stringify(updatedTimeline, null, 2)}\n`, 'utf8');
   }
-
-  const resolvedAlignerList = [...usedAligners];
-  const effectiveAligner = resolvedAlignerList.length === 1 ? resolvedAlignerList[0] : (resolvedAlignerList[0] ?? aligner);
 
   return {
     ok: true,
@@ -3545,7 +3466,9 @@ export async function reviewNarration({
   const isSfxOnlyTimeline =
     timelineTracks.length > 0 &&
     timelineTracks.every((t) => t?.kind === 'sfx') &&
-    !timelineTracks.some((t) => t?.kind === 'narration' || t?.kind === 'music');
+    !timelineTracks.some(
+      (t) => t?.kind === 'narration' || t?.kind === 'music' || t?.kind === 'master'
+    );
 
   const loudnessMeasurements = [];
   const loudnessIssues = [];
@@ -3680,6 +3603,25 @@ export async function reviewNarration({
   if (effectiveSegments.length === 0 && Array.isArray(timeline?.audio?.tracks) && timeline.audio.tracks.length > 0) {
     const derived = [];
     for (const track of timeline.audio.tracks) {
+      if (track.kind === 'master' && Array.isArray(track.narrationSegments)) {
+        for (const seg of track.narrationSegments) {
+          if (!isObject(seg) || !isFiniteNumber(seg.start)) continue;
+          const segDuration = isFiniteNumber(seg.duration)
+            ? seg.duration
+            : isFiniteNumber(seg.end)
+              ? round(Math.max(0, seg.end - seg.start), 4)
+              : null;
+          if (segDuration !== null) {
+            derived.push({
+              ...(Number.isInteger(seg.stepIndex) ? { stepIndex: seg.stepIndex } : {}),
+              start: seg.start,
+              end: isFiniteNumber(seg.end) ? seg.end : round(seg.start + segDuration, 4),
+              duration: segDuration,
+            });
+          }
+        }
+        continue;
+      }
       if (track.kind !== 'narration') continue;
       let segDuration = isFiniteNumber(track.duration) ? track.duration : null;
       if (segDuration === null && track.src && !/^(?:https?:|data:|blob:)/i.test(track.src)) {

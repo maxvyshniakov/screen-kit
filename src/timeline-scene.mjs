@@ -311,19 +311,6 @@ export function computeStageBackground(background, mapAsset) {
       if (background.type === 'solid' && hit.color === (background.color ?? '#0f172a')) {
         return hit.value;
       }
-      if (
-        background.type === 'gradient' &&
-        Array.isArray(background.stops) &&
-        hit.angle === (background.angle ?? 135) &&
-        hit.stopsRef === background.stops &&
-        hit.stopsLen === background.stops.length &&
-        hit.firstColor === background.stops[0]?.color &&
-        hit.firstOffset === background.stops[0]?.offset &&
-        hit.lastColor === background.stops[background.stops.length - 1]?.color &&
-        hit.lastOffset === background.stops[background.stops.length - 1]?.offset
-      ) {
-        return hit.value;
-      }
       if (background.type === 'image') {
         const resolvedSrc = resolveAssetUrl(background.src, mapAsset);
         const imageFit = background.fit ?? 'cover';
@@ -351,27 +338,29 @@ export function computeStageBackground(background, mapAsset) {
 
   if (background.type === 'gradient') {
     const angle = background.angle ?? 135;
-    const stops = background.stops
-      .map((stop) => `${stop.color} ${(stop.offset * 100).toFixed(2)}%`)
-      .join(', ');
+    const stops = Array.isArray(background.stops)
+      ? background.stops
+          .map((stop) => `${stop.color} ${(stop.offset * 100).toFixed(2)}%`)
+          .join(', ')
+      : '';
+    if (typeof background === 'object') {
+      const hit = STAGE_BACKGROUND_CACHE.get(background);
+      if (hit && hit.type === 'gradient' && hit.angle === angle && hit.stops === stops) {
+        return hit.value;
+      }
+    }
     const value = {
       type: 'gradient',
       style: { backgroundImage: `linear-gradient(${angle}deg, ${stops})` },
-      fallbackColor: background.stops[0]?.color ?? '#0f172a',
+      fallbackColor: background.stops?.[0]?.color ?? '#0f172a',
       imageSrc: null,
       imageFit: null,
     };
-    if (typeof background === 'object' && Array.isArray(background.stops)) {
-      const len = background.stops.length;
+    if (typeof background === 'object') {
       STAGE_BACKGROUND_CACHE.set(background, {
         type: 'gradient',
         angle,
-        stopsRef: background.stops,
-        stopsLen: len,
-        firstColor: background.stops[0]?.color,
-        firstOffset: background.stops[0]?.offset,
-        lastColor: background.stops[len - 1]?.color,
-        lastOffset: background.stops[len - 1]?.offset,
+        stops,
         value,
       });
     }

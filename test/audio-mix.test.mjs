@@ -584,3 +584,73 @@ test('mixTimelineAudio defaults music bed to quiet -30 LUFS under narration whil
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('mixTimelineAudio emits kind="master" with preserved narrationSegments metadata understood by reviewNarration', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-master-track-'));
+  try {
+    const musicSrc = join(dir, 'music.wav');
+    const speechSrc = join(dir, 'speech.wav');
+    await Promise.all([
+      runFfmpeg([
+        '-f', 'lavfi', '-i', 'sine=frequency=220:duration=4.0:sample_rate=48000',
+        '-c:a', 'pcm_s16le', musicSrc,
+      ]),
+      runFfmpeg([
+        '-f', 'lavfi', '-i', 'sine=frequency=520:duration=1.2:sample_rate=24000',
+        '-af', 'volume=+6dB',
+        '-c:a', 'pcm_s16le', speechSrc,
+      ]),
+    ]);
+
+    const timeline = makeInteractiveTimeline({ duration: 4.0 });
+    timeline.steps = [
+      { t: 0.0, index: 0, label: 'Intro', end: 2.0 },
+      { t: 2.0, index: 1, label: 'Outro', end: 4.0 },
+    ];
+    timeline.audio.tracks = [
+      { id: 'narration-en-000', kind: 'narration', src: speechSrc, start: 0.2, volume: 1, language: 'en', stepIndex: 0 },
+    ];
+
+    const mixed = await mixTimelineAudio({
+      timeline,
+      music: musicSrc,
+      outFile: join(dir, 'master.wav'),
+    });
+
+    assert.equal(mixed.ok, true, JSON.stringify(mixed.loudnessIssues));
+    assert.equal(validateTimeline(mixed.timeline).ok, true);
+    assert.equal(mixed.timeline.audio.tracks.length, 1);
+
+    const [masterTrack] = mixed.timeline.audio.tracks;
+    assert.equal(masterTrack.kind, 'master');
+    assert.equal(masterTrack.narrationSegments.length, 1);
+    assert.equal(masterTrack.narrationSegments[0].id, 'narration-en-000');
+    assert.equal(masterTrack.narrationSegments[0].stepIndex, 0);
+    assert.equal(masterTrack.narrationSegments[0].language, 'en');
+    assert.equal(masterTrack.narrationSegments[0].start, 0.2);
+    assert.ok(Math.abs(masterTrack.narrationSegments[0].duration - 1.2) < 0.05);
+
+    // reviewNarration validates master loudness and step-speech-fit using preserved narrationSegments
+    const okReview = await reviewNarration({ timeline: mixed.timeline });
+    assert.equal(okReview.ok, true, JSON.stringify(okReview.findings, null, 2));
+    assert.equal(okReview.checks.find((c) => c.name === 'audio-loudness')?.ok, true);
+    assert.equal(okReview.checks.find((c) => c.name === 'step-speech-fit')?.ok, true);
+    assert.equal(okReview.metrics.stepFit.checked, true);
+    assert.equal(okReview.metrics.stepFit.segmentsChecked, 1);
+
+    // Preserved narrationSegments also catch step-overflow regressions without raw narration tracks
+    const overflowTimeline = structuredClone(mixed.timeline);
+    overflowTimeline.audio.tracks[0].narrationSegments[0].end = 2.8;
+    overflowTimeline.audio.tracks[0].narrationSegments[0].duration = 2.6;
+    const failReview = await reviewNarration({ timeline: overflowTimeline });
+    assert.equal(failReview.ok, false);
+    assert.equal(failReview.checks.find((c) => c.name === 'step-speech-fit')?.ok, false);
+
+    // resolveSpeechWindows can recover speech windows from kind='master' metadata
+    const recoveredWindows = await resolveSpeechWindows({ timeline: mixed.timeline, totalDuration: 4.0 });
+    assert.equal(recoveredWindows.length, 1);
+    assert.equal(recoveredWindows[0].start, 0.2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
