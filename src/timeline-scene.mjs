@@ -850,7 +850,15 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
     Number.isFinite(renderWidth) && renderWidth > 0 ? renderWidth : cameraState.outputWidth;
   const effectiveRenderHeight =
     Number.isFinite(renderHeight) && renderHeight > 0 ? renderHeight : cameraState.outputHeight;
-  const overlayScale = portrait ? effectiveRenderWidth / 720 : cameraState.outputScale;
+  const viewportScale =
+    !portrait &&
+    Number.isFinite(timeline?.take?.viewport?.width) &&
+    timeline.take.viewport.width > 0 &&
+    Number.isFinite(timeline?.window?.width) &&
+    timeline.window.width > 0
+      ? timeline.window.width / timeline.take.viewport.width
+      : 1;
+  const overlayScale = portrait ? effectiveRenderWidth / 720 : cameraState.outputScale * viewportScale;
 
   const projectPoint = (vx, vy) =>
     projectViewportToRender(
@@ -868,6 +876,10 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
   const rawCursor = sampleCursor(timeline.overlays?.cursor, t);
   if (rawCursor && rawCursor.visible) {
     const projected = projectPoint(rawCursor.x, rawCursor.y);
+    const cursorMultiplier =
+      Number.isFinite(timeline.overlays.cursor.scale) && timeline.overlays.cursor.scale > 0
+        ? timeline.overlays.cursor.scale
+        : 1;
     cursor = {
       style: timeline.overlays.cursor.style ?? 'macos',
       ...(timeline.overlays.cursor.color ? { color: timeline.overlays.cursor.color } : {}),
@@ -880,13 +892,33 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
       x: projected.x,
       y: projected.y,
       pressed: rawCursor.pressed,
-      scale: overlayScale,
+      scale: overlayScale * cursorMultiplier,
       pressScale: rawCursor.pressed ? 0.88 : 1,
     };
   }
 
-  // 2. Click ripples (binary-searched active range on sorted ripples)
+  // 2. Click ripples + unified hold/drag press rings (same blue ring: grows 8 -> 36, holds while pressed, fades on release)
   const ripples = [];
+  const cursorSamples = timeline.overlays?.cursor?.samples;
+  const holdSpans = [];
+  if (Array.isArray(cursorSamples) && cursorSamples.length > 0 && timeline.overlays?.cursor?.enabled !== false) {
+    let spanStart = null;
+    for (let i = 0; i < cursorSamples.length; i += 1) {
+      const s = cursorSamples[i];
+      if (s.pressed && spanStart === null) {
+        spanStart = s.t;
+      } else if (!s.pressed && spanStart !== null) {
+        if (s.t - spanStart >= 0.12) holdSpans.push({ startT: spanStart, endT: s.t });
+        spanStart = null;
+      }
+    }
+    if (spanStart !== null) {
+      const lastT = cursorSamples[cursorSamples.length - 1].t;
+      const tailEnd = Math.max(lastT, timeline.take?.duration ?? lastT);
+      if (tailEnd - spanStart >= 0.12) holdSpans.push({ startT: spanStart, endT: tailEnd });
+    }
+  }
+
   const rawRipples = timeline.overlays?.ripples;
   if (Array.isArray(rawRipples) && rawRipples.length > 0) {
     const rippleIndex = getRangeIndex(rawRipples, 'ripple');
@@ -899,6 +931,8 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
     for (let index = startIdx; index <= endIdx; index += 1) {
       const ripple = rawRipples[index];
       if (t < ripple.t || t > ripple.t + ripple.duration) continue;
+      // Avoid a duplicate static ring at the start of a held drag; the unified press ring handles it.
+      if (holdSpans.some((span) => Math.abs(ripple.t - span.startT) <= 0.08)) continue;
       const progress = Math.min(1, Math.max(0, (t - ripple.t) / ripple.duration));
       const eased = 1 - (1 - progress) ** 3;
       const projected = projectPoint(ripple.x, ripple.y);
@@ -915,6 +949,33 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
         strokeWidth: Math.max(1.5, 2.5 * (1 - progress * 0.4) * overlayScale),
         opacity: Math.max(0, (1 - progress) ** 1.4 * 0.9),
         color: RIPPLE_COLORS[ripple.button] ?? RIPPLE_COLORS.left,
+      });
+    }
+  }
+
+  if (cursor && holdSpans.length > 0) {
+    const GROW_DURATION = 0.18;
+    const FADE_DURATION = 0.18;
+    for (let i = 0; i < holdSpans.length; i += 1) {
+      const span = holdSpans[i];
+      if (t < span.startT || t > span.endT + FADE_DURATION) continue;
+      const grow = Math.min(1, Math.max(0, (t - span.startT) / GROW_DURATION));
+      const eased = 1 - (1 - grow) ** 3;
+      const release = t > span.endT ? Math.min(1, (t - span.endT) / FADE_DURATION) : 0;
+      const opacity = t > span.endT ? Math.max(0, (1 - release) ** 1.4 * 0.85) : 0.85;
+      ripples.push({
+        key: `hold-ring-${i}-${span.startT}`,
+        button: 'left',
+        progress: grow,
+        screenX: cursor.screenX,
+        screenY: cursor.screenY,
+        x: cursor.x,
+        y: cursor.y,
+        scale: overlayScale,
+        radius: (8 + 28 * eased) * overlayScale,
+        strokeWidth: Math.max(1.5, 2.2 * overlayScale),
+        opacity,
+        color: RIPPLE_COLORS.left,
       });
     }
   }
@@ -953,23 +1014,58 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
     });
   }
 
-  // 4. Keystroke pills (minimum 1.0s visible duration so rapid shortcuts never flicker)
+  // 4. Keystroke pill: show at most one active shortcut pill at a time (the latest active
+  //    keystroke replaces any earlier one instead of stacking a flickering row of pills).
+  //    When consecutive keystrokes share the same label (e.g. holding/repeating Enter),
+  //    merge them into one steady pill that lifts in once and fades out cleanly after the last press.
   const keystrokes = [];
-  for (const [index, ks] of (timeline.overlays?.keystrokes ?? []).entries()) {
+  const allKeystrokes = timeline.overlays?.keystrokes ?? [];
+  let activeKsIndex = -1;
+  for (let index = 0; index < allKeystrokes.length; index += 1) {
+    const ks = allKeystrokes[index];
     const displayDuration = Math.max(ks.duration, MIN_HUD_DURATION);
-    if (t < ks.t || t > ks.t + displayDuration) continue;
-    const progress = Math.min(1, Math.max(0, (t - ks.t) / displayDuration));
-    const opacity = envelopeOpacity(progress, 0.08, 0.2);
-    const liftPx = (1 - Math.min(1, progress / 0.1)) * 6 * overlayScale;
-    keystrokes.push({
-      key: `keystroke-${index}-${ks.t}`,
-      label: ks.label,
-      keys: ks.keys,
-      progress,
-      opacity,
-      liftPx,
-      scale: overlayScale,
-    });
+    if (t >= ks.t && t <= ks.t + displayDuration) {
+      activeKsIndex = index;
+    }
+  }
+  if (activeKsIndex >= 0) {
+    const ks = allKeystrokes[activeKsIndex];
+    const displayDuration = Math.max(ks.duration, MIN_HUD_DURATION);
+    // Walk back through any immediately preceding overlapping presses with the same label
+    // so repeated presses keep the pill steady instead of re-animating on every key repeat.
+    let runStart = ks.t;
+    for (let i = activeKsIndex - 1; i >= 0; i -= 1) {
+      const prev = allKeystrokes[i];
+      const prevDur = Math.max(prev.duration, MIN_HUD_DURATION);
+      if (prev.label === ks.label && prev.t + prevDur >= runStart) {
+        runStart = prev.t;
+      } else {
+        break;
+      }
+    }
+    const isRepeat = runStart < ks.t;
+    const runEnd = ks.t + (isRepeat ? Math.min(displayDuration, 0.45) : displayDuration);
+    if (t <= runEnd) {
+      const totalRun = Math.max(runEnd - runStart, 0.001);
+      const progress = Math.min(1, Math.max(0, (t - runStart) / totalRun));
+      const fadeInSec = 0.08;
+      const fadeOutSec = 0.2;
+      const opacity = Math.min(
+        1,
+        Math.max(0, (t - runStart) / fadeInSec),
+        Math.max(0, (runEnd - t) / fadeOutSec),
+      );
+      const liftPx = (1 - Math.min(1, (t - runStart) / 0.1)) * 6 * overlayScale;
+      keystrokes.push({
+        key: `keystroke-${ks.label}-${runStart}`,
+        label: ks.label,
+        keys: ks.keys,
+        progress,
+        opacity,
+        liftPx,
+        scale: overlayScale,
+      });
+    }
   }
 
   // 5. Captions (binary-searched active range on sorted cues when enabled in timeline.overlays.captions)

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -57,6 +57,7 @@ const roundTime = (seconds) => Math.max(0, Number(seconds.toFixed(4)));
 const roundCoord = (px) => Number(px.toFixed(2));
 
 export const CAPTURE_MODES = Object.freeze(['quality', 'headless']);
+export const CAPTURE_BACKENDS = Object.freeze(['auto', 'tab-capture', 'screencast']);
 export const BROWSER_CAPTURE_PHASES = Object.freeze([
   'idle',
   'launching',
@@ -92,6 +93,80 @@ export function validateCaptureMode(mode) {
     throw Error(`Invalid capture mode: ${JSON.stringify(mode)}; expected "quality" or "headless"`);
   }
   return mode;
+}
+
+export function validateCaptureBackend(backend) {
+  if (typeof backend !== 'string' || !CAPTURE_BACKENDS.includes(backend)) {
+    throw Error(
+      `Invalid capture backend: ${JSON.stringify(backend)}; expected "auto", "tab-capture", or "screencast"`
+    );
+  }
+  return backend;
+}
+
+export function resolveCaptureBackend({ captureBackend = 'auto', captureMode = 'headless' } = {}) {
+  const mode = validateCaptureMode(captureMode);
+  const requested = validateCaptureBackend(captureBackend);
+  if (requested === 'auto') {
+    return mode === 'quality' ? 'tab-capture' : 'screencast';
+  }
+  if (requested === 'tab-capture' && mode === 'headless') {
+    throw Error('Capture backend "tab-capture" requires captureMode "quality" (headful browser)');
+  }
+  return requested;
+}
+
+function extractInsecureHttpOrigin(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function buildBrowserLaunchArgs({
+  mode = 'headless',
+  backend = 'screencast',
+  colorSpace = 'srgb',
+  url,
+  titleToken,
+  browserArgs = [],
+} = {}) {
+  const args = [];
+  if (mode === 'quality') {
+    args.push(
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-background-timer-throttling',
+    );
+  }
+  if (backend === 'tab-capture') {
+    if (!titleToken || typeof titleToken !== 'string') {
+      throw Error('tab-capture backend requires a non-empty titleToken');
+    }
+    args.push(
+      `--auto-select-tab-capture-source-by-title=${titleToken}`,
+      '--enable-usermedia-screen-capturing',
+    );
+    const insecureOrigin = extractInsecureHttpOrigin(url);
+    if (insecureOrigin) {
+      args.push(`--unsafely-treat-insecure-origin-as-secure=${insecureOrigin}`);
+    }
+  }
+  if (colorSpace === 'p3') {
+    args.push('--force-color-profile=display-p3-d65');
+  }
+  if (Array.isArray(browserArgs) && browserArgs.length > 0) {
+    args.push(...browserArgs);
+  }
+  return args;
 }
 
 /** Flash & Hogan (1985) minimum-jerk progress profile: s(u) = 10u^3 - 15u^4 + 6u^5. */
@@ -1055,6 +1130,7 @@ export async function encodeScreencastFrames({
   const codec = format === 'mp4'
     ? [
         '-c:v', 'libx264', '-crf', '14', '-preset', 'medium', '-profile:v', 'high',
+        '-g', '1', '-bf', '0', '-tune', 'fastdecode',
         '-movflags', '+faststart',
       ]
     : [
@@ -1083,21 +1159,94 @@ export async function encodeScreencastFrames({
   return { ...info, measuredFps: rawStats.rawFps, capturedFrames: rawFrames.length, truncated };
 }
 
+export async function probeStreamPacketTimes(inputFile, { runExec = exec, signal } = {}) {
+  const { stdout } = await runExec(
+    'ffprobe',
+    [
+      '-v', 'error',
+      '-select_streams', 'v:0',
+      '-show_entries', 'packet=pts_time',
+      '-of', 'csv=p=0',
+      resolve(inputFile),
+    ],
+    { signal, maxBuffer: 10e6, timeout: 30000 },
+  );
+  const times = [];
+  for (const line of String(stdout).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed === 'N/A') continue;
+    const t = Number(trimmed);
+    if (Number.isFinite(t)) times.push(t);
+  }
+  return times;
+}
+
+export async function transcodeCapturedStream({
+  inputFile,
+  framesDir,
+  outputFile,
+  format,
+  fps,
+  targetDuration,
+  colorSpace = 'srgb',
+  signal,
+  runExec = exec,
+  probe = probeVideo,
+}) {
+  const { vf: colorPadVf, colorFlags } = buildColorEncodeArgs(colorSpace, format);
+  const temporary = join(framesDir, `encoded-${randomUUID()}.${format}`);
+  const stopPadSec = Math.max(1, Math.ceil(targetDuration));
+  const codec = format === 'mp4'
+    ? [
+        '-c:v', 'libx264', '-crf', '14', '-preset', 'medium', '-profile:v', 'high',
+        '-g', '1', '-bf', '0', '-tune', 'fastdecode',
+        '-movflags', '+faststart',
+      ]
+    : [
+        '-c:v', 'libvpx-vp9', '-crf', '24', '-b:v', '0', '-deadline', 'good',
+        '-cpu-used', '2', '-row-mt', '1',
+      ];
+
+  await runExec('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-i', resolve(inputFile),
+    '-t', targetDuration.toFixed(6),
+    '-an',
+    '-vf', `fps=${fps},tpad=stop_mode=clone:stop_duration=${stopPadSec},${colorPadVf}`,
+    '-pix_fmt', 'yuv420p',
+    ...codec,
+    ...colorFlags,
+    '-threads', '2',
+    temporary,
+  ], { signal, timeout: 300000, maxBuffer: 5e6 });
+
+  const info = await probe(temporary);
+  if (!info.frames || !(info.duration > 0)) {
+    throw Error('Video encoder produced an empty take');
+  }
+  await moveFileAtomic(temporary, outputFile);
+  return { ...info, truncated: false };
+}
+
 export async function createBrowserTakeCapture({
   cwd = process.cwd(),
   out,
   captureMode,
+  captureBackend,
   scale,
   executablePath,
   playwright,
   focusController,
   encodeFrames = encodeScreencastFrames,
+  transcodeStream = transcodeCapturedStream,
+  probePacketTimes = probeStreamPacketTimes,
   writeFrame = writeFile,
   onPhaseChange,
   signal,
 } = {}) {
   if (!out) throw Error('Browser take capture needs an output directory');
   if (captureMode !== undefined) validateCaptureMode(captureMode);
+  if (captureBackend !== undefined) validateCaptureBackend(captureBackend);
   cwd = resolve(cwd);
   out = resolve(cwd, out);
 
@@ -1153,6 +1302,13 @@ export async function createBrowserTakeCapture({
         ? validateCaptureMode(recipe.captureMode)
         : 'headless';
 
+    const requestedBackend = captureBackend !== undefined
+      ? captureBackend
+      : 'captureBackend' in recipe
+        ? recipe.captureBackend
+        : process.env.SCREEN_KIT_CAPTURE_BACKEND || 'auto';
+    const backend = resolveCaptureBackend({ captureBackend: requestedBackend, captureMode: mode });
+
     const format = recipe.format ?? recipe.output?.format ?? 'mp4';
     if (!['mp4', 'webm'].includes(format)) {
       throw Error(`Unsupported browser take video format: ${format}`);
@@ -1186,6 +1342,11 @@ export async function createBrowserTakeCapture({
     let screencasting = false;
     let screencastCdp = null;
     let screencastListener = null;
+    let tabCaptureActive = false;
+    let tabCapturePage = null;
+    let rawStreamFile = null;
+    let rawStreamBytes = 0;
+    let chunkWriteChain = Promise.resolve();
     const pendingWrites = [];
     let drained = false;
 
@@ -1206,6 +1367,60 @@ export async function createBrowserTakeCapture({
       }
     };
 
+    const stopTabCapture = async () => {
+      if (!tabCaptureActive) return;
+      tabCaptureActive = false;
+      const pageRef = tabCapturePage;
+      tabCapturePage = null;
+      if (!pageRef || typeof pageRef.evaluate !== 'function') return;
+      try {
+        await pageRef.evaluate(async () => {
+          const state = window.__screenKitTabCapture;
+          if (!state) return;
+          delete window.__screenKitTabCapture;
+          try {
+            if (state.recorder && state.recorder.state !== 'inactive') {
+              await new Promise((done) => {
+                const finish = () => done();
+                state.recorder.addEventListener('stop', finish, { once: true });
+                state.recorder.addEventListener('error', finish, { once: true });
+                try {
+                  state.recorder.stop();
+                } catch {
+                  done();
+                }
+              });
+            }
+          } finally {
+            for (const blob of state.chunks ?? []) {
+              const buf = await blob.arrayBuffer();
+              const bytes = new Uint8Array(buf);
+              const sliceSize = 256 * 1024;
+              for (let offset = 0; offset < bytes.length; offset += sliceSize) {
+                const slice = bytes.subarray(offset, Math.min(offset + sliceSize, bytes.length));
+                let binary = '';
+                for (let i = 0; i < slice.length; i += 8192) {
+                  binary += String.fromCharCode(...slice.subarray(i, i + 8192));
+                }
+                await window.__screenKitTabCaptureChunk(btoa(binary));
+              }
+            }
+            if (state.stream) {
+              for (const track of state.stream.getTracks()) {
+                try {
+                  track.stop();
+                } catch {
+                  // Ignore track stop errors.
+                }
+              }
+            }
+          }
+        });
+      } catch {
+        // Ignore teardown errors if page/context already closed.
+      }
+    };
+
     const drainSession = async ({ checkWriteErrors = false } = {}) => {
       if (drained) return;
       drained = true;
@@ -1214,6 +1429,7 @@ export async function createBrowserTakeCapture({
       }
       screencasting = false;
       detachScreencastListener();
+      await stopTabCapture();
       const writeResults = await Promise.allSettled(pendingWrites);
       await cleanupActive();
       if (previousFrontmost) {
@@ -1241,17 +1457,15 @@ export async function createBrowserTakeCapture({
         ? executablePath
         : resolveChromiumExecutable({ playwrightChromium: chromium, executablePath });
 
-      const launchArgs = [
-        ...(mode === 'quality'
-          ? [
-              '--disable-backgrounding-occluded-windows',
-              '--disable-renderer-backgrounding',
-              '--disable-background-timer-throttling',
-            ]
-          : []),
-        ...(colorSpace === 'p3' ? ['--force-color-profile=display-p3-d65'] : []),
-        ...(recipe.browserArgs ?? []),
-      ];
+      const titleToken = backend === 'tab-capture' ? `screen-kit-tab-${randomUUID()}` : undefined;
+      const launchArgs = buildBrowserLaunchArgs({
+        mode,
+        backend,
+        colorSpace,
+        url,
+        titleToken,
+        browserArgs: recipe.browserArgs,
+      });
 
       throwIfAborted(effectiveSignal);
       previousFrontmost = mode === 'quality' ? await focus.captureFrontmost() : null;
@@ -1299,62 +1513,168 @@ export async function createBrowserTakeCapture({
       await page.mouse.move(pointerX, pointerY);
 
       activeCdp = await activeContext.newCDPSession(page);
-      const screencastFormat = recipe.screencastFormat ?? 'jpeg';
-      if (!['jpeg', 'png'].includes(screencastFormat)) {
-        throw Error(`Unsupported screencastFormat: ${screencastFormat}`);
-      }
-      const screencastQuality = recipe.screencastQuality ?? 94;
-      const ext = screencastFormat === 'png' ? 'png' : 'jpg';
-
-      throwIfAborted(effectiveSignal);
-      const initialShot = await activeCdp.send('Page.captureScreenshot', {
-        format: screencastFormat,
-        ...(screencastFormat === 'jpeg' ? { quality: screencastQuality } : {}),
-      });
-      const initialFrameFile = join(framesDir, `init.${ext}`);
-      await writeFrame(initialFrameFile, Buffer.from(initialShot.data, 'base64'));
-
-      setPhase('recording');
-      throwIfAborted(effectiveSignal);
-
       const rawFrames = [];
-      let nextFrameIndex = 1;
-      screencasting = true;
+      let initialFrameFile = null;
+      let startedAt = null;
       let takeStartMs = performance.now();
 
-      screencastCdp = activeCdp;
-      screencastListener = ({ data, metadata, sessionId }) => {
-        const elapsed = (performance.now() - takeStartMs) / 1000;
-        activeCdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
-        if (!screencasting) return;
-        const index = nextFrameIndex++;
-        const file = join(framesDir, `f${String(index).padStart(6, '0')}.${ext}`);
-        rawFrames.push({
-          index,
-          file,
-          cdpTimestamp: metadata?.timestamp,
-          elapsed,
+      if (backend === 'tab-capture') {
+        rawStreamFile = join(framesDir, 'raw-capture.webm');
+        const targetWidth = Math.round(viewport.width * viewport.deviceScaleFactor);
+        const targetHeight = Math.round(viewport.height * viewport.deviceScaleFactor);
+        const videoBitsPerSecond = recipe.captureBitrate ?? 35_000_000;
+
+        await page.exposeFunction('__screenKitTabCaptureStart', (chosenMimeType) => {
+          takeStartMs = performance.now();
+          startedAt = new Date().toISOString();
+          if (typeof chosenMimeType === 'string' && chosenMimeType.includes('mp4')) {
+            rawStreamFile = join(framesDir, 'raw-capture.mp4');
+          }
         });
-        const writeOp = Promise.resolve().then(() =>
-          writeFrame(file, Buffer.from(data, 'base64'))
+        await page.exposeFunction('__screenKitTabCaptureChunk', (base64Chunk) => {
+          if (typeof base64Chunk !== 'string' || !base64Chunk.length) return;
+          const bytes = Buffer.from(base64Chunk, 'base64');
+          rawStreamBytes += bytes.length;
+          const writeOp = (chunkWriteChain = chunkWriteChain.then(() =>
+            appendFile(rawStreamFile, bytes)
+          ));
+          writeOp.catch(() => {});
+          pendingWrites.push(writeOp);
+        });
+
+        setPhase('recording');
+        throwIfAborted(effectiveSignal);
+
+        tabCapturePage = page;
+        tabCaptureActive = true;
+        await page.evaluate(
+          async ({ token, width, height, fps, bps }) => {
+            if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+              throw Error('navigator.mediaDevices.getDisplayMedia is unavailable in this browsing context');
+            }
+            const prevTitle = document.title;
+            document.title = token;
+            let stream;
+            try {
+              stream = await navigator.mediaDevices.getDisplayMedia({
+                video: {
+                  width: { ideal: width },
+                  height: { ideal: height },
+                  frameRate: { ideal: fps, max: fps },
+                },
+                audio: false,
+                preferCurrentTab: true,
+              });
+            } finally {
+              document.title = prevTitle;
+            }
+
+            const candidates = [
+              'video/mp4;codecs=avc1.640034',
+              'video/webm;codecs=h264',
+              'video/webm;codecs=avc1',
+              'video/webm;codecs=vp8',
+              'video/webm;codecs=vp9',
+              'video/webm',
+            ];
+            const mimeType = candidates.find((candidate) => MediaRecorder.isTypeSupported(candidate)) ?? '';
+            const recorder = new MediaRecorder(stream, {
+              ...(mimeType ? { mimeType } : {}),
+              videoBitsPerSecond: bps,
+            });
+            const chunks = [];
+            recorder.ondataavailable = (event) => {
+              if (event.data && event.data.size > 0) {
+                chunks.push(event.data);
+              }
+            };
+            window.__screenKitTabCapture = { stream, recorder, chunks, mimeType };
+            await new Promise((resolveStart, rejectStart) => {
+              recorder.addEventListener(
+                'start',
+                () => {
+                  resolveStart();
+                },
+                { once: true },
+              );
+              recorder.addEventListener(
+                'error',
+                (err) => rejectStart(err?.error ?? Error('MediaRecorder failed to start')),
+                { once: true },
+              );
+              recorder.start(250);
+              window.__screenKitTabCaptureStart(mimeType);
+            });
+          },
+          {
+            token: titleToken,
+            width: targetWidth,
+            height: targetHeight,
+            fps: requestedFps,
+            bps: videoBitsPerSecond,
+          },
         );
-        // Prevent unhandledRejection if `framesDir` is removed or disk write fails mid-flight.
-        writeOp.catch(() => {});
-        pendingWrites.push(writeOp);
-      };
-      activeCdp.on('Page.screencastFrame', screencastListener);
+        if (!startedAt) {
+          startedAt = new Date().toISOString();
+          takeStartMs = performance.now();
+        }
+      } else {
+        const screencastFormat = recipe.screencastFormat ?? 'jpeg';
+        if (!['jpeg', 'png'].includes(screencastFormat)) {
+          throw Error(`Unsupported screencastFormat: ${screencastFormat}`);
+        }
+        const screencastQuality = recipe.screencastQuality ?? 94;
+        const ext = screencastFormat === 'png' ? 'png' : 'jpg';
 
-      await activeCdp.send('Page.startScreencast', {
-        format: screencastFormat,
-        ...(screencastFormat === 'jpeg' ? { quality: screencastQuality } : {}),
-        maxWidth: Math.round(viewport.width * viewport.deviceScaleFactor),
-        maxHeight: Math.round(viewport.height * viewport.deviceScaleFactor),
-        everyNthFrame: 1,
-        maxFramesInFlight: 3,
-      });
+        throwIfAborted(effectiveSignal);
+        const initialShot = await activeCdp.send('Page.captureScreenshot', {
+          format: screencastFormat,
+          ...(screencastFormat === 'jpeg' ? { quality: screencastQuality } : {}),
+        });
+        initialFrameFile = join(framesDir, `init.${ext}`);
+        await writeFrame(initialFrameFile, Buffer.from(initialShot.data, 'base64'));
 
-      const startedAt = new Date().toISOString();
-      takeStartMs = performance.now();
+        setPhase('recording');
+        throwIfAborted(effectiveSignal);
+
+        let nextFrameIndex = 1;
+        screencasting = true;
+        takeStartMs = performance.now();
+
+        screencastCdp = activeCdp;
+        screencastListener = ({ data, metadata, sessionId }) => {
+          const elapsed = (performance.now() - takeStartMs) / 1000;
+          activeCdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
+          if (!screencasting) return;
+          const index = nextFrameIndex++;
+          const file = join(framesDir, `f${String(index).padStart(6, '0')}.${ext}`);
+          rawFrames.push({
+            index,
+            file,
+            cdpTimestamp: metadata?.timestamp,
+            elapsed,
+          });
+          const writeOp = Promise.resolve().then(() =>
+            writeFrame(file, Buffer.from(data, 'base64'))
+          );
+          // Prevent unhandledRejection if `framesDir` is removed or disk write fails mid-flight.
+          writeOp.catch(() => {});
+          pendingWrites.push(writeOp);
+        };
+        activeCdp.on('Page.screencastFrame', screencastListener);
+
+        await activeCdp.send('Page.startScreencast', {
+          format: screencastFormat,
+          ...(screencastFormat === 'jpeg' ? { quality: screencastQuality } : {}),
+          maxWidth: Math.round(viewport.width * viewport.deviceScaleFactor),
+          maxHeight: Math.round(viewport.height * viewport.deviceScaleFactor),
+          everyNthFrame: 1,
+          maxFramesInFlight: 3,
+        });
+
+        startedAt = new Date().toISOString();
+        takeStartMs = performance.now();
+      }
 
       const events = [];
       let lastT = 0;
@@ -1380,8 +1700,9 @@ export async function createBrowserTakeCapture({
           if (distance > 0) {
             pointerX = roundCoord(toX);
             pointerY = roundCoord(toY);
+            const moveT = nowT();
             await page.mouse.move(pointerX, pointerY);
-            emit({ type: 'pointermove', x: pointerX, y: pointerY });
+            emit({ t: moveT, type: 'pointermove', x: pointerX, y: pointerY });
           }
           return;
         }
@@ -1408,8 +1729,9 @@ export async function createBrowserTakeCapture({
           throwIfAborted(effectiveSignal);
           pointerX = sample.x;
           pointerY = sample.y;
+          const moveT = nowT();
           await page.mouse.move(pointerX, pointerY);
-          emit({ type: 'pointermove', x: pointerX, y: pointerY });
+          emit({ t: moveT, type: 'pointermove', x: pointerX, y: pointerY });
         }
       };
 
@@ -2019,31 +2341,61 @@ export async function createBrowserTakeCapture({
       setPhase('encoding');
       throwIfAborted(effectiveSignal);
 
-      const preEncodeCapture = computeRawCaptureStats({
-        rawFrames,
-        elapsedDuration: recipe.duration !== undefined && !durationExceeded ? recipe.duration : actualElapsed,
-        requestedFps,
-        truncated: recipe.truncate === true && durationExceeded,
-        durationExceeded,
-        events,
-      });
-
       const videoFileName = `take.${format}`;
       const videoPath = assertPathInsideDir(join(out, videoFileName), out, 'take video');
-      const encoded = await encodeFrames({
-        initialFrameFile,
-        rawFrames,
-        framesDir,
-        outputFile: videoPath,
-        format,
-        fps: requestedFps,
-        targetDuration,
-        colorSpace,
-        signal: effectiveSignal,
-      });
+      const statsElapsed = recipe.duration !== undefined && !durationExceeded ? recipe.duration : actualElapsed;
+
+      let encoded;
+      let preEncodeCapture;
+      if (backend === 'tab-capture') {
+        if (!rawStreamFile || rawStreamBytes <= 0) {
+          throw Error('Tab capture produced no video chunks');
+        }
+        const packetTimes = await probePacketTimes(rawStreamFile, { signal: effectiveSignal });
+        const streamRawFrames = packetTimes.map((t, idx) => ({ index: idx + 1, elapsed: t }));
+        preEncodeCapture = computeRawCaptureStats({
+          rawFrames: streamRawFrames,
+          elapsedDuration: statsElapsed,
+          requestedFps,
+          truncated: recipe.truncate === true && durationExceeded,
+          durationExceeded,
+          events,
+        });
+        encoded = await transcodeStream({
+          inputFile: rawStreamFile,
+          framesDir,
+          outputFile: videoPath,
+          format,
+          fps: requestedFps,
+          targetDuration,
+          colorSpace,
+          signal: effectiveSignal,
+        });
+      } else {
+        preEncodeCapture = computeRawCaptureStats({
+          rawFrames,
+          elapsedDuration: statsElapsed,
+          requestedFps,
+          truncated: recipe.truncate === true && durationExceeded,
+          durationExceeded,
+          events,
+        });
+        encoded = await encodeFrames({
+          initialFrameFile,
+          rawFrames,
+          framesDir,
+          outputFile: videoPath,
+          format,
+          fps: requestedFps,
+          targetDuration,
+          colorSpace,
+          signal: effectiveSignal,
+        });
+      }
 
       const rawCapture = {
         ...preEncodeCapture,
+        backend,
         truncated: Boolean(preEncodeCapture.truncated || encoded.truncated),
       };
       const encodedFps = Number(encoded.fps.toFixed(2));
@@ -2051,6 +2403,7 @@ export async function createBrowserTakeCapture({
       const eventTrackData = {
         version: 1,
         captureMode: mode,
+        captureBackend: backend,
         viewport,
         video: {
           file: basename(videoPath),
@@ -2083,6 +2436,7 @@ export async function createBrowserTakeCapture({
         eventTrackSha256,
         eventTrackData,
         captureMode: mode,
+        captureBackend: backend,
         viewport,
         width: encoded.width,
         height: encoded.height,
@@ -2105,7 +2459,15 @@ export async function createBrowserTakeCapture({
         ...(encoded.colorTransfer ? { colorTransfer: encoded.colorTransfer } : {}),
         ...(encoded.colorRange ? { colorRange: encoded.colorRange } : {}),
         startedAt,
-        source: { url, format, captureMode: mode, colorSpace, deviceScaleFactor: viewport.deviceScaleFactor, kind: 'browser-take' },
+        source: {
+          url,
+          format,
+          captureMode: mode,
+          captureBackend: backend,
+          colorSpace,
+          deviceScaleFactor: viewport.deviceScaleFactor,
+          kind: 'browser-take',
+        },
       };
     } finally {
       if (!drained && !runnerClosed && phase !== 'closed') {
@@ -2113,6 +2475,7 @@ export async function createBrowserTakeCapture({
       }
       screencasting = false;
       detachScreencastListener();
+      await stopTabCapture();
       await Promise.allSettled(pendingWrites);
       await cleanupActive();
       if (previousFrontmost) {

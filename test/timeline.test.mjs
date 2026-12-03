@@ -188,7 +188,7 @@ test('compileTimeline transforms Event Track v1 into a validated, deterministic 
   });
 
   // Wheel, scroll gesture, and drag gesture
-  assert.equal(timelineA.overlays.gestures.length, 3);
+  assert.equal(timelineA.overlays.gestures.length, 2);
   assert.deepEqual(timelineA.overlays.gestures[0], {
     t: 1.2,
     kind: 'wheel',
@@ -198,6 +198,7 @@ test('compileTimeline transforms Event Track v1 into a validated, deterministic 
     deltaY: 0,
     duration: 0.25,
   });
+  assert.equal(timelineA.overlays.gestures.length, 2);
   assert.deepEqual(timelineA.overlays.gestures[1], {
     t: 1.4,
     kind: 'scroll',
@@ -207,7 +208,14 @@ test('compileTimeline transforms Event Track v1 into a validated, deterministic 
     deltaY: 0,
     duration: 0.35,
   });
-  assert.deepEqual(timelineA.overlays.gestures[2], {
+
+  // Drag gesture HUD pill is opt-in (cursor motion and start ripple already show the drag)
+  const timelineWithDragHud = compileTimeline({
+    eventTrack: makeFixtureEventTrack(),
+    video: 'take.mp4',
+    recipe: { overlays: { gestures: { includeDrag: true } } },
+  });
+  assert.deepEqual(timelineWithDragHud.overlays.gestures[2], {
     t: 2,
     kind: 'drag',
     x: 200,

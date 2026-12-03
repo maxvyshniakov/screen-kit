@@ -10,7 +10,9 @@ import sharp from 'sharp';
 import { reviewRun } from '../src/review.mjs';
 import { captureRun, hash } from '../src/run.mjs';
 import {
+  CAPTURE_BACKENDS,
   CAPTURE_MODES,
+  buildBrowserLaunchArgs,
   captureBrowserTake,
   computeRawCaptureStats,
   computeSmoothSubSteps,
@@ -18,9 +20,13 @@ import {
   encodeScreencastFrames,
   minimumJerk,
   minimumJerkTrajectory,
+  probeStreamPacketTimes,
+  resolveCaptureBackend,
   resolveChromiumExecutable,
   resolveTargetPoint,
   serializeEventTrack,
+  transcodeCapturedStream,
+  validateCaptureBackend,
   validateCaptureMode,
   validateEventTrack,
 } from '../src/take-browser.mjs';
@@ -294,6 +300,7 @@ test('quality mode configures Retina 2x headful occlusion flags, hands back focu
   const result = await captureBrowserTake({
     out: join(dir, 'take'),
     captureMode: 'quality',
+    captureBackend: 'screencast',
     playwright: mockPlaywright,
     focusController,
     encodeFrames: async ({ outputFile, rawFrames }) => {
@@ -1365,4 +1372,229 @@ test('computeSmoothSubSteps and captureBrowserTake dispatch smooth 60 Hz sine-be
   assert.equal(captured.eventTrackData.video.colorSpace, 'p3');
   assert.equal(captured.eventTrackData.events.filter((e) => e.type === 'wheel').length, 1);
   assert.equal(captured.eventTrackData.events.filter((e) => e.type === 'gesture').length, 2);
+});
+
+test('validateCaptureBackend and resolveCaptureBackend default quality to tab-capture and headless to screencast', () => {
+  assert.deepEqual(CAPTURE_BACKENDS, ['auto', 'tab-capture', 'screencast']);
+  for (const valid of CAPTURE_BACKENDS) {
+    assert.equal(validateCaptureBackend(valid), valid);
+  }
+  for (const invalid of [undefined, null, '', 'webrtc', 'cdp', 123, {}]) {
+    assert.throws(() => validateCaptureBackend(invalid), /Invalid capture backend/);
+  }
+
+  assert.equal(resolveCaptureBackend({ captureBackend: 'auto', captureMode: 'quality' }), 'tab-capture');
+  assert.equal(resolveCaptureBackend({ captureBackend: 'auto', captureMode: 'headless' }), 'screencast');
+  assert.equal(resolveCaptureBackend({ captureBackend: 'screencast', captureMode: 'quality' }), 'screencast');
+  assert.equal(resolveCaptureBackend({ captureBackend: 'tab-capture', captureMode: 'quality' }), 'tab-capture');
+  assert.throws(
+    () => resolveCaptureBackend({ captureBackend: 'tab-capture', captureMode: 'headless' }),
+    /requires captureMode "quality"/,
+  );
+});
+
+test('buildBrowserLaunchArgs constructs tab-capture, insecure-origin, P3, and backgrounding flags accurately', () => {
+  const args = buildBrowserLaunchArgs({
+    mode: 'quality',
+    backend: 'tab-capture',
+    colorSpace: 'p3',
+    url: 'http://192.168.1.42:6006/iframe.html',
+    titleToken: 'sk-token-123',
+    browserArgs: ['--force-device-scale-factor=2'],
+  });
+  assert.ok(args.includes('--disable-backgrounding-occluded-windows'));
+  assert.ok(args.includes('--disable-renderer-backgrounding'));
+  assert.ok(args.includes('--disable-background-timer-throttling'));
+  assert.ok(args.includes('--auto-select-tab-capture-source-by-title=sk-token-123'));
+  assert.ok(args.includes('--enable-usermedia-screen-capturing'));
+  assert.ok(args.includes('--unsafely-treat-insecure-origin-as-secure=http://192.168.1.42:6006'));
+  assert.ok(args.includes('--force-color-profile=display-p3-d65'));
+  assert.ok(args.includes('--force-device-scale-factor=2'));
+
+  // Loopback HTTP and HTTPS origins do not need --unsafely-treat-insecure-origin-as-secure
+  const localArgs = buildBrowserLaunchArgs({
+    mode: 'quality',
+    backend: 'tab-capture',
+    colorSpace: 'srgb',
+    url: 'http://127.0.0.1:6019/iframe.html',
+    titleToken: 'sk-local',
+  });
+  assert.ok(!localArgs.some((a) => a.startsWith('--unsafely-treat-insecure-origin-as-secure=')));
+  assert.ok(!localArgs.includes('--force-color-profile=display-p3-d65'));
+
+  const headlessArgs = buildBrowserLaunchArgs({
+    mode: 'headless',
+    backend: 'screencast',
+    url: 'https://example.test',
+  });
+  assert.deepEqual(headlessArgs, []);
+
+  assert.throws(
+    () => buildBrowserLaunchArgs({ mode: 'quality', backend: 'tab-capture' }),
+    /requires a non-empty titleToken/,
+  );
+});
+
+test('transcodeCapturedStream produces all-intra CFR take.mp4 with P3 tags, exact duration, and neutral dark gray RGB', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'sk-tabcap-transcode-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const rawWebm = join(dir, 'raw-capture.webm');
+  execFileSync('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'color=c=#121212:s=320x180:r=60:d=0.35',
+    '-c:v', 'libvpx-vp9', '-b:v', '2M',
+    rawWebm,
+  ]);
+
+  const packetTimes = await probeStreamPacketTimes(rawWebm);
+  assert.ok(packetTimes.length >= 18, `expected >= 18 packets, got ${packetTimes.length}`);
+  assert.equal(packetTimes[0], 0);
+
+  const outMp4 = join(dir, 'take.mp4');
+  const encoded = await transcodeCapturedStream({
+    inputFile: rawWebm,
+    framesDir: dir,
+    outputFile: outMp4,
+    format: 'mp4',
+    fps: 60,
+    targetDuration: 0.6,
+    colorSpace: 'p3',
+  });
+
+  assert.equal(encoded.width, 320);
+  assert.equal(encoded.height, 180);
+  assert.equal(Math.round(encoded.fps), 60);
+  assert.equal(encoded.frames, 36);
+  assert.equal(encoded.colorPrimaries, 'smpte432');
+  assert.equal(encoded.colorTransfer, 'iec61966-2-1');
+  assert.equal(encoded.colorSpace, 'bt709');
+  assert.equal(encoded.colorRange, 'tv');
+
+  // Verify neutral #121212 dark gray has zero green cast (R === G === B)
+  const rgb = execFileSync('ffmpeg', [
+    '-v', 'error', '-i', outMp4,
+    '-frames:v', '1',
+    '-vf', 'format=rgb24,crop=1:1:20:20',
+    '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
+  ]);
+  assert.equal(rgb[0], rgb[1], `expected neutral R===G, got RGB(${rgb[0]},${rgb[1]},${rgb[2]})`);
+  assert.equal(rgb[1], rgb[2], `expected neutral G===B, got RGB(${rgb[0]},${rgb[1]},${rgb[2]})`);
+});
+
+test('captureBrowserTake in quality mode defaults to tab-capture, aligns takeStartMs on start callback, and reports backend stats', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'sk-tabcap-mock-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const trace = [];
+  const exposed = new Map();
+  let stoppedInPage = false;
+
+  const mockPlaywright = {
+    chromium: {
+      async launch(opts) {
+        trace.push({ step: 'launch', opts });
+        return {
+          async newContext(ctxOpts) {
+            trace.push({ step: 'newContext', ctxOpts });
+            return {
+              async newPage() {
+                return {
+                  async goto(url) { trace.push({ step: 'goto', url }); },
+                  async exposeFunction(name, fn) {
+                    exposed.set(name, fn);
+                  },
+                  async evaluate(fn, arg) {
+                    if (arg && typeof arg === 'object' && typeof arg.token === 'string' && arg.bps) {
+                      trace.push({ step: 'tabCaptureStart', arg });
+                      exposed.get('__screenKitTabCaptureStart')?.();
+                      exposed.get('__screenKitTabCaptureChunk')?.(Buffer.from('mock-webm-bytes').toString('base64'));
+                      return;
+                    }
+                    if (typeof fn === 'function' && String(fn).includes('__screenKitTabCapture')) {
+                      stoppedInPage = true;
+                      return;
+                    }
+                    return null;
+                  },
+                  mouse: {
+                    async move() {},
+                    async down() {},
+                    async up() {},
+                    async wheel() {},
+                  },
+                  keyboard: {
+                    async press() {},
+                    async down() {},
+                    async up() {},
+                    async type() {},
+                  },
+                };
+              },
+              async newCDPSession() {
+                return {
+                  on() {},
+                  off() {},
+                  async send(method) {
+                    trace.push({ step: `cdp:${method}` });
+                    return {};
+                  },
+                  async detach() {},
+                };
+              },
+              async close() {},
+            };
+          },
+          async close() {},
+        };
+      },
+    },
+  };
+
+  const result = await captureBrowserTake({
+    out: join(dir, 'take'),
+    captureMode: 'quality',
+    playwright: mockPlaywright,
+    focusController: { async captureFrontmost() { return null; }, async restoreFrontmost() { return false; } },
+    probePacketTimes: async () => [0, 0.0167, 0.0333, 0.05, 0.0667, 0.0833],
+    transcodeStream: async ({ inputFile, outputFile }) => {
+      const raw = await readFile(inputFile);
+      assert.equal(raw.toString(), 'mock-webm-bytes');
+      await writeFile(outputFile, Buffer.from('mock-mp4-bytes'));
+      return {
+        width: 2880,
+        height: 1620,
+        fps: 60,
+        duration: 0.1,
+        frames: 6,
+        codec: 'h264',
+        audio: false,
+        colorSpace: 'bt709',
+        colorPrimaries: 'smpte432',
+        colorTransfer: 'iec61966-2-1',
+        colorRange: 'tv',
+        truncated: false,
+      };
+    },
+    recipe: {
+      url: 'http://127.0.0.1:6021/iframe.html',
+      duration: 0.1,
+      colorSpace: 'p3',
+      steps: [{ type: 'pause', duration: 0.03 }],
+    },
+  });
+
+  const launchCall = trace.find((e) => e.step === 'launch');
+  assert.ok(launchCall.opts.args.some((a) => a.startsWith('--auto-select-tab-capture-source-by-title=screen-kit-tab-')));
+  assert.ok(launchCall.opts.args.includes('--enable-usermedia-screen-capturing'));
+  assert.ok(!trace.some((e) => e.step === 'cdp:Page.startScreencast'), 'must not start CDP screencast in tab-capture mode');
+  assert.equal(stoppedInPage, true);
+
+  assert.equal(result.captureMode, 'quality');
+  assert.equal(result.captureBackend, 'tab-capture');
+  assert.equal(result.rawCapture.backend, 'tab-capture');
+  assert.equal(result.rawCapture.rawFrames, 6);
+  assert.equal(result.rawCapture.gapsOver2Frames, 0);
+  assert.equal(result.eventTrackData.captureBackend, 'tab-capture');
+  assert.equal(result.source.captureBackend, 'tab-capture');
 });
