@@ -850,7 +850,15 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
     Number.isFinite(renderWidth) && renderWidth > 0 ? renderWidth : cameraState.outputWidth;
   const effectiveRenderHeight =
     Number.isFinite(renderHeight) && renderHeight > 0 ? renderHeight : cameraState.outputHeight;
-  const overlayScale = portrait ? effectiveRenderWidth / 720 : cameraState.outputScale;
+  const viewportScale =
+    !portrait &&
+    Number.isFinite(timeline?.take?.viewport?.width) &&
+    timeline.take.viewport.width > 0 &&
+    Number.isFinite(timeline?.window?.width) &&
+    timeline.window.width > 0
+      ? timeline.window.width / timeline.take.viewport.width
+      : 1;
+  const overlayScale = portrait ? effectiveRenderWidth / 720 : cameraState.outputScale * viewportScale;
 
   const projectPoint = (vx, vy) =>
     projectViewportToRender(
@@ -868,6 +876,10 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
   const rawCursor = sampleCursor(timeline.overlays?.cursor, t);
   if (rawCursor && rawCursor.visible) {
     const projected = projectPoint(rawCursor.x, rawCursor.y);
+    const cursorMultiplier =
+      Number.isFinite(timeline.overlays.cursor.scale) && timeline.overlays.cursor.scale > 0
+        ? timeline.overlays.cursor.scale
+        : 1;
     cursor = {
       style: timeline.overlays.cursor.style ?? 'macos',
       ...(timeline.overlays.cursor.color ? { color: timeline.overlays.cursor.color } : {}),
@@ -880,7 +892,7 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
       x: projected.x,
       y: projected.y,
       pressed: rawCursor.pressed,
-      scale: overlayScale,
+      scale: overlayScale * cursorMultiplier,
       pressScale: rawCursor.pressed ? 0.88 : 1,
     };
   }

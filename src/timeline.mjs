@@ -1049,6 +1049,9 @@ export function validateTimeline(timeline) {
       if (cursor.hidden !== undefined && typeof cursor.hidden !== 'boolean') {
         pushIssue('SCHEMA_INVALID', 'timeline.overlays.cursor.hidden', 'timeline.overlays.cursor.hidden must be a boolean');
       }
+      if (cursor.scale !== undefined && !isPositiveNumber(cursor.scale)) {
+        pushIssue('SCHEMA_INVALID', 'timeline.overlays.cursor.scale', 'timeline.overlays.cursor.scale must be a positive finite number');
+      }
       if (!Array.isArray(cursor.samples)) {
         pushIssue('SCHEMA_INVALID', 'timeline.overlays.cursor.samples', 'timeline.overlays.cursor.samples must be an array');
       } else {
@@ -1749,6 +1752,7 @@ function compileOverlays(events, recipeOverlays, duration) {
         ...(cursorCfg.color !== undefined ? { color: cursorCfg.color } : {}),
         ...(cursorCfg.shadow !== undefined ? { shadow: cursorCfg.shadow } : {}),
         ...(cursorCfg.hidden !== undefined ? { hidden: cursorCfg.hidden } : {}),
+        ...(cursorCfg.scale !== undefined ? { scale: cursorCfg.scale } : {}),
         samples: cursorSamples,
       },
       ripples,
