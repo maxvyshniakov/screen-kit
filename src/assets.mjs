@@ -3,6 +3,7 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import sharp from 'sharp';
 import { sha256, writeFileAtomic } from './internal/fs-paths.mjs';
 import { postGoogleGenAiJson } from './internal/google-genai.mjs';
+import { isNonEmptyString } from './internal/values.mjs';
 
 /**
  * Opt-in Imagen / Gemini Image API generator for NON-UI visual assets only
@@ -30,8 +31,6 @@ const FORMAT_BY_MIME = Object.freeze({
   'image/jpg': 'jpeg',
   'image/webp': 'webp',
 });
-
-const isNonEmptyString = (value) => typeof value === 'string' && value.trim().length > 0;
 
 function resolveOutputFormat(outPath) {
   const ext = extname(outPath).toLowerCase();

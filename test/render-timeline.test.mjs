@@ -23,7 +23,7 @@ import {
 import { reviewVideo } from '../src/review-video.mjs';
 import { runPipeline } from '../src/run.mjs';
 import { calculateTimelineMetadata } from '../src/remotion/Root.mjs';
-import { buildSquirclePath } from '../src/remotion/layout.mjs';
+import { buildSquirclePath, computeStageBackground } from '../src/remotion/layout.mjs';
 import {
   compileTimeline,
   projectViewportToScreen,
@@ -1433,4 +1433,34 @@ test('Display P3 wide-gamut timeline rendering preserves smpte432 / iec61966-2-1
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
+});
+
+test('computeStageBackground updates cached gradient when a middle stop is mutated in place', () => {
+  const background = {
+    type: 'gradient',
+    angle: 135,
+    stops: [
+      { color: '#0f172a', offset: 0 },
+      { color: '#1e293b', offset: 0.5 },
+      { color: '#334155', offset: 1 },
+    ],
+  };
+
+  const first = computeStageBackground(background);
+  assert.equal(
+    first.style.backgroundImage,
+    'linear-gradient(135deg, #0f172a 0.00%, #1e293b 50.00%, #334155 100.00%)'
+  );
+  // Unchanged stops reuse the cached descriptor
+  assert.equal(computeStageBackground(background), first);
+
+  // Mutating a middle stop in place invalidates the cache and produces the updated gradient
+  background.stops[1].color = '#ef4444';
+  background.stops[1].offset = 0.6;
+  const updated = computeStageBackground(background);
+  assert.notEqual(updated, first);
+  assert.equal(
+    updated.style.backgroundImage,
+    'linear-gradient(135deg, #0f172a 0.00%, #ef4444 60.00%, #334155 100.00%)'
+  );
 });

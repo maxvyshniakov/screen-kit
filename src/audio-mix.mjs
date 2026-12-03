@@ -6,6 +6,7 @@ import { dirname, extname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { EXTERNAL_MEDIA_RE, fileExists, resolveLocalPath, sha256 } from './internal/fs-paths.mjs';
 import { postGoogleGenAiJson } from './internal/google-genai.mjs';
+import { isFiniteNumber, isNonEmptyString, isObject, round } from './internal/values.mjs';
 import {
   DEFAULT_LOUDNESS_BOUNDS,
   encodePcm16Wav,
@@ -43,16 +44,6 @@ export const DEFAULT_SFX_KEY_VOLUME = 0.22;
 export const DEFAULT_MIX_SAMPLE_RATE = 48000;
 
 const EPS = 1e-6;
-const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
-const isNonEmptyString = (value) => typeof value === 'string' && value.trim().length > 0;
-
-function round(value, digits = 4) {
-  if (!Number.isFinite(value)) return value;
-  const factor = 10 ** digits;
-  const result = Math.round(value * factor) / factor;
-  return Object.is(result, -0) ? 0 : result;
-}
 
 async function decodeToPcm16StereoWav(inputFile, outputFile, sampleRate = DEFAULT_MIX_SAMPLE_RATE) {
   await exec(
@@ -778,6 +769,25 @@ export async function resolveSpeechWindows({
       ? narrationTracks
       : (timeline?.audio?.tracks ?? []).filter((t) => t?.kind === 'narration');
 
+    if (tracks.length === 0 && !Array.isArray(narrationTracks)) {
+      for (const track of timeline?.audio?.tracks ?? []) {
+        if (track?.kind === 'master' && Array.isArray(track.narrationSegments)) {
+          for (const seg of track.narrationSegments) {
+            if (!isObject(seg) || !isFiniteNumber(seg.start)) continue;
+            const segEnd = isFiniteNumber(seg.end)
+              ? seg.end
+              : isFiniteNumber(seg.duration)
+                ? seg.start + seg.duration
+                : null;
+            if (segEnd === null) continue;
+            const s = Math.max(0, seg.start);
+            const e = Math.min(maxDur, segEnd);
+            if (e > s + EPS) raw.push([s, e]);
+          }
+        }
+      }
+    }
+
     for (const track of tracks) {
       if (!isObject(track)) continue;
       const start = isFiniteNumber(track.start) ? Math.max(0, track.start) : 0;
@@ -934,6 +944,7 @@ async function buildNarrationStemWav({
 }) {
   const totalFrames = Math.max(1, Math.round(duration * sampleRate));
   const mix = new Float32Array(totalFrames * 2);
+  const segments = [];
 
   for (let i = 0; i < tracks.length; i += 1) {
     const track = tracks[i];
@@ -944,6 +955,19 @@ async function buildNarrationStemWav({
     const sampleData = extractPcm16SamplesStereo(await readFile(decodedWav));
 
     const startSec = isFiniteNumber(track.start) ? Math.max(0, track.start) : 0;
+    const segDuration =
+      isFiniteNumber(track.duration) && track.duration > 0
+        ? round(track.duration, 4)
+        : round(sampleData.frameCount / sampleRate, 4);
+    segments.push({
+      ...(isNonEmptyString(track.id) ? { id: track.id } : {}),
+      ...(isNonEmptyString(track.language) ? { language: track.language } : {}),
+      ...(Number.isInteger(track.stepIndex) ? { stepIndex: track.stepIndex } : {}),
+      start: round(startSec, 4),
+      end: round(startSec + segDuration, 4),
+      duration: segDuration,
+    });
+
     const startFrame = Math.round(startSec * sampleRate);
     if (startFrame >= totalFrames) continue;
 
@@ -966,7 +990,7 @@ async function buildNarrationStemWav({
   }
   const wavBuffer = encodePcm16Wav(pcmBytes, { sampleRate, channels: 2, bitsPerSample: 16 });
   await writeFile(outputFile, wavBuffer);
-  return outputFile;
+  return { file: outputFile, segments };
 }
 
 /**
@@ -1144,9 +1168,10 @@ export async function mixTimelineAudio({
     });
 
     let narrationStemFile = null;
+    let narrationSegments = [];
     if (narrationList.length > 0) {
       narrationStemFile = join(stemsOutDir, 'narration-stem.wav');
-      await buildNarrationStemWav({
+      const narrationStem = await buildNarrationStemWav({
         tracks: narrationList,
         baseDir: resolvedBaseDir,
         duration,
@@ -1155,6 +1180,7 @@ export async function mixTimelineAudio({
         outputFile: narrationStemFile,
         scratchDir,
       });
+      narrationSegments = narrationStem.segments;
     }
 
     // 2. Resolve UI SFX events & stem (strictly at overlays.ripples & overlays.keystrokes)
@@ -1523,10 +1549,11 @@ export async function mixTimelineAudio({
       const trackSrc = timelineFile
         ? relative(dirname(timelineFile), resolvedOutFile) || resolvedOutFile
         : resolvedOutFile;
-      // Use kind='music' when music or narration is mixed into a single master track so
-      // `reviewNarration` verifies master ebur128 loudness without misclassifying full-timeline
-      // duration as a single step's speech overflow; use kind='sfx' for SFX-only mixes.
-      const trackKind = hasContinuousProgram ? 'music' : 'sfx';
+      // Use kind='master' when continuous program audio (narration and/or music) is mixed into a
+      // single master track so `reviewNarration` verifies master ebur128 loudness and preserves
+      // per-step narration segment metadata without misclassifying full-timeline duration as speech
+      // overflow; use kind='sfx' for SFX-only mixes.
+      const trackKind = hasContinuousProgram ? 'master' : 'sfx';
       updatedTimeline.audio = {
         tracks: [
           {
@@ -1535,6 +1562,9 @@ export async function mixTimelineAudio({
             src: trackSrc,
             start: 0,
             volume: 1,
+            ...(trackKind === 'master' && narrationSegments.length > 0
+              ? { narrationSegments }
+              : {}),
           },
         ],
       };
