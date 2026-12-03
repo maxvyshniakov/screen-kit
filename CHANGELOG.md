@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The `macos` and `pointer` cursors at `overlays.cursor.scale: 1` are the size of macOS's own arrow (17.3 pt from tip to tail, as `NSCursor.arrow`), on top of the stage's device-pixel scale. Before, the vector arrow drew 28.2 px at scale 1, so on a Retina stage it came out about 1.6 times too large.
 - Browser takes add a cross-platform 60 fps Retina 2x `tab-capture` backend (`captureBackend: 'auto' | 'tab-capture' | 'screencast'`) using Chromium `getDisplayMedia` (`--auto-select-tab-capture-source-by-title`, `preferCurrentTab: true`) + high-bitrate `MediaRecorder` streaming into all-intra `take.mp4` (`-g 1 -bf 0 -tune fastdecode`). `captureBackend: 'auto'` uses `tab-capture` in `quality` (headful) mode and falls back to CDP `Page.startScreencast` in `headless` mode, recording `captureBackend`, `rawFps`, and `rawCapture` stats in `event-track.json` and `run.json`.
 - Fix FFmpeg swscale JPEG-to-YUV420 greenish cast by normalizing frames through `format=rgb24` before `scale=out_color_matrix=bt709:out_range=tv`, and encode browser `take.mp4` as all-intra (`-g 1 -bf 0 -tune fastdecode`) to prevent Remotion B-frame seek flashes.
 - Unify pointer press/hold feedback into a single blue ring (`8px -> 36px` on press, holding while pressed and following the cursor, fading on release), show at most one steady keystroke HUD pill at a time, make the `Drag` gesture HUD pill opt-in (`gestures.includeDrag: true`), scale screen overlays by `window.width / take.viewport.width` on Retina stages, and support `overlays.cursor.scale`.

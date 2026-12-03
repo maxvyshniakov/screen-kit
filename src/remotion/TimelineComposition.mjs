@@ -316,6 +316,8 @@ function renderTopChromeBar(windowChrome) {
   return null;
 }
 
+const MACOS_ARROW_UNIT = 17.3 / 28.2;
+
 function renderCursorOverlay(cursor) {
   if (!cursor || cursor.hidden || cursor.color === 'transparent') return null;
   const combinedScale = cursor.scale * cursor.pressScale;
@@ -361,7 +363,11 @@ function renderCursorOverlay(cursor) {
     });
   }
 
-  // Vector arrow cursor ('macos' and 'pointer') anchored with exact tip hotspot at (0, 0)
+  // Vector arrow cursor ('macos' and 'pointer') anchored with exact tip hotspot at (0, 0).
+  // At cursor.scale 1 it is the size of macOS's own arrow: NSCursor.arrow measures 17.3 pt
+  // from tip to tail including its white outline, and the path below spans 28.2 units with
+  // its stroke. cursor.scale already carries the stage's device-pixel ratio.
+  const arrowScale = combinedScale * MACOS_ARROW_UNIT;
   const fill = cursor.style === 'pointer' ? '#ffffff' : '#111827';
   const stroke = cursor.style === 'pointer' ? '#0f172a' : '#ffffff';
 
@@ -374,7 +380,7 @@ function renderCursorOverlay(cursor) {
         left: 0,
         top: 0,
         transformOrigin: '0 0',
-        transform: `translate(${cursor.x}px, ${cursor.y}px) scale(${combinedScale})`,
+        transform: `translate(${cursor.x}px, ${cursor.y}px) scale(${arrowScale})`,
         pointerEvents: 'none',
         filter: 'drop-shadow(0 2px 5px rgba(0, 0, 0, 0.42))',
       },
