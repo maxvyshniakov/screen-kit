@@ -645,6 +645,18 @@ test('S3 unified Remotion session removes AbortSignal listeners symmetrically an
           cssDist >= 50,
           `${label} CSS: expected distinct Display P3 red (${cssP3Red}) vs sRGB #ff0000 (${cssSrgbRed}), dist=${cssDist}`
         );
+      } else {
+        t.diagnostic(
+          `${label} CSS: relaxing strict Display P3 vs sRGB separation on ${process.platform} (cssDist=${cssDist.toFixed(1)}, p3=${cssP3Red}, srgb=${cssSrgbRed})`
+        );
+        assert.ok(
+          cssP3Red[0] > 200 && cssP3Red[1] < 80 && cssP3Red[2] < 80,
+          `${label} CSS: expected red pixel for display-p3 stop on ${process.platform}, got (${cssP3Red})`
+        );
+        assert.ok(
+          cssSrgbRed[0] > 200 && cssSrgbRed[1] < 80 && cssSrgbRed[2] < 80,
+          `${label} CSS: expected red pixel for sRGB #ff0000 stop on ${process.platform}, got (${cssSrgbRed})`
+        );
       }
 
       // Bottom half: <video> playback of p3-take.mp4 at (24, 96) vs (104, 96). It needs a Chromium that decodes the
@@ -660,9 +672,10 @@ test('S3 unified Remotion session removes AbortSignal listeners symmetrically an
           vidP3Red[1] - vidSrgbRed[1],
           vidP3Red[2] - vidSrgbRed[2]
         );
+        const minVidDist = process.platform === 'darwin' ? 45 : 20;
         assert.ok(
-          vidDist >= 20,
-          `${label} <video>: expected distinct Display P3 red (${vidP3Red}) vs sRGB red (${vidSrgbRed}), dist=${vidDist}`
+          vidDist >= minVidDist,
+          `${label} <video>: expected distinct Display P3 red (${vidP3Red}) vs sRGB red (${vidSrgbRed}), dist=${vidDist} (min ${minVidDist})`
         );
       });
     }
