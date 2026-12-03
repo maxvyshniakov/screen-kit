@@ -32,27 +32,32 @@
 Instead of manually retaking, cropping, and re-framing dozens of screenshots every release:
 
 1. **Define recipes alongside your app or docs** (`docs/screens.mjs` or `screen-kit.config.mjs`) — one entry per docs screenshot, dark/light theme stack, terminal animation, or feature demo video.
-2. **Check what drifted, recapture only what changed, and review diffs:**
+2. **First run — capture and seed still baselines:**
+
+```sh
+# Capture all recipes (note: capture and status resolve --out/--manifest relative to the config folder: docs/)
+screen-kit capture --config docs/screens.mjs --out public/media
+
+# Seed approved still baselines (.png / .webp) into docs/baselines
+screen-kit review --manifest docs/public/media/run.json --baseline docs/baselines --update-baselines
+```
+
+*(For video recipes, run `screen-kit review --manifest docs/public/media/run.json --out-dir docs/review` to inspect the generated contact sheets; if you also want frame-level video baselines, copy the approved `<out-dir>/<recipe>/stills` into `docs/baselines/<recipe>/stills`.)*
+
+3. **Refresh anytime — check drift, recapture only what changed, and review diffs:**
 
 ```sh
 # 1. Inspect recipe/source drift against the previous manifest
 screen-kit status --config docs/screens.mjs --manifest public/media/run.json
 
-# 2. Capture all recipes (or only drifted ones with --changed / --only name)
-#    Note: capture and status resolve --out and --manifest relative to the config folder (docs/)
+# 2. Recapture only drifted recipes (--changed, or --only <name>)
 screen-kit capture --config docs/screens.mjs --out public/media --changed
 
-# 3. Verify hashes, dimensions, and generate side-by-side diffs + contact sheets
+# 3. Verify hashes, dimensions, and write side-by-side still diffs (plus contact sheets for videos)
 screen-kit review --manifest docs/public/media/run.json --baseline docs/baselines --out-dir docs/review
 ```
 
-3. **Seed or update approved baselines** — on the first run (or after reviewing and accepting intentional UI changes), write the verified stills into `docs/baselines`:
-
-```sh
-screen-kit review --manifest docs/public/media/run.json --baseline docs/baselines --update-baselines
-```
-
-4. **Review what changed without clicking through every page** — `run.json` records the exact source git revision, SHA-256 hashes, dimensions, and checkpoints, while `review --out-dir` writes side-by-side comparisons and contact sheets so you only inspect real visual changes.
+4. **Review what changed without clicking through every page** — `run.json` records the exact source git revision, SHA-256 hashes, dimensions, and checkpoints, while `review --out-dir` writes side-by-side still comparisons and video contact sheets so you only inspect real visual changes. When an intentional UI change looks good, re-run with `--update-baselines` to accept the new still baselines.
 
 ---
 
@@ -98,9 +103,9 @@ npm install -D screen-kit
 `screen-kit` drives browser capture via `playwright-core`, which does not bundle a Chromium binary. Provide one in either of two ways:
 
 ```sh
-# Option 1: Install Playwright's managed Chromium
-bunx playwright install chromium
-# or: npx playwright install chromium
+# Option 1: Install Playwright's managed Chromium (using the bundled playwright-core CLI)
+bunx playwright-core install chromium
+# or: npx playwright-core install chromium
 
 # Option 2: Point to an existing local Chrome / Chromium binary
 export SCREEN_KIT_CHROMIUM_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
