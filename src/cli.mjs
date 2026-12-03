@@ -164,19 +164,21 @@ let terminatingExitCode = null;
 let forceKillRequested = false;
 let cancelSettleWait = null;
 
-const sleepWithCancel = (ms) =>
-  new Promise((resolveWait) => {
-    const timer = setTimeout(() => {
-      cancelSettleWait = null;
-      resolveWait();
-    }, ms);
-    timer.unref?.();
-    cancelSettleWait = () => {
+const createSettleWait = (ms) => {
+  let cancel = () => {};
+  const promise = new Promise((resolveWait) => {
+    const stop = () => {
       clearTimeout(timer);
-      cancelSettleWait = null;
+      cancel = () => {};
+      if (cancelSettleWait === stop) cancelSettleWait = null;
       resolveWait();
     };
+    const timer = setTimeout(stop, ms);
+    cancel = stop;
+    cancelSettleWait = stop;
   });
+  return { promise, cancel };
+};
 
 let commandPromise = null;
 
@@ -184,27 +186,35 @@ const onSignal = (sig) => {
   if (terminatingSignal !== null) {
     if (forceKillRequested) return;
     forceKillRequested = true;
+    const exitCode = terminatingExitCode ?? signalExitCode(sig);
+    process.exitCode = exitCode;
     cancelSettleWait?.();
     void supervisor
       .reap({ forceKillOnly: true, killWaitMs: 300 })
       .catch(() => {})
       .finally(() => {
-        process.exit(terminatingExitCode ?? signalExitCode(sig));
+        process.exit(exitCode);
       });
     return;
   }
 
   terminatingSignal = sig;
   terminatingExitCode = signalExitCode(sig);
+  process.exitCode = terminatingExitCode;
   supervisor.abort(new DOMException(`Received ${sig}`, 'AbortError'));
 
   void (async () => {
     try {
       if (commandPromise) {
-        await Promise.race([
-          commandPromise.catch(() => {}),
-          sleepWithCancel(1500),
-        ]);
+        const settleWait = createSettleWait(1500);
+        try {
+          await Promise.race([
+            commandPromise.catch(() => {}),
+            settleWait.promise,
+          ]);
+        } finally {
+          settleWait.cancel();
+        }
       }
       if (!forceKillRequested) {
         await supervisor.reap({ graceMs: 500, killWaitMs: 500 });

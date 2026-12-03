@@ -806,6 +806,7 @@ export async function runPipeline({
             recipe,
             outDir: recipeDir,
             cwd: recipeDir,
+            ...(signal ? { signal } : {}),
           });
           activeTimeline = narrated.timeline;
           if (narrated.eventTrackFile) {

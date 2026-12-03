@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import sharp from 'sharp';
+import { createBrowserCapture } from '../src/browser.mjs';
 import {
   collectOwnedTargets,
   createProcessSupervisor,
@@ -16,6 +18,9 @@ import {
   shouldEnableSpawnfatherAdoption,
   signalExitCode,
 } from '../src/internal/process-tree.mjs';
+import { reviewRun } from '../src/review.mjs';
+import { reviewVideo, verifyRenderedCursorPixels } from '../src/review-video.mjs';
+import { renderVideo } from '../src/video.mjs';
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -566,4 +571,406 @@ if (args[0] === 'capabilities') {
     adoptedBrowser,
     `expected spawnfather adopt for a live Chromium PID (${[...browserPids].join(', ')}), got: ${JSON.stringify(adoptedCalls)}`
   );
+});
+
+test('readProcessTable passes -axww and strips COLUMNS from ps env (F6)', async () => {
+  const originalColumns = process.env.COLUMNS;
+  process.env.COLUMNS = '40';
+  try {
+    let seenCall = null;
+    const rows = await readProcessTable({
+      runExec: async (file, args, options) => {
+        seenCall = { file, args, options };
+        return {
+          pid: 999,
+          stdout: '  201   200   201 S    Thu Dec  3 10:00:03 2026 /very/long/path/to/node_modules/@remotion/compositor-linux-x64-gnu/ffmpeg\n',
+        };
+      },
+    });
+    assert.equal(seenCall.file, 'ps');
+    assert.equal(seenCall.args[0], '-axww');
+    assert.equal(Object.hasOwn(seenCall.options.env, 'COLUMNS'), false, 'COLUMNS must be omitted from ps env');
+    assert.equal(rows.length, 1);
+    assert.match(rows[0].command, /ffmpeg$/);
+  } finally {
+    if (originalColumns === undefined) delete process.env.COLUMNS;
+    else process.env.COLUMNS = originalColumns;
+  }
+});
+
+test('collectOwnedTargets retains surviving group members after a tracked child group leader exits (F2)', () => {
+  const table = [
+    parsePsLine('    1     0     1 Ss   Thu Dec  3 10:00:00 2026 /sbin/launchd'),
+    parsePsLine('  100     1   100 S    Thu Dec  3 10:00:01 2026 parent-shell'),
+    parsePsLine('  200   100   100 S    Thu Dec  3 10:00:02 2026 screen-kit-root'),
+    // Leader 300 already exited; reparented worker 301 still holds pgid 300.
+    parsePsLine('  301     1   300 S    Thu Dec  3 10:00:08 2026 reparented-group-survivor'),
+    // PID 400 was reused with a different lstart; must NOT be claimed.
+    parsePsLine('  400     1   400 S    Thu Dec  3 10:05:00 2026 reused-pid-unrelated'),
+    parsePsLine('  401   400   400 S    Thu Dec  3 10:05:01 2026 reused-pid-child'),
+  ];
+
+  const tracked = new Map([
+    [300, { lstart: 'Thu Dec 3 10:00:07 2026', groupLeader: true }],
+    [400, { lstart: 'Thu Dec 3 09:00:00 2026', groupLeader: true }],
+  ]);
+
+  const { targets, groupLeaders } = collectOwnedTargets(table, 200, tracked);
+  assert.deepEqual(targets.map((r) => r.pid), [301]);
+  assert.deepEqual(groupLeaders.map((r) => r.pgid), [300]);
+});
+
+test('createProcessSupervisor adopts via Spawnfather with resource-only/empty list and tolerates refusals (F5)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-sf-resource-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const logFile = join(dir, 'adopt.log');
+  const stubBin = join(dir, 'spawnfather-stub');
+  await writeFile(
+    stubBin,
+    `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === 'capabilities') {
+  console.log(JSON.stringify({ tool: 'spawnfather', v: 1 }));
+} else if (args[0] === 'list') {
+  console.log(JSON.stringify({
+    entries: [
+      { id: 'lane-1', mode: 'resource', state: 'running', pid: null, pgid: null, lane: 'signal-teardown' },
+    ],
+  }));
+} else if (args[0] === 'adopt') {
+  appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n');
+  if (process.env.STUB_REFUSE === '1') process.exit(3);
+  console.log(JSON.stringify({ ok: true }));
+} else {
+  process.exit(2);
+}
+`,
+    'utf8'
+  );
+  await chmod(stubBin, 0o755);
+
+  const fakeTable = [
+    parsePsLine('  100     1   100 S    Thu Dec  3 10:00:01 2026 caller-parent'),
+    parsePsLine('  200   100   100 S    Thu Dec  3 10:00:02 2026 screen-kit-root'),
+    parsePsLine('  201   200   201 S    Thu Dec  3 10:00:03 2026 chromium-main'),
+  ];
+
+  // 1. Resource-only lane entry + LANEFATHER_LANE env enriches --lane.
+  const supervisorWithLane = createProcessSupervisor({
+    rootPid: 200,
+    adopt: true,
+    spawnfatherBin: stubBin,
+    env: { ...process.env, SCREEN_KIT_SPAWNFATHER: '1', LANEFATHER_LANE: 'signal-teardown' },
+    readTable: async () => fakeTable,
+  });
+  await supervisorWithLane.trackNewChildren({ adoptLabel: 'screen-kit browser' });
+
+  // 2. Resource-only list with no matching env still invokes spawnfather adopt (caller === null).
+  const envNoLane = { ...process.env, SCREEN_KIT_SPAWNFATHER: '1' };
+  delete envNoLane.LANEFATHER_LANE;
+  delete envNoLane.LANE;
+  const supervisorNoLane = createProcessSupervisor({
+    rootPid: 200,
+    adopt: true,
+    spawnfatherBin: stubBin,
+    env: envNoLane,
+    readTable: async () => fakeTable,
+  });
+  await supervisorNoLane.trackNewChildren({ adoptLabel: 'screen-kit browser' });
+
+  // 3. Refusal (exit 3) is a silent no-op.
+  const supervisorRefused = createProcessSupervisor({
+    rootPid: 200,
+    adopt: true,
+    spawnfatherBin: stubBin,
+    env: { ...envNoLane, STUB_REFUSE: '1' },
+    readTable: async () => fakeTable,
+  });
+  await assert.doesNotReject(() => supervisorRefused.trackNewChildren({ adoptLabel: 'screen-kit browser' }));
+
+  const calls = (await readFile(logFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[0], ['adopt', '201', '--lane', 'signal-teardown', '--label', 'screen-kit browser']);
+  assert.deepEqual(calls[1], ['adopt', '201', '--label', 'screen-kit browser']);
+  assert.deepEqual(calls[2], ['adopt', '201', '--label', 'screen-kit browser']);
+});
+
+test('reviewRun, reviewVideo, and verifyRenderedCursorPixels honor signal and forward supervisor (F3)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-review-abort-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const manifestPath = join(dir, 'run.json');
+  await writeFile(manifestPath, JSON.stringify({ version: 1, status: 'complete', recipes: {} }), 'utf8');
+
+  const supervisor = createProcessSupervisor({ adopt: false });
+
+  await assert.rejects(
+    () => reviewRun({ manifest: manifestPath, signal: AbortSignal.abort(), supervisor }),
+    (err) => err?.name === 'AbortError'
+  );
+
+  let renderStillsCalled = false;
+  await assert.rejects(
+    () =>
+      reviewVideo({
+        video: join(dir, 'nonexistent.mp4'),
+        timeline: { version: 1, take: { video: 'take.mp4', fps: 30, duration: 1 }, overlays: { cursor: { enabled: true, samples: [{ t: 0, x: 10, y: 10 }] } } },
+        verifyCursor: {
+          renderStills: async () => {
+            renderStillsCalled = true;
+            return { stills: [], width: 100, height: 100, fps: 30 };
+          },
+        },
+        signal: AbortSignal.abort(),
+        supervisor,
+      }),
+    (err) => err?.name === 'AbortError'
+  );
+  assert.equal(renderStillsCalled, false, 'renderStills must not be called when signal is already aborted');
+
+  // Verify active signal + supervisor forwarding into renderStills and temp-dir cleanup on abort.
+  const controller = new AbortController();
+  let receivedArgs = null;
+  await assert.rejects(
+    () =>
+      verifyRenderedCursorPixels({
+        timeline: {
+          version: 1,
+          take: { video: 'take.mp4', width: 320, height: 180, fps: 30, duration: 1 },
+          stage: { width: 320, height: 180 },
+          camera: { outputWidth: 320, outputHeight: 180, keyframes: [] },
+          overlays: {
+            cursor: {
+              enabled: true,
+              samples: [{ t: 0.1, x: 50, y: 50 }],
+            },
+          },
+        },
+        sampleTimes: [0.1],
+        signal: controller.signal,
+        supervisor,
+        renderStills: async (opts) => {
+          receivedArgs = opts;
+          controller.abort(new DOMException('aborted mid-stills', 'AbortError'));
+          opts.signal.throwIfAborted();
+        },
+      }),
+    (err) => err?.name === 'AbortError'
+  );
+  assert.equal(receivedArgs?.signal, controller.signal);
+  assert.equal(receivedArgs?.supervisor, supervisor);
+  // Ephemeral dir passed as outDir should have been removed by verifyRenderedCursorPixels's finally block.
+  const outDirExists = await readdir(receivedArgs.outDir).then(() => true, () => false);
+  assert.equal(outDirExists, false, 'ephemeral verify-cursor temp dir must be cleaned up on abort');
+});
+
+test('renderVideo rejects immediately with AbortError and leaves no output or temp files (F4)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-render-video-abort-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const inputPng = join(dir, 'frame.png');
+  const outputMp4 = join(dir, 'out.mp4');
+  await sharp({
+    create: { width: 64, height: 64, channels: 3, background: { r: 10, g: 20, b: 30 } },
+  })
+    .png()
+    .toFile(inputPng);
+
+  await assert.rejects(
+    () => renderVideo({ input: inputPng, output: outputMp4, signal: AbortSignal.abort() }),
+    (err) => err?.name === 'AbortError'
+  );
+
+  const entries = await readdir(dir);
+  assert.deepEqual(entries, ['frame.png'], 'aborted renderVideo must not write output or leave hidden temp files');
+});
+
+test('createBrowserCapture captureVideo aborts sleep immediately without encoding post-abort (F7)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-browser-abort-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const tinyJpegBase64 = (
+    await sharp({
+      create: { width: 16, height: 16, channels: 3, background: { r: 0, g: 0, b: 0 } },
+    })
+      .jpeg()
+      .toBuffer()
+  ).toString('base64');
+
+  const fakePlaywright = {
+    chromium: {
+      launch: async () => ({
+        newContext: async () => ({
+          newPage: async () => ({
+            goto: async () => {},
+            evaluate: async () => {},
+            mouse: { move: async () => {} },
+          }),
+          newCDPSession: async () => ({
+            on: () => {},
+            send: async (method) => {
+              if (method === 'Page.captureScreenshot') return { data: tinyJpegBase64 };
+              return {};
+            },
+            detach: async () => {},
+          }),
+          close: async () => {},
+        }),
+        close: async () => {},
+      }),
+    },
+  };
+
+  const controller = new AbortController();
+  const browserCapture = await createBrowserCapture({
+    cwd: dir,
+    out: dir,
+    playwright: fakePlaywright,
+    signal: controller.signal,
+  });
+  t.after(() => browserCapture.close());
+
+  const abortTimer = setTimeout(() => controller.abort(new DOMException('SIGTERM', 'AbortError')), 80);
+  t.after(() => clearTimeout(abortTimer));
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    () =>
+      browserCapture.capture(
+        'demo',
+        { url: 'http://127.0.0.1:1/', format: 'mp4', duration: 3, fps: 10 },
+        'http://127.0.0.1:1/'
+      ),
+    (err) => err?.name === 'AbortError'
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 1000, `captureVideo should abort promptly instead of sleeping 3s (took ${elapsedMs}ms)`);
+
+  const entries = await readdir(dir);
+  assert.deepEqual(entries, [], 'aborted captureVideo must not write demo.mp4 or leak .browser-video-* dirs');
+});
+
+test('reapProcessTree forceKillOnly sends SIGKILL immediately without SIGTERM (F8)', async (t) => {
+  const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], {
+    stdio: 'ignore',
+  });
+  t.after(() => {
+    try { process.kill(child.pid, 'SIGKILL'); } catch {}
+  });
+
+  // Wait until child is visible in ps.
+  let childRow = null;
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    const table = await readProcessTable();
+    childRow = table.find((r) => r.pid === child.pid);
+    if (childRow) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(childRow, 'child must appear in ps');
+
+  const result = await reapProcessTree({
+    rootPid: process.pid,
+    tracked: new Map([[childRow.pid, childRow.lstart]]),
+    forceKillOnly: true,
+    killWaitMs: 1000,
+  });
+  assert.equal(result.signaled, 0, 'forceKillOnly must not send SIGTERM');
+  assert.ok(result.killed >= 1, 'forceKillOnly must send SIGKILL');
+  assert.deepEqual(result.remaining, []);
+});
+
+test('CLI SIGTERM with unrefd handle after abort still reaps detached child and exits 143 (F1) and double-signal escalates immediately (F8)', async (t) => {
+  const runHangingCli = async (sendSecondSignal) => {
+    const dir = await mkdtemp(join(tmpdir(), 'screen-kit-cli-unref-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    const pidFile = join(dir, 'child.pid');
+    const configPath = join(dir, 'screen-kit.config.mjs');
+    await writeFile(
+      configPath,
+      `import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], {
+  detached: true,
+  stdio: 'ignore',
+});
+child.unref();
+writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+const keepAlive = setInterval(() => {}, 60000);
+process.once('SIGTERM', () => {
+  clearInterval(keepAlive);
+});
+await new Promise(() => {});
+export default { recipes: {} };
+`,
+      'utf8'
+    );
+
+    const cli = spawn(process.execPath, [CLI_PATH, 'run', '--config', configPath, '--out', join(dir, 'out')], {
+      cwd: dir,
+      env: { ...process.env, SCREEN_KIT_SPAWNFATHER: '0' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    cli.stderr?.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+
+    let childPid = null;
+    t.after(async () => {
+      if (cli.exitCode === null && cli.signalCode === null) {
+        try { process.kill(cli.pid, 'SIGKILL'); } catch {}
+      }
+      if (childPid) {
+        try { process.kill(-childPid, 'SIGKILL'); } catch {}
+        try { process.kill(childPid, 'SIGKILL'); } catch {}
+      }
+      await reapProcessTree({ rootPid: cli.pid, forceKillOnly: true, killWaitMs: 300 }).catch(() => {});
+    });
+
+    const readyDeadline = Date.now() + 5000;
+    while (Date.now() < readyDeadline) {
+      try {
+        childPid = Number.parseInt((await readFile(pidFile, 'utf8')).trim(), 10);
+        if (Number.isInteger(childPid) && childPid > 0) break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    }
+    assert.ok(Number.isInteger(childPid) && childPid > 0, `detached child did not start: ${stderr}`);
+
+    const beforeTable = await readProcessTable();
+    const childRow = beforeTable.find((r) => r.pid === childPid);
+    assert.ok(childRow, 'detached child must be visible in ps');
+
+    const exitPromise = waitForExit(cli, 10000);
+    const t0 = Date.now();
+    process.kill(cli.pid, 'SIGTERM');
+    if (sendSecondSignal) {
+      await new Promise((r) => setTimeout(r, 100));
+      process.kill(cli.pid, 'SIGTERM');
+    }
+    const { code, signal } = await exitPromise;
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(signal, null, `CLI should exit via process.exit(143), stderr: ${stderr}`);
+    assert.equal(code, 143, `CLI must exit 143 (not 0 on drained event loop), stderr: ${stderr}`);
+    await assertNoneSurvive([childRow], cli.pid);
+    return { elapsedMs };
+  };
+
+  // F1: Single SIGTERM must NOT drain and exit 0; it waits for settle, reaps detached child, exits 143.
+  await runHangingCli(false);
+
+  // F8: Double SIGTERM must cancel the 1500ms settle wait and SIGKILL immediately (< 1200ms).
+  const { elapsedMs } = await runHangingCli(true);
+  assert.ok(
+    elapsedMs < 1200,
+    `double SIGTERM should escalate to immediate SIGKILL well under 1500ms+500ms (took ${elapsedMs}ms)`
+  );
+});
+
+test('CLI SIGHUP mid-capture tears down Chromium and exits 129 (F8)', async (t) => {
+  await runCaptureSignalScenario(t, 'SIGHUP', 129);
 });

@@ -8,7 +8,28 @@ import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
 import { stack } from './images.mjs';
 
-const sleep = (milliseconds) => new Promise((done) => setTimeout(done, Math.max(0, milliseconds)));
+const toAbortError = (sig, fallback = 'Browser capture aborted') => {
+  if (sig?.reason instanceof Error) return sig.reason;
+  const message = typeof sig?.reason === 'string' && sig.reason.length > 0 ? sig.reason : fallback;
+  return new DOMException(message, 'AbortError');
+};
+
+const sleep = (milliseconds, signal) => {
+  if (signal?.aborted) return Promise.reject(toAbortError(signal));
+  const ms = Math.max(0, milliseconds);
+  if (ms === 0) return Promise.resolve();
+  return new Promise((done, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(toAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      done();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+};
 
 const MODIFIER_MAP = new Map([
   ['meta', 'Meta'], ['cmd', 'Meta'], ['command', 'Meta'], ['super', 'Meta'],
@@ -333,13 +354,6 @@ export async function createBrowserCapture({
   out = resolve(cwd, out);
   await mkdir(out, { recursive: true });
 
-  const toAbortError = (sig) => {
-    if (sig?.reason instanceof Error) return sig.reason;
-    const message =
-      typeof sig?.reason === 'string' && sig.reason.length > 0 ? sig.reason : 'Browser capture aborted';
-    return new DOMException(message, 'AbortError');
-  };
-
   let browser = null;
   let activeContext = null;
 
@@ -452,7 +466,7 @@ export async function createBrowserCapture({
         return page.mouse.move(Number(second), Number(action[3] ?? 0));
       }
       if (cmd === 'wait') {
-        return sleep(Number(first ?? 0));
+        return sleep(Number(first ?? 0), signal);
       }
       throw Error(`Unsupported browser command array: ${JSON.stringify(action)}`);
     }
@@ -502,7 +516,7 @@ export async function createBrowserCapture({
         ? Number(action.wait)
         : Number(action.pause ?? action.duration ?? 0) * 1000;
       if (!Number.isFinite(ms) || ms < 0) throw Error(`Invalid wait duration: ${JSON.stringify(action)}`);
-      return sleep(ms);
+      return sleep(ms, signal);
     }
 
     if (action.key !== undefined || action.press !== undefined || stepKind === 'key') {
@@ -632,13 +646,20 @@ export async function createBrowserCapture({
   }
 
   async function shoot(url, viewport, recipe, file, theme = 'dark', effectiveScale = scale) {
+    if (signal?.aborted) throw toAbortError(signal);
     const effectiveViewport = viewport ?? [1440, 810];
     const page = await open(url, effectiveViewport, recipe, theme, effectiveScale);
     try {
-      for (const action of recipe.steps ?? []) await step(page, action);
+      for (const action of recipe.steps ?? []) {
+        if (signal?.aborted) throw toAbortError(signal);
+        await step(page, action);
+      }
+      if (signal?.aborted) throw toAbortError(signal);
       await page.mouse.move(0, 0);
-      await sleep(recipe.settle ?? 500);
+      await sleep(recipe.settle ?? 500, signal);
+      if (signal?.aborted) throw toAbortError(signal);
       await ready(page, recipe); // Interactions may have mounted new fonts or images.
+      if (signal?.aborted) throw toAbortError(signal);
       if (!recipe.clip) {
         await page.screenshot({ path: file, type: 'png' });
         return;
@@ -678,6 +699,7 @@ export async function createBrowserCapture({
             .png()
             .toBuffer();
         }));
+        if (signal?.aborted) throw toAbortError(signal);
         await stack(pieces, file);
       } finally {
         await rm(full, { force: true });
@@ -688,6 +710,7 @@ export async function createBrowserCapture({
   }
 
   async function captureVideo(name, recipe, base) {
+    if (signal?.aborted) throw toAbortError(signal);
     if (recipe.frame || recipe.clip || (recipe.themes?.length ?? 1) > 1) {
       throw Error('Video capture currently needs one uncropped browser viewport');
     }
@@ -754,24 +777,27 @@ export async function createBrowserCapture({
       try {
         let previous = 0;
         for (const action of recipe.steps ?? []) {
+          if (signal?.aborted) throw toAbortError(signal);
           const at = action && typeof action === 'object' && !Array.isArray(action) ? action.at ?? previous : previous;
           if (!Number.isFinite(at) || at < previous || at > duration) {
             throw Error('Browser recording action times must be ordered and within duration');
           }
-          await sleep(Math.max(0, at * 1000 - (performance.now() - start)));
+          await sleep(Math.max(0, at * 1000 - (performance.now() - start)), signal);
+          if (signal?.aborted) throw toAbortError(signal);
           const actionAt = (performance.now() - start) / 1000;
           await step(page, action);
           events.push({ at: Math.max(actionAt, (performance.now() - start) / 1000), action });
           previous = at;
         }
-        await sleep(Math.max(0, duration * 1000 - (performance.now() - start)));
-        await sleep(40);
+        await sleep(Math.max(0, duration * 1000 - (performance.now() - start)), signal);
+        await sleep(40, signal);
       } finally {
         screencasting = false;
         await cdp.send('Page.stopScreencast').catch(() => {});
         await Promise.all(pendingWrites);
       }
 
+      if (signal?.aborted) throw toAbortError(signal);
       const { encodeScreencastFrames } = await import('./take-browser.mjs');
       const encoded = await encodeScreencastFrames({
         initialFrameFile,
@@ -782,6 +808,7 @@ export async function createBrowserCapture({
         fps,
         targetDuration: duration,
         colorSpace: recipe.colorSpace ?? 'srgb',
+        ...(signal ? { signal } : {}),
       });
 
       return {
@@ -802,6 +829,7 @@ export async function createBrowserCapture({
   }
 
   async function capture(name, recipe, base) {
+    if (signal?.aborted) throw toAbortError(signal);
     validateName(name);
     const requestedFormat = recipe.format ?? recipe.output?.format;
     if (['webm', 'mp4'].includes(requestedFormat)) {
@@ -817,6 +845,7 @@ export async function createBrowserCapture({
     const urls = [];
 
     for (const theme of themes) {
+      if (signal?.aborted) throw toAbortError(signal);
       const file = join(out, `${name}.${theme}.png`);
       if (recipe.frame) {
         const parts = {};
@@ -839,6 +868,7 @@ export async function createBrowserCapture({
       raws.push(await readFile(file));
     }
 
+    if (signal?.aborted) throw toAbortError(signal);
     const png = join(out, `${name}.png`);
     await stack(raws, png);
     let pngBytes = await readFile(png);
