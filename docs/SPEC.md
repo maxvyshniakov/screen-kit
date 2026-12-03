@@ -10,10 +10,14 @@ Consumer repositories own recipes, data fixtures and application setup. Screen-k
 capture, reusable takes, export, comparisons and machine-readable evidence. The website owns
 media import, demo pins, release retention, alt text, provenance notes and deployment.
 
-A configuration module exports `{ cwd?, defaults?, recipes: { name: recipe } }`. Names identify
+A configuration module exports `{ cwd?, server?, defaults?, recipes: { name: recipe } }`. Names identify
 artifacts, not application internals. Each recipe selects `source: 'browser' | 'terminal'`.
-`capture` writes a run manifest, original takes and exports; `status` checks recipe/source drift;
-`review` verifies saved artifacts; `render` reuses saved takes without running the application.
+When `config.server` (`{ command, url, cwd?, env?, readyTimeout? }`) is set, `capture` reuses
+`server.url` if already reachable, or spawns `command`, waits for readiness, and stops it on exit.
+`capture` writes a run manifest, original takes and exports (supporting `--changed` to recapture
+only recipes whose config or source drifted against an existing manifest); `status` checks
+recipe/source drift; `review` verifies saved artifacts; `render` reuses saved takes without
+running the application.
 The public API and CLI cross the same modules. Browser and terminal input remain source-specific.
 
 All external commands receive argument arrays. Recipes are trusted local executable configuration;
@@ -22,7 +26,9 @@ Capture work runs through the consumer's machine-slot wrapper and closes its own
 
 ## Browser capture
 
-- A fresh isolated agent-browser session, with fonts/images and app readiness checked.
+- A fresh isolated `playwright-core` Chromium context (using `SCREEN_KIT_CHROMIUM_PATH`,
+  Playwright's cached Chromium, or a system Chrome/Chromium install), with fonts/images and
+  app readiness checked.
 - URL or Storybook source pinned to catalog revision; verify build identity and story existence.
 - Theme, story args, viewport, pixel scale, real input and optional preparation code.
 - Whole viewport, crop, multiple bands, multiple themes and desktop/phone composites.
@@ -61,9 +67,12 @@ dimensions, frame count/duration, take hashes, events and assertion results. Fai
 inspectable failed manifest, never an apparently successful partial run. Pixel comparisons and
 before/after previews support human review; they do not automatically approve changed content.
 
-Changing a recipe, source revision or saved artifact invalidates its prior evidence. Consumers
-can add product-specific checks before importing results. A screenshot is not proof of smooth
-motion or achieved video cadence.
+Changing a recipe, source revision or saved artifact invalidates its prior evidence. `capture --changed`
+reuses unchanged entries from an existing manifest while recapturing only drifted recipes. `review --baseline`
+compares still outputs against approved baselines (writing diffs when `--out-dir` is given), and
+`review --baseline <dir> --update-baselines` explicitly seeds or refreshes approved baselines from
+verified captures. Consumers can add product-specific checks before importing results. A screenshot
+is not proof of smooth motion or achieved video cadence.
 
 ## Video beyond raw capture
 

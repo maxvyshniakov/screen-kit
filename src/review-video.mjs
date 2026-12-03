@@ -15,6 +15,7 @@ import {
 import { projectViewportToRender } from './timeline-scene.mjs';
 import { reviewNarration } from './narration.mjs';
 import { postGoogleGenAiJson, stripJsonCodeFence } from './internal/google-genai.mjs';
+import { isFiniteNumber, isObject, round } from './internal/values.mjs';
 
 const exec = promisify(execFile);
 
@@ -36,20 +37,10 @@ const DEFAULT_MULTIMODAL_PROMPT = [
   'Return JSON with shape: { "ok": boolean, "summary": string, "findings": [{ "severity": "error"|"warning"|"info", "category": string, "timestamp"?: number, "message": string }] }.',
 ].join(' ');
 
-const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
-
 function parseFraction(value) {
   if (!value || value === '0/0') return 0;
   const [a, b = 1] = String(value).split('/').map(Number);
   return Number.isFinite(a) && Number.isFinite(b) && b > 0 ? a / b : 0;
-}
-
-function round(value, digits = 4) {
-  if (!Number.isFinite(value)) return value;
-  const factor = 10 ** digits;
-  const result = Math.round(value * factor) / factor;
-  return Object.is(result, -0) ? 0 : result;
 }
 
 function slugify(label) {

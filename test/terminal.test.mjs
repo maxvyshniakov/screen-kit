@@ -59,7 +59,7 @@ test('a waitFor that never appears fails after its timeout, with the screen, and
   const started = Date.now();
   await assert.rejects(captureTerminalRecipe({ name: 'missing', cwd, out: join(cwd, 'out'), recipe: {
     command: ['python3', '-c', application], columns: 30, rows: 6, format: 'cast',
-    steps: [{ key: 'j' }, { waitFor: 'selected: nonexistent', timeout: 0.8 }],
+    steps: [{ waitFor: 'selected: alpha' }, { key: 'j' }, { waitFor: 'selected: nonexistent', timeout: 0.8 }],
   } }), /waitFor timed out after 0\.8s: selected: nonexistent[\s\S]*selected: /);
   assert.ok(Date.now() - started < 6000);
   const pid = Number(await readFile(join(cwd, 'child.pid'), 'utf8'));
