@@ -1589,7 +1589,6 @@ export async function createBrowserTakeCapture({
               }
             };
             window.__screenKitTabCapture = { stream, recorder, chunks, mimeType };
-            await window.__screenKitTabCaptureStart(mimeType);
             await new Promise((resolveStart, rejectStart) => {
               recorder.addEventListener(
                 'start',
@@ -1604,6 +1603,7 @@ export async function createBrowserTakeCapture({
                 { once: true },
               );
               recorder.start(250);
+              window.__screenKitTabCaptureStart(mimeType);
             });
           },
           {
@@ -1700,8 +1700,9 @@ export async function createBrowserTakeCapture({
           if (distance > 0) {
             pointerX = roundCoord(toX);
             pointerY = roundCoord(toY);
+            const moveT = nowT();
             await page.mouse.move(pointerX, pointerY);
-            emit({ type: 'pointermove', x: pointerX, y: pointerY });
+            emit({ t: moveT, type: 'pointermove', x: pointerX, y: pointerY });
           }
           return;
         }
@@ -1728,8 +1729,9 @@ export async function createBrowserTakeCapture({
           throwIfAborted(effectiveSignal);
           pointerX = sample.x;
           pointerY = sample.y;
+          const moveT = nowT();
           await page.mouse.move(pointerX, pointerY);
-          emit({ type: 'pointermove', x: pointerX, y: pointerY });
+          emit({ t: moveT, type: 'pointermove', x: pointerX, y: pointerY });
         }
       };
 
