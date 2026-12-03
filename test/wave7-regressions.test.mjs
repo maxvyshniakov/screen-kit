@@ -1029,6 +1029,8 @@ test('Finding #12 & #17: 9:16 portrait captions & HUD use explicit left/width wi
     video: { file: 'take.mp4', width: 1280, height: 720, fps: 30, duration: 3.0, frames: 90 },
     events: [
       { t: 0.4, type: 'gesture', kind: 'scroll', x: 640, y: 360, deltaX: 0, deltaY: -120, duration: 0.8 },
+      { t: 0.42, type: 'gesture', kind: 'pan', x: 640, y: 360, deltaX: 120, deltaY: 0, duration: 0.8 },
+      { t: 0.44, type: 'gesture', kind: 'pinch', x: 640, y: 360, deltaX: 0, deltaY: 0, scaleFactor: 1.5, duration: 0.8 },
       { t: 0.45, type: 'pointerdown', x: 640, y: 360, button: 'left', modifiers: ['Shift'] },
       { t: 0.48, type: 'key', key: 'Backspace', modifiers: ['Control', 'Alt', 'Shift', 'Meta'], action: 'press', duration: 0.8 },
       { t: 0.5, type: 'key', key: 'l', modifiers: ['Shift', 'Meta'], action: 'press', duration: 0.8 },
@@ -1063,13 +1065,15 @@ test('Finding #12 & #17: 9:16 portrait captions & HUD use explicit left/width wi
   assert.equal(overlaysAtBoundary.captions.length, 1);
   assert.match(overlaysAtBoundary.captions[0].text, /^Second cue/);
 
-  // 2. Portrait HUD & caption DOM styles use explicit left + width + translateY(-100%) (no translate(-50%, -100%))
-  //    and multi-pill (gesture + 3 keystrokes = 4 pills) increases caption extraOffset above 1-pill offset!
+  // 2. Portrait HUD & caption DOM styles use explicit left + width + translateY(-100%) (no translate(-50%, -100%)),
+  //    consecutive keystrokes never stack (only the latest keystroke pill is active),
+  //    and multi-pill (3 gestures + 1 keystroke = 4 pills) increases caption extraOffset above 1-pill offset!
   const multiScene = computeOverlaysAtTime(timeline, 0.55, 1080, 1920);
   assert.equal(multiScene.hudAnchor.left, 48);
   assert.equal(multiScene.hudAnchor.width, 888);
-  assert.equal(multiScene.gestures.length, 1);
-  assert.equal(multiScene.keystrokes.length, 3);
+  assert.equal(multiScene.gestures.length, 3);
+  assert.equal(multiScene.keystrokes.length, 1);
+  assert.equal(multiScene.keystrokes[0].label, '⇧⌘L');
 
   // Verify TimelineComposition source uses translateY(-100%) with explicit left/width and multi-row offset
   const compCode = await readFile(resolve(REPO_ROOT, 'src/remotion/TimelineComposition.mjs'), 'utf8');

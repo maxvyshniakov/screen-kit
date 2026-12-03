@@ -362,9 +362,7 @@ function renderCursorOverlay(cursor) {
   }
 
   // Vector arrow cursor ('macos' and 'pointer') anchored with exact tip hotspot at (0, 0)
-  const fill = cursor.style === 'pointer'
-    ? (cursor.pressed ? '#bae6fd' : '#ffffff')
-    : (cursor.pressed ? '#e2e8f0' : '#111827');
+  const fill = cursor.style === 'pointer' ? '#ffffff' : '#111827';
   const stroke = cursor.style === 'pointer' ? '#0f172a' : '#ffffff';
 
   return h(
@@ -397,15 +395,7 @@ function renderCursorOverlay(cursor) {
         stroke,
         strokeWidth: 1.8,
         strokeLinejoin: 'round',
-      }),
-      cursor.pressed
-        ? h('circle', {
-            cx: 1,
-            cy: 1,
-            r: 4.5,
-            fill: 'rgba(56, 189, 248, 0.85)',
-          })
-        : null
+      })
     )
   );
 }

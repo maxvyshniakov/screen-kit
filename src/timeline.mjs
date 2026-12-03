@@ -1621,6 +1621,7 @@ function compileOverlays(events, recipeOverlays, duration) {
   const rippleEnabled = rippleCfg.enabled !== false;
   const rippleDuration = rippleCfg.duration ?? 0.45;
   const gestureEnabled = gestureCfg.enabled !== false;
+  const includeDragGesture = gestureCfg.includeDrag === true;
   const wheelDuration = gestureCfg.wheelDuration ?? 0.25;
   const gestureDefaultDuration = gestureCfg.duration ?? 0.35;
   const keystrokeEnabled = keystrokeCfg.enabled !== false;
@@ -1700,7 +1701,7 @@ function compileOverlays(events, recipeOverlays, duration) {
             });
           }
         }
-        if (gestureEnabled) {
+        if (gestureEnabled && includeDragGesture) {
           gestures.push({
             t: roundTime(event.t),
             kind: 'drag',

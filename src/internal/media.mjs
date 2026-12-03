@@ -50,7 +50,7 @@ export function buildColorEncodeArgs(colorSpace = 'srgb', format = 'mp4') {
   const colorRange = 'tv';
 
   const vfColor =
-    `scale=out_color_matrix=${matrixColorSpace}:out_range=${colorRange},` +
+    `format=rgb24,scale=out_color_matrix=${matrixColorSpace}:out_range=${colorRange},` +
     `setparams=color_primaries=${colorPrimaries}:color_trc=${colorTransfer}:colorspace=${matrixColorSpace}:range=${colorRange}`;
   const vf = `pad=ceil(iw/2)*2:ceil(ih/2)*2,${vfColor}`;
   const colorFlags = [

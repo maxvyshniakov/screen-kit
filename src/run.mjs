@@ -410,6 +410,7 @@ export async function captureRun({
               base: effectiveBase,
               ...(recipe.scale ? { scale: recipe.scale } : {}),
               ...(recipe.captureMode !== undefined ? { captureMode: recipe.captureMode } : {}),
+              ...(recipe.captureBackend !== undefined ? { captureBackend: recipe.captureBackend } : {}),
             });
             delete artifact.eventTrackData;
             const exportPath = join(out, `${name}.${recipe.format}`);
@@ -704,6 +705,7 @@ export async function runPipeline({
             base: recipe.base ?? config.server?.url,
             ...(recipe.scale ? { scale: recipe.scale } : {}),
             ...(recipe.captureMode !== undefined ? { captureMode: recipe.captureMode } : {}),
+            ...(recipe.captureBackend !== undefined ? { captureBackend: recipe.captureBackend } : {}),
             ...captureOptions,
           });
           eventTrack = artifact.eventTrackData;
@@ -774,14 +776,19 @@ export async function runPipeline({
           await writeFile(timelinePath, JSON.stringify(activeTimeline, null, 2) + '\n');
         }
 
+        const takeCaptureBackend = eventTrack.captureBackend ?? eventTrack.video?.capture?.backend;
+        const takeRawCapture = eventTrack.video?.capture;
         const takeSummary = {
           reused,
           video: videoPath,
           eventTrack: eventTrackPath,
           captureMode: eventTrack.captureMode,
+          ...(takeCaptureBackend ? { captureBackend: takeCaptureBackend } : {}),
           width: eventTrack.video.width,
           height: eventTrack.video.height,
           fps: eventTrack.video.fps,
+          ...(takeRawCapture?.rawFps !== undefined ? { rawFps: takeRawCapture.rawFps } : {}),
+          ...(takeRawCapture ? { rawCapture: takeRawCapture } : {}),
           duration: eventTrack.video.duration,
           frames: eventTrack.video.frames,
         };
@@ -905,6 +912,9 @@ export async function runPipeline({
               take: relative(out, videoPath),
               eventTrack: relative(out, activeEventTrackPath),
               timeline: relative(out, timelinePath),
+              ...(takeCaptureBackend ? { captureBackend: takeCaptureBackend } : {}),
+              ...(takeRawCapture?.rawFps !== undefined ? { rawFps: takeRawCapture.rawFps } : {}),
+              ...(takeRawCapture ? { rawCapture: takeRawCapture } : {}),
               width: primaryOutput.width ?? eventTrack.video.width,
               height: primaryOutput.height ?? eventTrack.video.height,
               ...(primaryOutput.frames !== undefined ? { frames: primaryOutput.frames } : {}),

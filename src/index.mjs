@@ -69,6 +69,8 @@ export {
   compileTimeline,
 } from './timeline.mjs';
 export {
+  CAPTURE_BACKENDS,
+  buildBrowserLaunchArgs,
   captureBrowserTake,
   createBrowserTakeCapture,
   computeRawCaptureStats,
@@ -76,8 +78,12 @@ export {
   encodeScreencastFrames,
   minimumJerk,
   minimumJerkTrajectory,
+  probeStreamPacketTimes,
+  resolveCaptureBackend,
   resolveTargetPoint,
   serializeEventTrack,
+  transcodeCapturedStream,
+  validateCaptureBackend,
   validateCaptureMode,
 } from './take-browser.mjs';
 export {

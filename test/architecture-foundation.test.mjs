@@ -394,6 +394,7 @@ test('S4: symmetric error teardown drains rejecting pendingWrites with zero unha
   const runner = await createBrowserTakeCapture({
     out: outDir,
     captureMode: 'quality',
+    captureBackend: 'screencast',
     playwright: mockPlaywright,
     focusController,
     writeFrame: async (filePath, buf) => {
