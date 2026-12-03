@@ -104,6 +104,11 @@ export async function postGoogleGenAiJson({
     parsedUrl.searchParams.delete('key');
   }
   const safeUrl = parsedUrl.toString();
+  const resolvedBody = typeof body === 'function' ? await body() : body;
+
+  if (signal?.aborted) {
+    throw toAbortError(signal);
+  }
 
   const response = await fetchImpl(safeUrl, {
     method: 'POST',
@@ -111,7 +116,7 @@ export async function postGoogleGenAiJson({
       'content-type': 'application/json',
       'x-goog-api-key': resolvedKey,
     },
-    body: typeof body === 'string' ? body : JSON.stringify(body ?? {}),
+    body: typeof resolvedBody === 'string' ? resolvedBody : JSON.stringify(resolvedBody ?? {}),
     ...(signal ? { signal } : {}),
   });
 

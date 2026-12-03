@@ -1236,6 +1236,55 @@ export function validateTimeline(timeline) {
       if (track.volume !== undefined && (!isNonNegativeNumber(track.volume) || track.volume > 2)) {
         pushIssue('SCHEMA_INVALID', `${prefix}.volume`, `${prefix}.volume must be between 0 and 2`);
       }
+      if (track.narrationSegments !== undefined) {
+        if (!Array.isArray(track.narrationSegments)) {
+          pushIssue(
+            'SCHEMA_INVALID',
+            `${prefix}.narrationSegments`,
+            `${prefix}.narrationSegments must be an array`
+          );
+        } else {
+          track.narrationSegments.forEach((seg, si) => {
+            const segPrefix = `${prefix}.narrationSegments[${si}]`;
+            if (!isObject(seg)) {
+              pushIssue('SCHEMA_INVALID', segPrefix, `${segPrefix} must be an object`);
+              return;
+            }
+            if (!isNonNegativeNumber(seg.start)) {
+              pushIssue('SCHEMA_INVALID', `${segPrefix}.start`, `${segPrefix}.start must be a non-negative number`);
+            }
+            if (
+              seg.end !== undefined &&
+              (!isNonNegativeNumber(seg.end) || (isNonNegativeNumber(seg.start) && seg.end < seg.start))
+            ) {
+              pushIssue('SCHEMA_INVALID', `${segPrefix}.end`, `${segPrefix}.end must be >= start`);
+            }
+            if (seg.duration !== undefined && !isNonNegativeNumber(seg.duration)) {
+              pushIssue(
+                'SCHEMA_INVALID',
+                `${segPrefix}.duration`,
+                `${segPrefix}.duration must be a non-negative number`
+              );
+            }
+            if (seg.end === undefined && seg.duration === undefined) {
+              pushIssue('SCHEMA_INVALID', segPrefix, `${segPrefix} must include end or duration`);
+            }
+            if (seg.stepIndex !== undefined && (!Number.isInteger(seg.stepIndex) || seg.stepIndex < 0)) {
+              pushIssue(
+                'SCHEMA_INVALID',
+                `${segPrefix}.stepIndex`,
+                `${segPrefix}.stepIndex must be a non-negative integer`
+              );
+            }
+            if (seg.id !== undefined && !isNonEmptyString(seg.id)) {
+              pushIssue('SCHEMA_INVALID', `${segPrefix}.id`, `${segPrefix}.id must be a non-empty string`);
+            }
+            if (seg.language !== undefined && !isNonEmptyString(seg.language)) {
+              pushIssue('SCHEMA_INVALID', `${segPrefix}.language`, `${segPrefix}.language must be a non-empty string`);
+            }
+          });
+        }
+      }
     });
   }
 

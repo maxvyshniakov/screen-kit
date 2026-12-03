@@ -1589,3 +1589,263 @@ test('buildNarrationTracks and narrateTimeline agree on cwd audio resolution and
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('buildNarrationTracks preserves in-memory synth.buffer and mimeType for Gemini and auto alignment without outDir', async () => {
+  const pcmBytes = makeSinePcm16Buffer({ duration: 1.1, sampleRate: 24000, amplitude: 0.25 });
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url, body });
+    const isTts = body.generationConfig?.responseModalities?.includes('AUDIO');
+    if (isTts) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/L16;codec=pcm;rate=24000',
+                      data: pcmBytes.toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    }
+    const inlineAudio = body.contents?.[0]?.parts?.find((part) => part.inline_data)?.inline_data;
+    assert.equal(inlineAudio?.mime_type, 'audio/wav');
+    assert.ok(inlineAudio?.data?.length > 100, 'expected base64 WAV audio buffer forwarded to Gemini aligner');
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    words: [
+                      { word: 'Click', start: 0.05, end: 0.45 },
+                      { word: 'Save.', start: 0.48, end: 0.95 },
+                    ],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    };
+  };
+
+  const directGemini = await buildNarrationTracks({
+    steps: [{ label: 'Save', actionDuration: 1.5, narration: 'Click Save.' }],
+    provider: 'gemini',
+    aligner: 'gemini',
+    apiKey: 'fake-key',
+    fetchImpl,
+    writeSubtitles: false,
+  });
+  assert.equal(directGemini.aligner, 'gemini');
+  assert.deepEqual(directGemini.alignersUsed, ['gemini']);
+  assert.equal(directGemini.subtitles.en.cues[0].words.length, 2);
+
+  const autoAligned = await buildNarrationTracks({
+    steps: [{ label: 'Save', actionDuration: 1.5, narration: 'Click Save.' }],
+    provider: 'gemini',
+    aligner: 'auto',
+    whisperExecutable: false,
+    apiKey: 'fake-key',
+    fetchImpl,
+    writeSubtitles: false,
+  });
+  assert.equal(autoAligned.aligner, 'gemini');
+  assert.deepEqual(autoAligned.alignersUsed, ['gemini']);
+  assert.equal(calls.length, 4);
+});
+
+test('buildNarrationTracks preserves providerOptions and alignerOptions env/signal when top-level options are omitted', async () => {
+  const aborted = new AbortController();
+  aborted.abort();
+
+  let synthFetched = false;
+  await assert.rejects(
+    () =>
+      buildNarrationTracks({
+        steps: [{ label: 'Save', actionDuration: 1.0, narration: 'Click Save.' }],
+        provider: 'gemini',
+        providerOptions: {
+          env: { GEMINI_API_KEY: 'provider-env-key' },
+          signal: aborted.signal,
+          fetchImpl: async () => {
+            synthFetched = true;
+            throw Error('should not invoke fetch when providerOptions.signal is aborted');
+          },
+        },
+        writeSubtitles: false,
+      }),
+    (err) => err?.name === 'AbortError'
+  );
+  assert.equal(synthFetched, false);
+
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-narr-align-opts-'));
+  try {
+    const audioPath = join(dir, 'step-0.wav');
+    await writeFile(
+      audioPath,
+      encodePcm16Wav(makeSinePcm16Buffer({ duration: 1.0, sampleRate: 24000, amplitude: 0.25 }), {
+        sampleRate: 24000,
+        channels: 1,
+      })
+    );
+    let alignFetched = false;
+    await assert.rejects(
+      () =>
+        buildNarrationTracks({
+          steps: [{ label: 'Save', actionDuration: 1.0, narration: 'Click Save.', audioFile: audioPath }],
+          aligner: 'gemini',
+          alignerOptions: {
+            env: { GEMINI_API_KEY: 'align-env-key' },
+            signal: aborted.signal,
+            fetchImpl: async () => {
+              alignFetched = true;
+              throw Error('should not invoke fetch when alignerOptions.signal is aborted');
+            },
+          },
+          writeSubtitles: false,
+        }),
+      (err) => err?.name === 'AbortError'
+    );
+    assert.equal(alignFetched, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildNarrationTracks and narrateTimeline strip stale kind="master" tracks on re-narration', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-narr-strip-master-'));
+  try {
+    const audioPath = join(dir, 'step-0.wav');
+    await writeFile(
+      audioPath,
+      encodePcm16Wav(makeSinePcm16Buffer({ duration: 1.2, sampleRate: 24000, amplitude: 0.25 }), {
+        sampleRate: 24000,
+        channels: 1,
+      })
+    );
+
+    const mixedTimeline = makeBaseTimeline({ video: join(dir, 'take.mp4'), duration: 3.0 });
+    mixedTimeline.steps = [
+      { t: 0, index: 0, label: 'Save', narration: 'Click Save.', audioFile: 'step-0.wav' },
+    ];
+    mixedTimeline.audio = {
+      tracks: [
+        {
+          id: 'audio-mix',
+          kind: 'master',
+          src: 'master.wav',
+          start: 0,
+          volume: 1,
+          narrationSegments: [{ id: 'narration-en-000', stepIndex: 0, start: 0.12, end: 1.32, duration: 1.2 }],
+        },
+        {
+          id: 'ui-sfx',
+          kind: 'sfx',
+          src: 'sfx.wav',
+          start: 0,
+          volume: 0.6,
+        },
+      ],
+    };
+
+    const built = await buildNarrationTracks({
+      steps: [{ index: 0, label: 'Save', actionDuration: 2.0, narration: 'Click Save.', audioFile: 'step-0.wav' }],
+      cwd: dir,
+      timeline: mixedTimeline,
+      writeSubtitles: false,
+    });
+    assert.equal(built.timeline.audio.tracks.some((t) => t.kind === 'master'), false);
+    assert.equal(built.timeline.audio.tracks.some((t) => t.kind === 'sfx'), true);
+    assert.equal(built.timeline.audio.tracks.some((t) => t.kind === 'narration'), true);
+
+    const narrated = await narrateTimeline({
+      timeline: mixedTimeline,
+      cwd: dir,
+      aligner: 'proportional',
+      padVideo: false,
+      writeSubtitles: false,
+      writeTimeline: false,
+    });
+    assert.equal(narrated.timeline.audio.tracks.some((t) => t.kind === 'master'), false);
+    assert.equal(narrated.timeline.audio.tracks.some((t) => t.kind === 'sfx'), true);
+    assert.equal(narrated.timeline.audio.tracks.some((t) => t.kind === 'narration'), true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildNarrationTracks defaults enforceCaptionWindow=true so short steps pass validateCaptionCues', async () => {
+  const pcmBytes = makeSinePcm16Buffer({ duration: 0.45, sampleRate: 24000, amplitude: 0.25 });
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      candidates: [
+        {
+          content: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'audio/L16;codec=pcm;rate=24000',
+                  data: pcmBytes.toString('base64'),
+                },
+              },
+            ],
+          },
+        },
+      ],
+    }),
+  });
+
+  const built = await buildNarrationTracks({
+    steps: [{ label: 'Save', actionDuration: 0.5, narration: 'Click Save.' }],
+    provider: 'gemini',
+    apiKey: 'fake-key',
+    fetchImpl,
+    writeSubtitles: false,
+  });
+  const check = validateCaptionCues(built.subtitles.en.cues);
+  assert.equal(check.ok, true, `expected valid Netflix cues, got: ${JSON.stringify(check.issues)}`);
+  assert.ok(built.subtitles.en.cues[0].end - built.subtitles.en.cues[0].start >= NETFLIX_CAPTION_RULES.minDuration - 1e-4);
+});
+
+test('alignWithGemini validates credentials and signal.aborted before reading audioFile', async () => {
+  await assert.rejects(
+    () =>
+      alignWithGemini({
+        audioFile: '/nonexistent/screen-kit-missing-clip.wav',
+        text: 'Click Save.',
+        env: {},
+      }),
+    /GEMINI_API_KEY/
+  );
+
+  await assert.rejects(
+    () =>
+      alignWithGemini({
+        audioFile: '/nonexistent/screen-kit-missing-clip.wav',
+        text: 'Click Save.',
+        apiKey: 'fake-key',
+        signal: AbortSignal.abort(),
+      }),
+    (err) => err?.name === 'AbortError'
+  );
+});

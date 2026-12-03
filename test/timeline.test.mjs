@@ -955,3 +955,43 @@ test('macos-inset window frame compiles with overlay trafficLights and zero extr
   badLights.window.trafficLights = { x: -4, y: 14 };
   assert.equal(validateTimeline(badLights).ok, false);
 });
+
+test('validateTimeline validates optional narrationSegments metadata on master audio tracks', () => {
+  const valid = compileTimeline({ eventTrack: makeFixtureEventTrack() });
+
+  const withValidMaster = structuredClone(valid);
+  withValidMaster.audio.tracks = [
+    {
+      id: 'audio-mix',
+      kind: 'master',
+      src: 'master.wav',
+      start: 0,
+      volume: 1,
+      narrationSegments: [
+        { id: 'narration-en-000', language: 'en', stepIndex: 0, start: 0.12, end: 1.5, duration: 1.38 },
+      ],
+    },
+  ];
+  assert.deepEqual(validateTimeline(withValidMaster), { ok: true, errors: [] });
+
+  const invalidCases = [
+    'corrupted',
+    [null],
+    [{ start: -1, end: 1 }],
+    [{ start: 2, end: 1 }],
+    [{ start: 0, duration: -0.5 }],
+    [{ start: 0 }],
+    [{ start: 0, end: 1, stepIndex: -1 }],
+    [{ start: 0, end: 1, stepIndex: 0.5 }],
+    [{ start: 0, end: 1, id: '   ' }],
+    [{ start: 0, end: 1, language: '' }],
+  ];
+
+  for (const narrationSegments of invalidCases) {
+    const broken = structuredClone(withValidMaster);
+    broken.audio.tracks[0].narrationSegments = narrationSegments;
+    const res = validateTimeline(broken);
+    assert.equal(res.ok, false, `expected invalid narrationSegments to fail: ${JSON.stringify(narrationSegments)}`);
+    assert.ok(res.errors.some((e) => /narrationSegments/.test(e)));
+  }
+});

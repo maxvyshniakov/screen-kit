@@ -1230,56 +1230,61 @@ export async function alignWithGemini({
     return { aligner: 'gemini', backend: model, duration: duration ?? 0, words: [] };
   }
 
-  let bytes = null;
-  let resolvedAudio = null;
-  if (Buffer.isBuffer(audioBuffer)) {
-    bytes = audioBuffer;
-  } else if (isNonEmptyString(audioFile)) {
-    resolvedAudio = resolve(audioFile);
-    bytes = await readFile(resolvedAudio);
-  } else {
+  if (!Buffer.isBuffer(audioBuffer) && !isNonEmptyString(audioFile)) {
     throw Error('alignWithGemini requires audioFile or audioBuffer');
   }
 
   let effectiveDuration = isFiniteNumber(duration) && duration > 0 ? duration : 0;
-  if (!(effectiveDuration > 0)) {
-    const wavMeta = parseWavHeader(bytes);
-    if (wavMeta?.duration > 0) effectiveDuration = wavMeta.duration;
-    else if (resolvedAudio) {
-      const probed = await probeAudio(resolvedAudio).catch(() => null);
-      if (probed?.hasAudio && probed.duration > 0) effectiveDuration = probed.duration;
-    }
-  }
-
-  const resolvedMime = mimeType ?? inferAudioMimeType(resolvedAudio ?? 'audio.wav');
-  const prompt = [
-    `Align the attached spoken audio (${normalizeLanguageCode(language)}${effectiveDuration > 0 ? `, duration ${round(effectiveDuration, 3)}s` : ''}) to the exact script words below.`,
-    `Return ONLY valid JSON of shape: { "words": [{ "word": string, "start": number, "end": number }] } where start and end are timestamps in seconds from the beginning of the audio clip.`,
-    `Exact script (${tokens.length} words): ${JSON.stringify(tokens)}`,
-  ].join('\n');
 
   const data = await postGoogleGenAiJson({
     model,
     action: 'generateContent',
-    body: {
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: prompt },
-            {
-              inline_data: {
-                mime_type: resolvedMime,
-                data: bytes.toString('base64'),
+    body: async () => {
+      let bytes = null;
+      let resolvedAudio = null;
+      if (Buffer.isBuffer(audioBuffer)) {
+        bytes = audioBuffer;
+      } else {
+        resolvedAudio = resolve(audioFile);
+        bytes = await readFile(resolvedAudio);
+      }
+
+      if (!(effectiveDuration > 0)) {
+        const wavMeta = parseWavHeader(bytes);
+        if (wavMeta?.duration > 0) effectiveDuration = wavMeta.duration;
+        else if (resolvedAudio) {
+          const probed = await probeAudio(resolvedAudio).catch(() => null);
+          if (probed?.hasAudio && probed.duration > 0) effectiveDuration = probed.duration;
+        }
+      }
+
+      const resolvedMime = mimeType ?? inferAudioMimeType(resolvedAudio ?? 'audio.wav');
+      const prompt = [
+        `Align the attached spoken audio (${normalizeLanguageCode(language)}${effectiveDuration > 0 ? `, duration ${round(effectiveDuration, 3)}s` : ''}) to the exact script words below.`,
+        `Return ONLY valid JSON of shape: { "words": [{ "word": string, "start": number, "end": number }] } where start and end are timestamps in seconds from the beginning of the audio clip.`,
+        `Exact script (${tokens.length} words): ${JSON.stringify(tokens)}`,
+      ].join('\n');
+
+      return {
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { text: prompt },
+              {
+                inline_data: {
+                  mime_type: resolvedMime,
+                  data: bytes.toString('base64'),
+                },
               },
-            },
-          ],
+            ],
+          },
+        ],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          temperature: 0,
         },
-      ],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        temperature: 0,
-      },
+      };
     },
     apiKey,
     env,
@@ -1849,9 +1854,9 @@ export async function buildNarrationTracks({
   whisperExecutable,
   whisperModel,
   geminiModel,
-  enforceCaptionWindow = false,
+  enforceCaptionWindow = true,
   retimeSteps = false,
-  env = process.env,
+  env,
   signal,
 } = {}) {
   if (!Array.isArray(steps) || steps.length === 0) {
@@ -1888,7 +1893,9 @@ export async function buildNarrationTracks({
       const explicitTimings = resolveStepWordTimings(step, lang, primaryLanguage);
 
       if (!text && !existingAudio) {
-        perLanguageStepData.get(lang).push({ text: '', audioFile: null, speechDuration: 0, wordTimings: null });
+        perLanguageStepData
+          .get(lang)
+          .push({ text: '', audioFile: null, audioBuffer: null, mimeType: null, speechDuration: 0, wordTimings: null });
         continue;
       }
 
@@ -1901,6 +1908,8 @@ export async function buildNarrationTracks({
         perLanguageStepData.get(lang).push({
           text,
           audioFile: audioPath,
+          audioBuffer: null,
+          mimeType: null,
           speechDuration: probed.duration,
           wordTimings: explicitTimings,
         });
@@ -1924,13 +1933,15 @@ export async function buildNarrationTracks({
           outputFile: audioOutputFile,
           ...(apiKey ? { apiKey } : {}),
           ...(fetchImpl ? { fetchImpl } : {}),
-          env,
-          signal,
+          ...(env !== undefined ? { env } : {}),
+          ...(signal !== undefined ? { signal } : {}),
         });
 
         perLanguageStepData.get(lang).push({
           text,
           audioFile: synth.file,
+          audioBuffer: synth.buffer ?? null,
+          mimeType: synth.mimeType ?? null,
           speechDuration: synth.duration,
           wordTimings: explicitTimings ?? synth.wordTimings ?? null,
         });
@@ -2116,6 +2127,8 @@ export async function buildNarrationTracks({
           const alignment = await alignAudioWords({
             ...alignerOptions,
             audioFile: info.audioFile,
+            ...(info.audioBuffer ? { audioBuffer: info.audioBuffer } : {}),
+            ...(info.mimeType ? { mimeType: info.mimeType } : {}),
             text: info.text,
             duration: info.speechDuration,
             startOffset: speechStart,
@@ -2133,8 +2146,8 @@ export async function buildNarrationTracks({
               : whisperModel
                 ? { model: whisperModel }
                 : {}),
-            env,
-            signal,
+            ...(env !== undefined ? { env } : {}),
+            ...(signal !== undefined ? { signal } : {}),
           });
           alignedWords = alignment.words;
           usedAligners.add(alignment.aligner);
@@ -2184,7 +2197,7 @@ export async function buildNarrationTracks({
     updatedTimeline = structuredClone(timeline);
     const primaryAudioTracks = audioTracks.filter((track) => track.language === primaryLanguage);
     const nonNarrationTracks = (updatedTimeline.audio?.tracks ?? []).filter(
-      (track) => track.kind !== 'narration'
+      (track) => track.kind !== 'narration' && track.kind !== 'master'
     );
     updatedTimeline.audio = {
       tracks: [...nonNarrationTracks, ...primaryAudioTracks],
@@ -2636,7 +2649,7 @@ export async function narrateTimeline({
   padVideo = true,
   writeSubtitles = true,
   writeTimeline = true,
-  env = process.env,
+  env,
   signal,
 } = {}) {
   if (!TTS_PROVIDERS.includes(provider)) {
@@ -2891,8 +2904,8 @@ export async function narrateTimeline({
     geminiModel,
     enforceCaptionWindow: true,
     retimeSteps: true,
-    env,
-    signal,
+    ...(env !== undefined ? { env } : {}),
+    ...(signal !== undefined ? { signal } : {}),
   });
 
   const scheduledSteps = builtTracks.steps;
@@ -3066,7 +3079,7 @@ export async function narrateTimeline({
 
   const primaryAudioTracks = rawAudioTracks.filter((t) => t.language === primaryLanguage);
   const nonNarrationTracks = (baseTimeline.audio?.tracks ?? [])
-    .filter((track) => track.kind !== 'narration')
+    .filter((track) => track.kind !== 'narration' && track.kind !== 'master')
     .map((track) => ({
       ...track,
       src: timelineTargetDir
