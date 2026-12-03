@@ -764,6 +764,7 @@ async function withRemotionSession(
     browserExecutable = process.env.REMOTION_BROWSER_EXECUTABLE ?? null,
     logLevel = 'error',
     signal,
+    supervisor,
     scratchDir,
     abortMessage = 'Timeline render aborted',
   },
@@ -776,27 +777,64 @@ async function withRemotionSession(
   const bundleOutDir = join(tempDir, 'bundle');
   const tempOutputsDir = join(tempDir, 'outputs');
 
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      throw Error(abortMessage);
+    }
+  };
+
   const browsers = new Map();
+  const closeTrackedBrowsers = () => {
+    const active = [...browsers.values()];
+    browsers.clear();
+    return Promise.allSettled(active.map((instance) => instance.close({ silent: true }).catch(() => {})));
+  };
+
   const getBrowserForColorSpace = async (targetColorSpace) => {
+    throwIfAborted();
     const key = targetColorSpace === 'p3' ? 'p3' : 'srgb';
     if (browsers.has(key)) return browsers.get(key);
-    if (key === 'p3') {
-      const p3Executable = browserExecutable ?? findLocalFullChromiumExecutable();
-      const instance = await openBrowser('chrome', {
-        ...(p3Executable
-          ? { browserExecutable: p3Executable, chromeMode: 'chrome-for-testing' }
-          : {}),
-        chromiumOptions: P3_CHROMIUM_OPTIONS,
-        logLevel,
-      });
-      browsers.set(key, instance);
-      return instance;
+
+    // Remotion's BrowserRunner installs a SIGINT listener that calls process.exit(130)
+    // synchronously, bypassing cancelSignal and process-tree reaping. When the caller
+    // already owns SIGINT, strip the listener Remotion appends.
+    const sigintBefore = process.listeners('SIGINT');
+    const stripRemotionSigint = () => {
+      if (sigintBefore.length === 0) return;
+      for (const listener of process.listeners('SIGINT')) {
+        if (!sigintBefore.includes(listener)) {
+          process.off('SIGINT', listener);
+        }
+      }
+    };
+
+    let instance;
+    try {
+      if (key === 'p3') {
+        const p3Executable = browserExecutable ?? findLocalFullChromiumExecutable();
+        instance = await openBrowser('chrome', {
+          ...(p3Executable
+            ? { browserExecutable: p3Executable, chromeMode: 'chrome-for-testing' }
+            : {}),
+          chromiumOptions: P3_CHROMIUM_OPTIONS,
+          logLevel,
+        });
+      } else {
+        instance = await openBrowser('chrome', {
+          ...(browserExecutable ? { browserExecutable } : {}),
+          logLevel,
+        });
+      }
+    } finally {
+      stripRemotionSigint();
     }
-    const instance = await openBrowser('chrome', {
-      ...(browserExecutable ? { browserExecutable } : {}),
-      logLevel,
-    });
+
+    if (signal?.aborted) {
+      await instance.close({ silent: true }).catch(() => {});
+      throwIfAborted();
+    }
     browsers.set(key, instance);
+    await supervisor?.trackNewChildren({ adoptLabel: 'screen-kit remotion-browser' });
     return instance;
   };
 
@@ -804,20 +842,19 @@ async function withRemotionSession(
     targetColorSpace === 'p3' ? P3_CHROMIUM_OPTIONS : undefined;
 
   const remotionCancel = signal ? makeCancelSignal() : null;
-  const onAbort = remotionCancel ? () => remotionCancel.cancel() : null;
+  const onAbort = signal
+    ? () => {
+        remotionCancel?.cancel();
+        void closeTrackedBrowsers();
+      }
+    : null;
   if (signal && onAbort) {
     if (signal.aborted) {
-      remotionCancel.cancel();
+      onAbort();
     } else {
       signal.addEventListener('abort', onAbort, { once: true });
     }
   }
-
-  const throwIfAborted = () => {
-    if (signal?.aborted) {
-      throw Error(abortMessage);
-    }
-  };
 
   try {
     throwIfAborted();
@@ -868,9 +905,7 @@ async function withRemotionSession(
     if (signal && onAbort) {
       signal.removeEventListener('abort', onAbort);
     }
-    for (const instance of browsers.values()) {
-      await instance.close({ silent: true }).catch(() => {});
-    }
+    await closeTrackedBrowsers();
     await rm(tempDir, { recursive: true, force: true });
   }
 }
@@ -894,6 +929,7 @@ export async function renderTimeline({
   browserExecutable = process.env.REMOTION_BROWSER_EXECUTABLE ?? null,
   logLevel = 'error',
   signal,
+  supervisor,
   scratchDir,
 } = {}) {
   const { timeline, timelineFile, baseDir } = await loadTimelineInput(timelineInput, cwd);
@@ -916,6 +952,7 @@ export async function renderTimeline({
       browserExecutable,
       logLevel,
       signal,
+      supervisor,
       scratchDir,
       abortMessage: 'Timeline render aborted',
     },
@@ -1008,6 +1045,20 @@ export async function renderTimeline({
           });
         } else {
           const crf = target.codec === 'vp9' ? 20 : 15;
+          let trackedRenderStart = false;
+          let trackedMuxing = false;
+          const onProgress = supervisor
+            ? ({ renderedFrames, stitchStage }) => {
+                if (!trackedRenderStart && renderedFrames > 0) {
+                  trackedRenderStart = true;
+                  void supervisor.trackNewChildren({ adoptLabel: 'screen-kit compositor' });
+                }
+                if (!trackedMuxing && stitchStage === 'muxing') {
+                  trackedMuxing = true;
+                  void supervisor.trackNewChildren({ adoptLabel: 'screen-kit compositor' });
+                }
+              }
+            : undefined;
           await remotion(renderMedia, {
             serveUrl,
             port,
@@ -1029,6 +1080,7 @@ export async function renderTimeline({
                 }
               : {}),
             ...(cancelSignal ? { cancelSignal } : {}),
+            ...(onProgress ? { onProgress } : {}),
             overwrite: true,
             ...(concurrency !== undefined ? { concurrency } : {}),
             logLevel,
@@ -1107,6 +1159,7 @@ export async function renderTimelineStills({
   browserExecutable = process.env.REMOTION_BROWSER_EXECUTABLE ?? null,
   logLevel = 'error',
   signal,
+  supervisor,
   scratchDir,
 } = {}) {
   if (!outDir) {
@@ -1155,6 +1208,7 @@ export async function renderTimelineStills({
       browserExecutable,
       logLevel,
       signal,
+      supervisor,
       scratchDir,
       abortMessage: 'Timeline still render aborted',
     },
@@ -1404,6 +1458,7 @@ export async function renderTimelinePreview({
   browserExecutable = process.env.REMOTION_BROWSER_EXECUTABLE ?? null,
   logLevel = 'error',
   signal,
+  supervisor,
   scratchDir,
 } = {}) {
   const destArg = outDir ?? out;
@@ -1459,6 +1514,7 @@ export async function renderTimelinePreview({
       browserExecutable,
       logLevel,
       signal,
+      supervisor,
       scratchDir,
       abortMessage: 'Timeline preview aborted',
     },

@@ -324,6 +324,8 @@ export async function createBrowserCapture({
   executablePath,
   playwright,
   headless = true,
+  signal,
+  supervisor,
 } = {}) {
   if (!out) throw Error('Browser capture needs an output directory');
   if (!Number.isFinite(scale) || scale <= 0) throw Error('Browser scale must be positive');
@@ -331,10 +333,28 @@ export async function createBrowserCapture({
   out = resolve(cwd, out);
   await mkdir(out, { recursive: true });
 
+  const toAbortError = (sig) => {
+    if (sig?.reason instanceof Error) return sig.reason;
+    const message =
+      typeof sig?.reason === 'string' && sig.reason.length > 0 ? sig.reason : 'Browser capture aborted';
+    return new DOMException(message, 'AbortError');
+  };
+
   let browser = null;
   let activeContext = null;
 
+  const onSignalAbort = () => {
+    void close();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      throw toAbortError(signal);
+    }
+    signal.addEventListener('abort', onSignalAbort, { once: true });
+  }
+
   async function ensureBrowser(recipe) {
+    if (signal?.aborted) throw toAbortError(signal);
     if (browser) return browser;
     const pw = playwright ?? await import('playwright-core');
     const chromium = pw.chromium;
@@ -343,12 +363,20 @@ export async function createBrowserCapture({
       : resolveChromiumExecutable({ playwrightChromium: chromium, executablePath });
     browser = await chromium.launch({
       headless,
+      handleSIGINT: false,
+      handleSIGTERM: false,
+      handleSIGHUP: false,
       ...(resolvedExecutable ? { executablePath: resolvedExecutable } : {}),
       args: [
         '--force-color-profile=display-p3-d65',
         ...(recipe?.browserArgs ?? []),
       ],
     });
+    if (signal?.aborted) {
+      await close();
+      throw toAbortError(signal);
+    }
+    await supervisor?.trackNewChildren({ adoptLabel: 'screen-kit browser' });
     return browser;
   }
 
@@ -836,6 +864,9 @@ export async function createBrowserCapture({
   }
 
   async function close() {
+    if (signal) {
+      signal.removeEventListener('abort', onSignalAbort);
+    }
     await closeActiveContext();
     if (browser) {
       const activeBrowser = browser;

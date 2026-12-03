@@ -1243,6 +1243,7 @@ export async function createBrowserTakeCapture({
   writeFrame = writeFile,
   onPhaseChange,
   signal,
+  supervisor,
 } = {}) {
   if (!out) throw Error('Browser take capture needs an output directory');
   if (captureMode !== undefined) validateCaptureMode(captureMode);
@@ -1332,6 +1333,7 @@ export async function createBrowserTakeCapture({
     const viewport = normalizeViewport(recipe.viewport ?? [1440, 810], dsf);
     const url = storyUrl(base ?? recipe.base, recipe, recipe.themes?.[0] ?? 'dark');
     const effectiveSignal = callOptions?.signal ?? recipe?.signal ?? signal;
+    const effectiveSupervisor = callOptions?.supervisor ?? supervisor;
     throwIfAborted(effectiveSignal);
 
     // Transition synchronously to `launching` before the first `await` so concurrent `capture()` calls fail fast.
@@ -1349,6 +1351,15 @@ export async function createBrowserTakeCapture({
     let chunkWriteChain = Promise.resolve();
     const pendingWrites = [];
     let drained = false;
+
+    const onCaptureAbort = () => {
+      screencasting = false;
+      tabCaptureActive = false;
+      void cleanupActive();
+    };
+    if (effectiveSignal) {
+      effectiveSignal.addEventListener('abort', onCaptureAbort, { once: true });
+    }
 
     const detachScreencastListener = () => {
       const cdpTarget = screencastCdp ?? activeCdp;
@@ -1472,9 +1483,18 @@ export async function createBrowserTakeCapture({
       throwIfAborted(effectiveSignal);
       activeBrowser = await chromium.launch({
         headless: mode === 'headless',
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        handleSIGHUP: false,
         ...(resolvedExecutable ? { executablePath: resolvedExecutable } : {}),
         args: launchArgs,
       });
+
+      if (effectiveSignal?.aborted) {
+        await cleanupActive();
+        throw toAbortError(effectiveSignal);
+      }
+      await effectiveSupervisor?.trackNewChildren({ adoptLabel: 'screen-kit browser' });
 
       throwIfAborted(effectiveSignal);
       activeContext = await activeBrowser.newContext({
@@ -2469,13 +2489,25 @@ export async function createBrowserTakeCapture({
           kind: 'browser-take',
         },
       };
+    } catch (error) {
+      if (effectiveSignal?.aborted) {
+        throw toAbortError(effectiveSignal);
+      }
+      throw error;
     } finally {
+      if (effectiveSignal) {
+        effectiveSignal.removeEventListener('abort', onCaptureAbort);
+      }
       if (!drained && !runnerClosed && phase !== 'closed') {
         setPhase('draining');
       }
       screencasting = false;
       detachScreencastListener();
-      await stopTabCapture();
+      if (!effectiveSignal?.aborted) {
+        await stopTabCapture();
+      } else {
+        tabCaptureActive = false;
+      }
       await Promise.allSettled(pendingWrites);
       await cleanupActive();
       if (previousFrontmost) {

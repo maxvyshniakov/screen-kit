@@ -1,0 +1,486 @@
+import { execFile } from 'node:child_process';
+import { constants as osConstants } from 'node:os';
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, Math.max(0, ms)));
+
+const PS_LINE_RE =
+  /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s*(.*)$/;
+
+export const HANDLED_SIGNALS = Object.freeze(['SIGTERM', 'SIGINT', 'SIGHUP']);
+
+/** Return POSIX `128 + signalNumber` exit code (`SIGHUP` -> 129, `SIGINT` -> 130, `SIGTERM` -> 143). */
+export function signalExitCode(sig) {
+  const num = typeof sig === 'number' ? sig : osConstants.signals?.[sig];
+  if (Number.isInteger(num) && num > 0) {
+    return 128 + num;
+  }
+  return 1;
+}
+
+/** Whether optional Spawnfather adoption should be enabled for this process environment. */
+export function shouldEnableSpawnfatherAdoption(env = process.env) {
+  if (env.SCREEN_KIT_SPAWNFATHER === '0') return false;
+  if (env.SCREEN_KIT_SPAWNFATHER === '1') return true;
+  return !env.NODE_TEST_CONTEXT;
+}
+
+/** Parse one line of `LC_ALL=C TZ=UTC ps -ax -o pid=,ppid=,pgid=,stat=,lstart=,command=`. */
+export function parsePsLine(line) {
+  if (typeof line !== 'string' || !line.trim()) return null;
+  const match = PS_LINE_RE.exec(line);
+  if (!match) return null;
+  const pid = Number.parseInt(match[1], 10);
+  const ppid = Number.parseInt(match[2], 10);
+  const pgid = Number.parseInt(match[3], 10);
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || !Number.isInteger(pgid)) {
+    return null;
+  }
+  return {
+    pid,
+    ppid,
+    pgid,
+    stat: match[4],
+    lstart: match[5].replace(/\s+/g, ' ').trim(),
+    command: match[6].trim(),
+  };
+}
+
+function defaultExec(file, args, options = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = execFile(file, args, options, (error, stdout, stderr) => {
+      if (error) {
+        error.stdout = stdout;
+        error.stderr = stderr;
+        rejectPromise(error);
+        return;
+      }
+      resolvePromise({ stdout, stderr, pid: child.pid });
+    });
+  });
+}
+
+/**
+ * Read the OS process table via `ps`, excluding the `ps` helper itself and zombie (`Z*`) entries.
+ */
+export async function readProcessTable({ runExec = defaultExec } = {}) {
+  const result = await runExec(
+    'ps',
+    ['-ax', '-o', 'pid=,ppid=,pgid=,stat=,lstart=,command='],
+    {
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 5000,
+      env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+    }
+  );
+  const stdout = typeof result === 'string' ? result : result?.stdout ?? '';
+  const psPid = typeof result === 'object' && Number.isInteger(result?.pid) ? result.pid : null;
+  const rows = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const parsed = parsePsLine(line);
+    if (!parsed) continue;
+    if (psPid !== null && parsed.pid === psPid) continue;
+    if (parsed.stat.startsWith('Z')) continue;
+    rows.push(parsed);
+  }
+  return rows;
+}
+
+function collectAncestors(byPid, rootPid) {
+  const excluded = new Set([0, 1, rootPid]);
+  let cursor = byPid.get(rootPid);
+  while (cursor && cursor.ppid > 1 && !excluded.has(cursor.ppid)) {
+    excluded.add(cursor.ppid);
+    cursor = byPid.get(cursor.ppid);
+  }
+  return excluded;
+}
+
+function expectedLstartOf(entry) {
+  if (typeof entry === 'string') return entry;
+  if (entry && typeof entry === 'object' && typeof entry.lstart === 'string') return entry.lstart;
+  return null;
+}
+
+/**
+ * Collect all live processes owned by `rootPid`:
+ * - live `ppid` descendants of `rootPid`
+ * - verified `(pid, lstart)` entries in `tracked` (and their descendants)
+ * - live members of any verified child-led process group (`pgid === pid && pgid !== rootPgid`)
+ * Never includes `{ 0, 1, rootPid, ...ancestors(rootPid) }`.
+ */
+export function collectOwnedTargets(table, rootPid = process.pid, tracked = new Map()) {
+  const byPid = new Map();
+  const childrenByPpid = new Map();
+  const membersByPgid = new Map();
+
+  for (const row of table) {
+    if (!row || row.stat?.startsWith('Z')) continue;
+    byPid.set(row.pid, row);
+    if (!childrenByPpid.has(row.ppid)) childrenByPpid.set(row.ppid, []);
+    childrenByPpid.get(row.ppid).push(row);
+    if (row.pgid > 1) {
+      if (!membersByPgid.has(row.pgid)) membersByPgid.set(row.pgid, []);
+      membersByPgid.get(row.pgid).push(row);
+    }
+  }
+
+  const excluded = collectAncestors(byPid, rootPid);
+  const rootRow = byPid.get(rootPid) ?? null;
+  const rootPgid = rootRow?.pgid ?? null;
+
+  const owned = new Map();
+  const groupLeaders = new Map();
+  const queue = [];
+
+  const enqueue = (row) => {
+    if (!row || excluded.has(row.pid) || owned.has(row.pid)) return;
+    owned.set(row.pid, row);
+    queue.push(row);
+  };
+
+  for (const child of childrenByPpid.get(rootPid) ?? []) {
+    enqueue(child);
+  }
+
+  if (tracked instanceof Map) {
+    for (const [pid, meta] of tracked.entries()) {
+      const expected = expectedLstartOf(meta);
+      const row = byPid.get(pid);
+      if (!row || !expected || row.lstart !== expected) continue;
+      enqueue(row);
+    }
+  }
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    for (const child of childrenByPpid.get(current.pid) ?? []) {
+      enqueue(child);
+    }
+    if (current.pgid === current.pid && current.pgid > 1 && current.pgid !== rootPgid) {
+      if (!groupLeaders.has(current.pgid)) {
+        groupLeaders.set(current.pgid, current);
+        for (const member of membersByPgid.get(current.pgid) ?? []) {
+          enqueue(member);
+        }
+      }
+    }
+  }
+
+  return {
+    targets: [...owned.values()],
+    groupLeaders: [...groupLeaders.values()],
+    rootPgid,
+  };
+}
+
+function safeKill(killFn, pid, sig) {
+  try {
+    killFn(pid, sig);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reap all owned descendants and verified tracked processes:
+ * 1. Snapshot owned targets and send `SIGTERM` (to verified child group leaders `-pgid` and each target `pid`).
+ * 2. Poll `ps` through `graceMs`, picking up any processes forked during grace.
+ * 3. Re-verify `(pid, lstart)` identity and send `SIGKILL` to survivors, waiting up to `killWaitMs`.
+ * With `forceKillOnly: true`, skip `SIGTERM` and grace wait and send `SIGKILL` immediately.
+ */
+export async function reapProcessTree({
+  rootPid = process.pid,
+  tracked = new Map(),
+  graceMs = 500,
+  killWaitMs = 500,
+  pollMs = 25,
+  forceKillOnly = false,
+  readTable = readProcessTable,
+  killFn = process.kill,
+} = {}) {
+  const known = new Map();
+  if (tracked instanceof Map) {
+    for (const [pid, meta] of tracked.entries()) {
+      const lstart = expectedLstartOf(meta);
+      if (lstart) known.set(pid, lstart);
+    }
+  }
+
+  const readSafe = async () => {
+    try {
+      return await readTable();
+    } catch {
+      return [];
+    }
+  };
+
+  let table = await readSafe();
+  let owned = collectOwnedTargets(table, rootPid, known);
+  for (const row of owned.targets) {
+    known.set(row.pid, row.lstart);
+  }
+
+  if (owned.targets.length === 0) {
+    return { signaled: 0, killed: 0, remaining: [] };
+  }
+
+  const signaledPids = new Set();
+  const signaledGroups = new Set();
+  const killedPids = new Set();
+
+  const signalOwned = (snapshot, sig, onlyNew = false) => {
+    for (const leader of snapshot.groupLeaders) {
+      if (known.get(leader.pid) !== leader.lstart) continue;
+      if (onlyNew && signaledGroups.has(leader.pgid)) continue;
+      safeKill(killFn, -leader.pgid, sig);
+      if (sig === 'SIGTERM') signaledGroups.add(leader.pgid);
+    }
+    for (const target of snapshot.targets) {
+      if (known.get(target.pid) !== target.lstart) continue;
+      if (onlyNew && signaledPids.has(target.pid)) continue;
+      safeKill(killFn, target.pid, sig);
+      if (sig === 'SIGTERM') signaledPids.add(target.pid);
+      if (sig === 'SIGKILL') killedPids.add(target.pid);
+    }
+  };
+
+  if (!forceKillOnly) {
+    signalOwned(owned, 'SIGTERM', false);
+
+    const termDeadline = Date.now() + Math.max(0, graceMs);
+    while (Date.now() < termDeadline) {
+      await sleep(Math.min(pollMs, Math.max(1, termDeadline - Date.now())));
+      table = await readSafe();
+      owned = collectOwnedTargets(table, rootPid, known);
+      if (owned.targets.length === 0) {
+        return { signaled: signaledPids.size, killed: 0, remaining: [] };
+      }
+      for (const row of owned.targets) {
+        if (!known.has(row.pid)) known.set(row.pid, row.lstart);
+      }
+      signalOwned(owned, 'SIGTERM', true);
+    }
+
+    table = await readSafe();
+    owned = collectOwnedTargets(table, rootPid, known);
+    for (const row of owned.targets) {
+      if (!known.has(row.pid)) known.set(row.pid, row.lstart);
+    }
+    if (owned.targets.length === 0) {
+      return { signaled: signaledPids.size, killed: 0, remaining: [] };
+    }
+  }
+
+  signalOwned(owned, 'SIGKILL', false);
+
+  const killDeadline = Date.now() + Math.max(0, killWaitMs);
+  while (Date.now() < killDeadline) {
+    await sleep(Math.min(pollMs, Math.max(1, killDeadline - Date.now())));
+    table = await readSafe();
+    owned = collectOwnedTargets(table, rootPid, known);
+    if (owned.targets.length === 0) {
+      return { signaled: signaledPids.size, killed: killedPids.size, remaining: [] };
+    }
+    for (const row of owned.targets) {
+      if (!known.has(row.pid)) known.set(row.pid, row.lstart);
+    }
+    signalOwned(owned, 'SIGKILL', false);
+  }
+
+  table = await readSafe();
+  owned = collectOwnedTargets(table, rootPid, known);
+  return {
+    signaled: signaledPids.size,
+    killed: killedPids.size,
+    remaining: owned.targets.map((row) => row.pid),
+  };
+}
+
+function findCallerSpawnfatherEntry(entries, table, rootPid) {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const byPid = new Map(table.map((row) => [row.pid, row]));
+  const rootRow = byPid.get(rootPid) ?? null;
+  const rootPgid = rootRow?.pgid ?? null;
+
+  // Ordered from closest (rootPid) to furthest ancestor so we prefer the tightest caller entry.
+  const ancestorChain = [];
+  const seen = new Set();
+  let cursorPid = rootPid;
+  while (Number.isInteger(cursorPid) && cursorPid > 1 && !seen.has(cursorPid)) {
+    seen.add(cursorPid);
+    ancestorChain.push(cursorPid);
+    cursorPid = byPid.get(cursorPid)?.ppid ?? 0;
+  }
+
+  const running = entries.filter((entry) => entry && entry.state === 'running');
+  for (const ancestorPid of ancestorChain) {
+    const byAncestor = running.find((entry) => entry.pid === ancestorPid);
+    if (byAncestor) return byAncestor;
+  }
+  if (rootPgid && rootPgid > 1) {
+    const byPgid = running.find((entry) => entry.pgid === rootPgid);
+    if (byPgid) return byPgid;
+  }
+  return null;
+}
+
+/**
+ * Create a per-run process supervisor that owns an `AbortController`, tracks `(pid, lstart)`
+ * of spawned children for PID-reuse-safe reaping, and optionally adopts browser/compositor
+ * children under the caller's Spawnfather entry when Spawnfather is installed.
+ */
+export function createProcessSupervisor({
+  rootPid = process.pid,
+  adopt = false,
+  spawnfatherBin = 'spawnfather',
+  env = process.env,
+  readTable = readProcessTable,
+  runExec = defaultExec,
+  killFn = process.kill,
+} = {}) {
+  const controller = new AbortController();
+  const tracked = new Map();
+  const adoptedKeys = new Set();
+  const adoptedPids = new Set();
+  const adoptEnabled = Boolean(adopt) && env.SCREEN_KIT_SPAWNFATHER !== '0';
+
+  let spawnfatherProbePromise = null;
+
+  const probeSpawnfather = async (table) => {
+    if (!adoptEnabled) return { available: false, caller: null };
+    if (!spawnfatherProbePromise) {
+      spawnfatherProbePromise = (async () => {
+        try {
+          const cap = await runExec(spawnfatherBin, ['capabilities', '--json'], {
+            encoding: 'utf8',
+            timeout: 2000,
+            maxBuffer: 1024 * 1024,
+            env,
+          });
+          const capText = typeof cap === 'string' ? cap : cap?.stdout ?? '';
+          const parsedCap = JSON.parse(capText);
+          if (parsedCap?.tool !== 'spawnfather') {
+            return { available: false, caller: null };
+          }
+          const list = await runExec(spawnfatherBin, ['list', '--json'], {
+            encoding: 'utf8',
+            timeout: 2000,
+            maxBuffer: 4 * 1024 * 1024,
+            env,
+          });
+          const listText = typeof list === 'string' ? list : list?.stdout ?? '';
+          const parsedList = JSON.parse(listText);
+          const entries = Array.isArray(parsedList?.entries)
+            ? parsedList.entries
+            : Array.isArray(parsedList)
+              ? parsedList
+              : [];
+          const currentTable = table ?? (await readTable().catch(() => []));
+          const caller = findCallerSpawnfatherEntry(entries, currentTable, rootPid);
+          return { available: true, caller };
+        } catch {
+          return { available: false, caller: null };
+        }
+      })();
+    }
+    return spawnfatherProbePromise;
+  };
+
+  const adoptPid = async (pid, caller, adoptLabel) => {
+    const args = ['adopt', String(pid)];
+    if (caller.keep === 'owner' || caller.keep === 'session') {
+      args.push('--keep-for', caller.keep);
+    }
+    if (typeof caller.lane === 'string' && caller.lane.length > 0) {
+      args.push('--lane', caller.lane);
+    }
+    if (!caller.no_ttl && typeof caller.ttl_left === 'number' && Number.isFinite(caller.ttl_left) && caller.ttl_left > 0) {
+      args.push('--ttl', `${Math.max(60, Math.ceil(caller.ttl_left))}s`);
+    }
+    if (typeof adoptLabel === 'string' && adoptLabel.length > 0) {
+      args.push('--label', adoptLabel);
+    }
+    try {
+      await runExec(spawnfatherBin, args, {
+        encoding: 'utf8',
+        timeout: 2000,
+        maxBuffer: 256 * 1024,
+        env,
+      });
+    } catch {
+      // Refusals (tty, already exited, missing session, etc.) are silent no-ops.
+    }
+  };
+
+  async function trackNewChildren({ adoptLabel } = {}) {
+    let table;
+    try {
+      table = await readTable();
+    } catch {
+      return [];
+    }
+    const { targets, rootPgid } = collectOwnedTargets(table, rootPid, tracked);
+    const newlyTracked = [];
+    for (const row of targets) {
+      if (tracked.get(row.pid) !== row.lstart) {
+        tracked.set(row.pid, row.lstart);
+        newlyTracked.push(row);
+      }
+    }
+
+    if (adoptEnabled && newlyTracked.length > 0 && !controller.signal.aborted) {
+      const sf = await probeSpawnfather(table);
+      if (sf.available && sf.caller) {
+        const newlyTrackedPids = new Set(newlyTracked.map((row) => row.pid));
+        const toAdopt = newlyTracked.filter((row) => {
+          const key = `${row.pid}:${row.lstart}`;
+          if (adoptedKeys.has(key)) return false;
+          // Adopt direct children, new child group leaders, or roots of newly discovered subtrees.
+          const isDirectChild = row.ppid === rootPid;
+          const isGroupLeader = row.pgid === row.pid && row.pgid > 1 && row.pgid !== rootPgid;
+          const parentAlreadyCovered = adoptedPids.has(row.ppid) || newlyTrackedPids.has(row.ppid);
+          return isDirectChild || isGroupLeader || !parentAlreadyCovered;
+        });
+
+        for (const row of toAdopt) {
+          if (controller.signal.aborted) break;
+          const key = `${row.pid}:${row.lstart}`;
+          adoptedKeys.add(key);
+          adoptedPids.add(row.pid);
+          await adoptPid(row.pid, sf.caller, adoptLabel);
+        }
+      }
+    }
+
+    return newlyTracked;
+  }
+
+  function abort(reason) {
+    if (!controller.signal.aborted) {
+      controller.abort(reason);
+    }
+  }
+
+  function reap(options = {}) {
+    return reapProcessTree({
+      rootPid,
+      tracked,
+      readTable,
+      killFn,
+      ...options,
+    });
+  }
+
+  return {
+    rootPid,
+    controller,
+    signal: controller.signal,
+    tracked,
+    adoptedKeys,
+    abort,
+    trackNewChildren,
+    reap,
+  };
+}

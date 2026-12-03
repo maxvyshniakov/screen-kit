@@ -9,8 +9,8 @@ export const TEST_GROUPS = {
   'browser tests': { files: ['browser', 'take-browser'], seconds: 3, memory: 0.3 },
   'pipeline tests': {
     files: ['benchmark-pipeline', 'living-docs', 'architecture-foundation', 'architecture-seams', 'wave7-regressions',
-      'core-review', 'publish', 'timeline', 'catalog', 'images'],
-    seconds: 70,
+      'core-review', 'publish', 'timeline', 'catalog', 'images', 'signal-teardown'],
+    seconds: 85,
     heavy: true,
     memory: 3.5,
   },

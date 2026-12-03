@@ -7,7 +7,38 @@ import { pathToFileURL } from 'node:url';
 export const VERSION = '0.2.0';
 export const hash = data => createHash('sha256').update(data).digest('hex');
 
-const sleep = (ms) => new Promise((done) => setTimeout(done, Math.max(0, ms)));
+function toAbortError(signal, fallback = 'Operation aborted') {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const message =
+    typeof signal?.reason === 'string' && signal.reason.length > 0 ? signal.reason : fallback;
+  return new DOMException(message, 'AbortError');
+}
+
+function throwIfAborted(signal, fallback) {
+  if (signal?.aborted) {
+    throw toAbortError(signal, fallback);
+  }
+}
+
+function sleep(ms, signal) {
+  throwIfAborted(signal);
+  const waitMs = Math.max(0, ms);
+  if (waitMs === 0) return Promise.resolve();
+  if (!signal) {
+    return new Promise((done) => setTimeout(done, waitMs));
+  }
+  return new Promise((done, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(toAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      done();
+    }, waitMs);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 export async function loadConfiguration(file, cwd = process.cwd()) {
   const path = resolve(cwd, file);
@@ -50,12 +81,15 @@ async function fileExists(path) {
   }
 }
 
-async function isUrlReachable(url, timeoutMs = 1500) {
+async function isUrlReachable(url, timeoutMs = 1500, signal) {
+  if (signal?.aborted) return false;
   try {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const effectiveSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
     const res = await fetch(url, {
       method: 'GET',
       redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: effectiveSignal,
     });
     await res.body?.cancel().catch(() => {});
     return res.status < 500;
@@ -159,13 +193,16 @@ function validateServerConfig(server) {
  * Reuses an already-running server without touching it; otherwise spawns `server.command`
  * in a detached process group and guarantees `SIGTERM` -> `SIGKILL` teardown in `finally`.
  */
-export async function withManagedServer(server, defaultCwd, fn) {
+export async function withManagedServer(server, defaultCwd, fn, { signal, supervisor } = {}) {
   if (!server) return fn(null);
+  throwIfAborted(signal, 'Managed server startup aborted');
   const { readyTimeout } = validateServerConfig(server);
 
-  if (await isUrlReachable(server.url)) {
+  if (await isUrlReachable(server.url, 1500, signal)) {
+    throwIfAborted(signal, 'Managed server startup aborted');
     return fn({ url: server.url, reused: true, pid: null });
   }
+  throwIfAborted(signal, 'Managed server startup aborted');
 
   const serverCwd = resolve(defaultCwd, server.cwd ?? '.');
   const mergedEnv = { ...process.env, ...server.env };
@@ -184,6 +221,7 @@ export async function withManagedServer(server, defaultCwd, fn) {
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
+  void supervisor?.trackNewChildren({ adoptLabel: 'screen-kit server' });
 
   let logTail = '';
   const appendChunk = (chunk) => {
@@ -224,12 +262,14 @@ export async function withManagedServer(server, defaultCwd, fn) {
   try {
     const deadline = Date.now() + readyTimeout;
     while (true) {
+      throwIfAborted(signal, 'Managed server startup aborted');
       if (spawnError) {
         throw Error(`Managed server failed to start: ${spawnError.message}`);
       }
-      if (await isUrlReachable(server.url, Math.min(1500, Math.max(250, deadline - Date.now())))) {
+      if (await isUrlReachable(server.url, Math.min(1500, Math.max(250, deadline - Date.now())), signal)) {
         break;
       }
+      throwIfAborted(signal, 'Managed server startup aborted');
       if (exited) {
         const detail = logTail.trim();
         throw Error(
@@ -244,9 +284,10 @@ export async function withManagedServer(server, defaultCwd, fn) {
             (detail ? `: ${detail}` : '')
         );
       }
-      await sleep(100);
+      await sleep(100, signal);
     }
 
+    throwIfAborted(signal, 'Managed server startup aborted');
     return await fn({ url: server.url, reused: false, pid: child.pid });
   } finally {
     process.off('exit', onProcessExit);
@@ -341,6 +382,8 @@ export async function captureRun({
   only,
   changedOnly = false,
   manifest,
+  signal,
+  supervisor,
 } = {}) {
   const recipes = selectedRecipes(config, only);
   if (config?.server) validateServerConfig(config.server);
@@ -389,6 +432,7 @@ export async function captureRun({
   try {
     await withManagedServer(needsCapture ? config.server : null, cwd, async () => {
       for (const [name, recipe] of recipes) {
+        throwIfAborted(signal, 'Capture aborted');
         if (skippedNames.has(name)) continue;
 
         const start = Date.now();
@@ -411,6 +455,8 @@ export async function captureRun({
               ...(recipe.scale ? { scale: recipe.scale } : {}),
               ...(recipe.captureMode !== undefined ? { captureMode: recipe.captureMode } : {}),
               ...(recipe.captureBackend !== undefined ? { captureBackend: recipe.captureBackend } : {}),
+              ...(signal ? { signal } : {}),
+              ...(supervisor ? { supervisor } : {}),
             });
             delete artifact.eventTrackData;
             const exportPath = join(out, `${name}.${recipe.format}`);
@@ -428,11 +474,18 @@ export async function captureRun({
               out,
               base: effectiveBase,
               ...(recipe.scale ? { scale: recipe.scale } : {}),
+              ...(signal ? { signal } : {}),
+              ...(supervisor ? { supervisor } : {}),
             });
             if (video && recipe.source !== 'terminal' && resolve(artifact.file) !== join(out, `${name}.${recipe.format}`)) {
               const { renderVideo } = await import('./video.mjs');
               const output = join(out, `${name}.${recipe.format}`);
-              const encoded = await renderVideo({ input: artifact.videoInput ?? artifact.file, output, fps: recipe.fps });
+              const encoded = await renderVideo({
+                input: artifact.videoInput ?? artifact.file,
+                output,
+                fps: recipe.fps,
+                ...(signal ? { signal } : {}),
+              });
               Object.assign(artifact, encoded, { videoInput: artifact.videoInput ?? artifact.file });
             }
           }
@@ -483,7 +536,7 @@ export async function captureRun({
           await save();
         }
       }
-    });
+    }, { signal, supervisor });
     report.status = 'complete';
     if (!changedOnly) return report;
 
@@ -549,6 +602,8 @@ export async function runPipeline({
   captureOptions = {},
   renderOptions = {},
   reviewOptions = {},
+  signal,
+  supervisor,
 } = {}) {
   let config = configInput;
   let cwd = resolve(cwdInput);
@@ -645,27 +700,30 @@ export async function runPipeline({
   }
 
   if (needsExecution) {
-    const [
-      { captureBrowserTake, validateEventTrack },
-      { compileTimeline },
-      { renderTimeline, renderTimelinePreview },
-      { probeVideo },
-      { reviewVideo },
-      narrationMod,
-    ] = await Promise.all([
-      import('./take-browser.mjs'),
-      import('./timeline.mjs'),
-      import('./render-timeline.mjs'),
-      import('./video.mjs'),
-      import('./review-video.mjs'),
-      narrationConfig ? import('./narration.mjs') : Promise.resolve(null),
-    ]);
+    try {
+      throwIfAborted(signal, 'Pipeline aborted');
+      const [
+        { captureBrowserTake, validateEventTrack },
+        { compileTimeline },
+        { renderTimeline, renderTimelinePreview },
+        { probeVideo },
+        { reviewVideo },
+        narrationMod,
+      ] = await Promise.all([
+        import('./take-browser.mjs'),
+        import('./timeline.mjs'),
+        import('./render-timeline.mjs'),
+        import('./video.mjs'),
+        import('./review-video.mjs'),
+        narrationConfig ? import('./narration.mjs') : Promise.resolve(null),
+      ]);
 
-    const needsCaptureServer = recipes.some(([name]) => !skippedEntries.has(name)) && !reuseTake;
+      const needsCaptureServer = recipes.some(([name]) => !skippedEntries.has(name)) && !reuseTake;
 
-    await withManagedServer(needsCaptureServer ? config.server : null, cwd, async () => {
-      for (const [name, recipe] of recipes) {
-        if (skippedEntries.has(name)) continue;
+      await withManagedServer(needsCaptureServer ? config.server : null, cwd, async () => {
+        for (const [name, recipe] of recipes) {
+          throwIfAborted(signal, 'Pipeline aborted');
+          if (skippedEntries.has(name)) continue;
 
         const startMs = Date.now();
         const recipeHash = hash(JSON.stringify(recipe));
@@ -706,6 +764,8 @@ export async function runPipeline({
             ...(recipe.scale ? { scale: recipe.scale } : {}),
             ...(recipe.captureMode !== undefined ? { captureMode: recipe.captureMode } : {}),
             ...(recipe.captureBackend !== undefined ? { captureBackend: recipe.captureBackend } : {}),
+            ...(signal ? { signal } : {}),
+            ...(supervisor ? { supervisor } : {}),
             ...captureOptions,
           });
           eventTrack = artifact.eventTrackData;
@@ -801,11 +861,14 @@ export async function runPipeline({
         };
 
         if (previewOnly) {
+          throwIfAborted(signal, 'Pipeline aborted');
           const previewDir = join(recipeDir, 'preview');
           const preview = await renderTimelinePreview({
             timeline: timelinePath,
             outDir: previewDir,
             ...(colorSpace ? { colorSpace } : {}),
+            ...(signal ? { signal } : {}),
+            ...(supervisor ? { supervisor } : {}),
             ...renderOptions,
           });
           const primaryArtifact = preview.contactSheet?.file ?? preview.stills?.[0]?.file ?? videoPath;
@@ -833,11 +896,14 @@ export async function runPipeline({
             preview,
           };
         } else {
+          throwIfAborted(signal, 'Pipeline aborted');
           const renderResult = await renderTimeline({
             timeline: timelinePath,
             outDir: recipeDir,
             ...(profiles ? { profiles } : {}),
             ...(colorSpace ? { colorSpace } : {}),
+            ...(signal ? { signal } : {}),
+            ...(supervisor ? { supervisor } : {}),
             ...renderOptions,
           });
 
@@ -875,6 +941,8 @@ export async function runPipeline({
               eventTrack: activeEventTrackPath,
               outDir: reviewDir,
               ...(videoOutput.id ? { outputId: videoOutput.id } : {}),
+              ...(signal ? { signal } : {}),
+              ...(supervisor ? { supervisor } : {}),
               ...reviewOptions,
             });
             if (!fullReview.ok) recipeOk = false;
@@ -937,7 +1005,12 @@ export async function runPipeline({
           };
         }
       }
-    });
+      }, { signal, supervisor });
+    } catch (error) {
+      runManifest.status = 'failed';
+      await saveManifest().catch(() => {});
+      throw error;
+    }
   }
 
   runManifest.status = allOk ? 'complete' : 'failed';
