@@ -31,15 +31,33 @@
 
 Instead of manually retaking, cropping, and re-framing dozens of screenshots every release:
 
-1. **Define recipes alongside your app or docs** (`screens.mjs` / `screen-kit.config.mjs`) — one entry per docs screenshot, dark/light theme stack, terminal animation, or feature demo video.
-2. **After any UI change, let an agent or script refresh everything in one command:**
+1. **Define recipes alongside your app or docs** (`docs/screens.mjs` or `screen-kit.config.mjs`) — one entry per docs screenshot, dark/light theme stack, terminal animation, or feature demo video.
+2. **First run — capture and seed still baselines:**
 
 ```sh
-screen-kit capture --config docs/screens.mjs --out docs/public/media
-screen-kit review --manifest docs/public/media/run.json --baseline docs/baselines
+# Capture all recipes (note: capture and status resolve --out/--manifest relative to the config folder: docs/)
+screen-kit capture --config docs/screens.mjs --out public/media
+
+# Seed approved still baselines (.png / .webp) into docs/baselines
+screen-kit review --manifest docs/public/media/run.json --baseline docs/baselines --update-baselines
 ```
 
-3. **Review what changed without clicking through every page** — `run.json` records the exact source git revision, SHA-256 hashes, dimensions, and checkpoints, while `review` generates side-by-side diffs and contact sheets so you only inspect real visual changes.
+*(For video recipes, run `screen-kit review --manifest docs/public/media/run.json --out-dir docs/review` to inspect the generated contact sheets; if you also want frame-level video baselines, copy the approved `<out-dir>/<recipe>/stills` into `docs/baselines/<recipe>/stills`.)*
+
+3. **Refresh anytime — check drift, recapture only what changed, and review diffs:**
+
+```sh
+# 1. Inspect recipe/source drift against the previous manifest
+screen-kit status --config docs/screens.mjs --manifest public/media/run.json
+
+# 2. Recapture only drifted recipes (--changed, or --only <name>)
+screen-kit capture --config docs/screens.mjs --out public/media --changed
+
+# 3. Verify hashes, dimensions, and write side-by-side still diffs (plus contact sheets for videos)
+screen-kit review --manifest docs/public/media/run.json --baseline docs/baselines --out-dir docs/review
+```
+
+4. **Review what changed without clicking through every page** — `run.json` records the exact source git revision, SHA-256 hashes, dimensions, and checkpoints, while `review --out-dir` writes side-by-side still comparisons and video contact sheets so you only inspect real visual changes. When an intentional UI change looks good, re-run with `--update-baselines` to accept the new still baselines.
 
 ---
 
@@ -79,6 +97,21 @@ bun add -D screen-kit
 # or
 npm install -D screen-kit
 ```
+
+### Chromium for browser capture
+
+`screen-kit` drives browser capture via `playwright-core`, which does not bundle a Chromium binary. Provide one in either of two ways:
+
+```sh
+# Option 1: Install Playwright's managed Chromium (using the bundled playwright-core CLI)
+bunx playwright-core install chromium
+# or: npx playwright-core install chromium
+
+# Option 2: Point to an existing local Chrome / Chromium binary
+export SCREEN_KIT_CHROMIUM_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+```
+
+If neither is set, `screen-kit` checks Playwright's browser cache and standard system Chrome/Chromium install paths automatically.
 
 ### System tools (macOS)
 
@@ -183,19 +216,21 @@ screen-kit run --config demo.screen-kit.mjs --out out/demo-uk \
 
 ## CLI Reference
 
+Run `screen-kit --help` for the authoritative list of commands and flags.
+
 | Command | Purpose |
 |---|---|
-| `screen-kit run` | Unified pipeline: `capture` → `timeline` → (`narrate`) → `preview` / `render` → `review`. Supports `--preview-only`, `--reuse-take`, `--profiles`, `--color-space`, `--narration`, `--burn-captions`, `--verify-cursor`. |
-| `screen-kit capture` | Record browser (`quality` / `headless`) or PTY terminal takes with provenance manifest (`run.json`) and `event-track.json`. |
+| `screen-kit run` | Unified pipeline: `capture` → `timeline` → (`narrate`) → `preview` / `render` → `review`. |
+| `screen-kit capture` | Record browser or PTY terminal takes with provenance manifest (`run.json`) and `event-track.json`. |
+| `screen-kit status` | Read-only inspection of recipe and source drift against an existing manifest. |
 | `screen-kit timeline` | Compile `event-track.json` + recipe into validated, renderer-neutral `timeline.json` v1. |
 | `screen-kit preview` | Render key step frames of `timeline.json` into a fast contact sheet. |
-| `screen-kit narrate` | Synthesize per-step speech (Gemini 2.5 Pro TTS or Kokoro), apply frame-hold video padding, run forced word alignment (`whisper` / `gemini` / `proportional`), and emit Netflix-validated `.srt`/`.vtt`. |
-| `screen-kit audio-mix` | Mix narration, procedural UI SFX (synced to ripples/keystrokes), and local or opt-in Lyria music beds with automatic voice ducking (`envelope` / `sidechain`) and `ebur128` verification. |
-| `screen-kit render` | Headlessly render `timeline.json` via Remotion 4 (`web-loop`, `youtube-master`, `shorts`, `--color-space p3`), or re-export `.cast`/`.gif`/video takes. |
-| `screen-kit review` | Verify provenance hashes, dimensions, cadence, freeze/black frames, `ebur128` loudness, Netflix caption rules, pixel-level cursor accuracy (`--verify-cursor`), baseline diffs, and optional `--multimodal` review. |
-| `screen-kit publish` | Export self-contained `--target web` bundles (VP9/AV1 WebM + H.264 MP4 + WebP poster + `embed.html` + `bundle.json`) or opt-in `--target youtube` uploads (`--dry-run` supported). |
-| `screen-kit asset` | Opt-in Imagen / Gemini Image API generator for non-UI assets only (stage wallpapers, YouTube thumbnails). Never synthesizes UI frames. |
-| `screen-kit status` | Read-only inspection of config and manifest provenance. |
+| `screen-kit narrate` | Synthesize per-step speech, apply frame-hold padding, align words, and emit `.srt`/`.vtt` captions. |
+| `screen-kit audio-mix` | Mix narration, procedural UI SFX, and music beds with voice ducking and `ebur128` checks. |
+| `screen-kit render` | Render `timeline.json` via Remotion 4, or re-export saved `.cast`/`.gif`/video takes. |
+| `screen-kit review` | Verify manifests, hashes, video/audio/caption quality, cursor accuracy, baseline diffs, and optional multimodal checks. |
+| `screen-kit publish` | Export self-contained web bundles or opt-in YouTube uploads (`--dry-run` supported). |
+| `screen-kit asset` | Opt-in Imagen / Gemini Image API generator for non-UI assets only (wallpapers, thumbnails). |
 
 ---
 
@@ -206,6 +241,7 @@ screen-kit run --config demo.screen-kit.mjs --out out/demo-uk \
 A scenario is a list of steps that run in order against a live `@xterm/headless` screen, so nothing depends on guessed start-up delays:
 
 ```js
+// terminal.screen-kit.mjs
 export default { recipes: { dashboard: {
   source: 'terminal', command: ['godfather'], columns: 156, rows: 43,
   theme: 'seti',                                   // 'ghostty' | 'seti' | 'prolight' | { bg, fg, palette }
@@ -225,12 +261,16 @@ export default { recipes: { dashboard: {
 } } };
 ```
 
-A step runs `waitFor` (all strings on screen, else it fails after `timeout`, 15 s by default, showing the screen), then `startCapture`, then its one action (`key`, `wheel`, `click` or `input`), then `hold`. The take ends when the last step does: end on a `hold` to leave a reading pause. The command may exit first, as a printing command does: later `waitFor` and `hold` steps see its last screen, while an action after the exit, or a nonzero exit status, fails the capture. Each `waitFor` is checked again on the saved take at the moment it was met. An output's name may not be another recipe's. An output's `at` and `start` count from `startCapture` (else from the take's beginning); a still defaults to the last screen, an animation to `startCapture` or else the application's first drawn screen. Other options: `fps` (4 by default), `fontSize`, `lineHeight`, `fontFamily`, `fontDir`. Re-render a saved take without running the application:
+A step runs `waitFor` (all strings on screen, else it fails after `timeout`, 15 s by default, showing the screen), then `startCapture`, then its one action (`key`, `wheel`, `click` or `input`), then `hold`. The take ends when the last step does: end on a `hold` to leave a reading pause. The command may exit first, as a printing command does: later `waitFor` and `hold` steps see its last screen, while an action after the exit, or a nonzero exit status, fails the capture. Each `waitFor` is checked again on the saved take at the moment it was met. An output's name may not be another recipe's. An output's `at` and `start` count from `startCapture` (else from the take's beginning); a still defaults to the last screen, an animation to `startCapture` or else the application's first drawn screen. Other options: `fps` (4 by default), `fontSize`, `lineHeight`, `fontFamily`, `fontDir`.
+
+Capture the recipe once (producing the configured outputs plus `out/screens/takes/dashboard.cast`), then re-render the saved take anytime without launching the application again:
 
 ```sh
-screen-kit render --input out/screens/takes/navigation.cast --out demo.webp --fps 4
-screen-kit render --input out/screens/takes/navigation.cast --out still.png --at 4
-screen-kit render --input out/screens/takes/navigation.cast --out demo.mp4 --fps 30
+screen-kit capture --config terminal.screen-kit.mjs --out out/screens
+
+screen-kit render --input out/screens/takes/dashboard.cast --out demo.webp --fps 4
+screen-kit render --input out/screens/takes/dashboard.cast --out still.png --at 4
+screen-kit render --input out/screens/takes/dashboard.cast --out demo.mp4 --fps 30
 ```
 
 ---

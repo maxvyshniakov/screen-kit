@@ -640,10 +640,31 @@ test('S3 unified Remotion session removes AbortSignal listeners symmetrically an
         cssP3Red[1] - cssSrgbRed[1],
         cssP3Red[2] - cssSrgbRed[2]
       );
-      if (process.platform === 'darwin') {
+      if (process.platform === 'darwin' || process.env.SCREEN_KIT_BROWSER_TESTS) {
         assert.ok(
           cssDist >= 50,
           `${label} CSS: expected distinct Display P3 red (${cssP3Red}) vs sRGB #ff0000 (${cssSrgbRed}), dist=${cssDist}`
+        );
+      } else {
+        t.diagnostic(
+          `${label} CSS: relaxing strict Display P3 vs sRGB separation on ${process.platform} without SCREEN_KIT_BROWSER_TESTS (cssDist=${cssDist.toFixed(1)}, p3=${cssP3Red}, srgb=${cssSrgbRed})`
+        );
+        // Under --force-color-profile=display-p3-d65, Skia maps sRGB #ff0000 to Display P3 (~[234, 51, 35]),
+        // never un-converted sRGB [255, 0, 0].
+        assert.ok(
+          cssSrgbRed[0] >= 210 &&
+            cssSrgbRed[0] < 245 &&
+            cssSrgbRed[1] >= 35 &&
+            cssSrgbRed[1] < 80 &&
+            cssSrgbRed[2] >= 20 &&
+            cssSrgbRed[2] < 70,
+          `${label} CSS: expected Display P3-converted sRGB #ff0000 (~[234,51,35]) on ${process.platform}, got (${cssSrgbRed})`
+        );
+        assert.ok(
+          cssP3Red[0] >= cssSrgbRed[0] - 2 &&
+            cssP3Red[1] <= cssSrgbRed[1] + 2 &&
+            cssP3Red[2] <= cssSrgbRed[2] + 2,
+          `${label} CSS: expected display-p3 stop (${cssP3Red}) to be at least as saturated as sRGB stop (${cssSrgbRed}) on ${process.platform}`
         );
       }
 
@@ -660,9 +681,10 @@ test('S3 unified Remotion session removes AbortSignal listeners symmetrically an
           vidP3Red[1] - vidSrgbRed[1],
           vidP3Red[2] - vidSrgbRed[2]
         );
+        const minVidDist = process.platform === 'darwin' ? 45 : 20;
         assert.ok(
-          vidDist >= 20,
-          `${label} <video>: expected distinct Display P3 red (${vidP3Red}) vs sRGB red (${vidSrgbRed}), dist=${vidDist}`
+          vidDist >= minVidDist,
+          `${label} <video>: expected distinct Display P3 red (${vidP3Red}) vs sRGB red (${vidSrgbRed}), dist=${vidDist} (min ${minVidDist})`
         );
       });
     }

@@ -53,9 +53,25 @@ Standards pass (6 findings, including the two catalog/report findings above):
 
 One correction round was applied. No second reviewer pass was used to claim convergence.
 
-## Subsequent edited-video work
+## Edited-video, narration, and publishing increments
 
-Raw recording and reuse are available. The earlier video-first design's renderer-neutral
-editing timeline, stage/camera composition, cursor/gesture overlays, captions and narration
-remain a separate increment. Retina cadence and P3 video need explicit physical/encoded
-acceptance. These are not represented as completed by screenshot or short-recording tests.
+The subsequent edited-video tracks from [docs/SPEC.md](SPEC.md) are now implemented:
+
+- **Renderer-neutral timeline & Remotion 4 renderer:** `timeline.json` v1 compilation and validation,
+  stage/window chrome (`macos-inset`, `macos`, `browser`, `device`, `none`), camera choreography,
+  screen-space overlays (cursor, click ripples, wheel/gesture indicators, keystroke pills, captions),
+  fast preview contact sheets (`preview`), and headless Remotion 4 rendering (`render`) for
+  `web-loop`, `youtube-master` (16:9), and `shorts` (9:16).
+- **Display P3 video preservation:** end-to-end `colorSpace: 'p3'` across browser capture, frame-hold
+  padding, Remotion stills/video export, and web bundles; real-browser acceptance remains opt-in
+  via `SCREEN_KIT_BROWSER_TESTS=1`.
+- **Narration, captions, and audio mix:** `narrate` (Gemini 2.5 Pro TTS and offline Kokoro fallback,
+  frame-hold video padding, Whisper/Gemini/proportional forced word alignment, Netflix-validated
+  `.srt`/`.vtt` and opt-in `--burn-captions`) and `audio-mix` (procedural UI SFX, music beds,
+  voice ducking, and `ebur128` loudness verification).
+- **Publishing & non-UI assets:** `publish` (self-contained web clip bundles and opt-in YouTube
+  upload with `--dry-run`) and `asset` (opt-in Imagen / Gemini Image API for wallpapers and
+  thumbnails only).
+- **Automated video review:** duration/fps/cadence, freeze/black/gap checks, pixel-marker cursor
+  verification (`--verify-cursor`), baseline diffs (`--baseline` / `--update-baselines`), and
+  optional Gemini `--multimodal` review.
