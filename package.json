@@ -62,15 +62,15 @@
     "release:publish": "package-kit publish"
   },
   "dependencies": {
-    "@remotion/bundler": "4.0.545",
-    "@remotion/cli": "4.0.545",
-    "@remotion/renderer": "4.0.545",
+    "@remotion/bundler": "4.0.548",
+    "@remotion/cli": "4.0.548",
+    "@remotion/renderer": "4.0.548",
     "@xterm/headless": "6.0.0",
-    "playwright-core": "1.64.1",
+    "playwright-core": "1.65.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "remotion": "4.0.545",
-    "sharp": "0.35.5"
+    "remotion": "4.0.548",
+    "sharp": "0.35.6"
   },
   "devDependencies": {
     "@maxvyshniakov/package-kit": "1.0.1",

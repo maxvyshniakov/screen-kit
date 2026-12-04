@@ -2032,6 +2032,9 @@ export async function reviewVideo({
   if (gapsEnabled && rawCapture) {
     const rawZeroFrames = isFiniteNumber(rawCapture.rawFrames) && rawCapture.rawFrames <= 0;
     const rawTruncated = rawCapture.truncated === true;
+    // A tab capture reports Chrome's own count of painted frames it lost (capture discards and encoder drops).
+    // Its frames are damage-driven, so a gap while the page paints nothing is not a drop: the count decides (#27).
+    const hasDropCount = isFiniteNumber(rawCapture.droppedFrames);
     const hasActiveMotionStats = isFiniteNumber(rawCapture.activeMotionGapsOver2Frames);
     const effectiveGapCount = hasActiveMotionStats
       ? rawCapture.activeMotionGapsOver2Frames
@@ -2040,15 +2043,22 @@ export async function reviewVideo({
       hasActiveMotionStats && isFiniteNumber(rawCapture.activeMotionMaxGapMs)
         ? rawCapture.activeMotionMaxGapMs
         : rawCapture.maxGapMs;
-    const rawExceedsGapThreshold = isFiniteNumber(gapOptions.maxGapMs)
-      ? isFiniteNumber(effectiveMaxGapMs) && effectiveMaxGapMs > gapOptions.maxGapMs + EPS
-      : isFiniteNumber(effectiveGapCount) && effectiveGapCount > maxRawGaps;
+    const rawExceedsGapThreshold = hasDropCount
+      ? rawCapture.droppedFrames > maxDroppedFrames
+      : isFiniteNumber(gapOptions.maxGapMs)
+        ? isFiniteNumber(effectiveMaxGapMs) && effectiveMaxGapMs > gapOptions.maxGapMs + EPS
+        : isFiniteNumber(effectiveGapCount) && effectiveGapCount > maxRawGaps;
     rawGapsOk = !rawZeroFrames && !rawTruncated && !rawExceedsGapThreshold;
     if (!rawGapsOk) {
       const reasons = [];
       if (rawZeroFrames) reasons.push('0 raw screencast frames captured');
       if (rawTruncated) reasons.push('raw capture was truncated at requested duration');
-      if (rawExceedsGapThreshold) {
+      if (rawExceedsGapThreshold && hasDropCount) {
+        const byCapture = isFiniteNumber(rawCapture.discardedFrames) ? rawCapture.discardedFrames : 0;
+        reasons.push(
+          `raw capture dropped ${rawCapture.droppedFrames} painted frame(s) (${byCapture} by capture, ${rawCapture.droppedFrames - byCapture} by encoder; ${rawCapture.sourceFrames ?? '?'} painted, rawFps ${rawCapture.rawFps})`
+        );
+      } else if (rawExceedsGapThreshold) {
         reasons.push(
           hasActiveMotionStats
             ? `raw capture reported ${effectiveGapCount} active-motion gap(s) > 2 frames (activeMaxGap ${effectiveMaxGapMs} ms, overall maxGap ${rawCapture.maxGapMs} ms, rawFps ${rawCapture.rawFps})`
@@ -2074,7 +2084,7 @@ export async function reviewVideo({
     'capture-gaps',
     gapsOk,
     gapsOk
-      ? `no capture gaps detected (${frameTiming.ptsCount} frames, max delta ${frameTiming.maxDeltaMs} ms${rawCapture ? `, rawFps ${rawCapture.rawFps}, maxRawGap ${rawCapture.maxGapMs} ms` : ''})`
+      ? `no capture gaps detected (${frameTiming.ptsCount} frames, max delta ${frameTiming.maxDeltaMs} ms${rawCapture ? `, rawFps ${rawCapture.rawFps}, maxRawGap ${rawCapture.maxGapMs} ms` : ''}${rawCapture && isFiniteNumber(rawCapture.droppedFrames) ? `, ${rawCapture.droppedFrames} painted frame(s) dropped of ${rawCapture.sourceFrames ?? '?'}` : ''})`
       : gapFailureParts.join('; '),
     { skipped: !gapsEnabled }
   );

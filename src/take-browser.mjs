@@ -1121,6 +1121,26 @@ export function computeRawCaptureStats({
   };
 }
 
+/**
+ * Painted frames a tab capture lost, from Chrome's counters for the captured track (`MediaStreamTrack.stats`) and the
+ * recorder's packet count: frames the capture discarded, plus delivered frames the encoder never wrote. A damage-driven
+ * capture produces no frame while the page paints nothing, so this count, not the gaps between frames, is the drop
+ * evidence. Returns `{}` when the browser exposes no counters.
+ */
+export function tabCaptureDropStats(frameStats, encodedFrames) {
+  if (!frameStats || !Number.isInteger(encodedFrames) || encodedFrames < 0) return {};
+  const { sourceFrames, discardedFrames, deliveredFrames } = frameStats;
+  if (![sourceFrames, discardedFrames, deliveredFrames].every((n) => Number.isInteger(n) && n >= 0)) return {};
+  const encoderDropped = Math.max(0, deliveredFrames - encodedFrames);
+  return {
+    sourceFrames,
+    discardedFrames,
+    deliveredFrames,
+    encodedFrames,
+    droppedFrames: discardedFrames + encoderDropped,
+  };
+}
+
 function escapeConcatPath(filePath) {
   return filePath.replaceAll("'", "'\\''");
 }
@@ -1410,6 +1430,7 @@ export async function createBrowserTakeCapture({
     let tabCapturePage = null;
     let rawStreamFile = null;
     let rawStreamBytes = 0;
+    let tabCaptureFrameStats = null;
     let chunkWriteChain = Promise.resolve();
     const pendingWrites = [];
     let drained = false;
@@ -1430,10 +1451,25 @@ export async function createBrowserTakeCapture({
       tabCapturePage = null;
       if (!pageRef || typeof pageRef.evaluate !== 'function') return;
       try {
-        await pageRef.evaluate(async () => {
+        tabCaptureFrameStats = await pageRef.evaluate(async () => {
           const state = window.__screenKitTabCapture;
-          if (!state) return;
+          if (!state) return null;
           delete window.__screenKitTabCapture;
+          // Chrome's frame counters for the captured track, read as the recorder stops: what the capture produced
+          // since recording began, what it discarded and what it delivered to the encoder.
+          const readStats = () => {
+            const stats = state.stream?.getVideoTracks?.()[0]?.stats;
+            if (!stats || !Number.isFinite(stats.totalFrames)) return null;
+            return { total: stats.totalFrames, discarded: stats.discardedFrames, delivered: stats.deliveredFrames };
+          };
+          const atStop = readStats();
+          const frameStats = atStop && state.statsAtStart
+            ? {
+                sourceFrames: atStop.total - state.statsAtStart.total,
+                discardedFrames: atStop.discarded - state.statsAtStart.discarded,
+                deliveredFrames: atStop.delivered - state.statsAtStart.delivered,
+              }
+            : null;
           try {
             if (state.recorder && state.recorder.state !== 'inactive') {
               await new Promise((done) => {
@@ -1471,6 +1507,7 @@ export async function createBrowserTakeCapture({
               }
             }
           }
+          return frameStats;
         });
       } catch {
         // Ignore teardown errors if page/context already closed.
@@ -1669,6 +1706,14 @@ export async function createBrowserTakeCapture({
               recorder.addEventListener(
                 'start',
                 () => {
+                  const stats = stream.getVideoTracks()[0]?.stats;
+                  if (stats && Number.isFinite(stats.totalFrames)) {
+                    window.__screenKitTabCapture.statsAtStart = {
+                      total: stats.totalFrames,
+                      discarded: stats.discardedFrames,
+                      delivered: stats.deliveredFrames,
+                    };
+                  }
                   resolveStart();
                 },
                 { once: true },
@@ -2613,6 +2658,7 @@ export async function createBrowserTakeCapture({
           durationExceeded,
           events,
         });
+        Object.assign(preEncodeCapture, tabCaptureDropStats(tabCaptureFrameStats, packetTimes.length));
         encoded = await transcodeStream({
           inputFile: rawStreamFile,
           framesDir,
