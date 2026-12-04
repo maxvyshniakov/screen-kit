@@ -722,13 +722,16 @@ const FINGER_TRAIL_STEP = 1 / 60;
  * fades over `TOUCH_LIFT_DURATION`. While it moves, a short trail of earlier positions follows it.
  */
 function fingerState(cursorTrack, rawCursor, t, projectPoint) {
+  // A fingertip is sized in the page's CSS px, whatever the HUD scale of the output (portrait included).
+  const head = projectPoint(rawCursor.x, rawCursor.y);
+  const unit = projectPoint(rawCursor.x + 100, rawCursor.y);
+  const viewportScale = Math.hypot(unit.x - head.x, unit.y - head.y) / 100 || 1;
   if (!rawCursor.pressed) {
     const index = findUpperBoundIndex(cursorTrack.samples, t);
     const liftedAt = index >= 0 ? cursorTrack.samples[index].t : t;
     const fade = Math.min(1, Math.max(0, (t - liftedAt) / TOUCH_LIFT_DURATION));
-    return { pressScale: 1 + 0.2 * fade, opacity: Math.max(0, 1 - fade) ** 1.5, trail: [] };
+    return { pressScale: 1 + 0.2 * fade, opacity: Math.max(0, 1 - fade) ** 1.5, trail: [], viewportScale };
   }
-  const head = projectPoint(rawCursor.x, rawCursor.y);
   const trail = [];
   for (let k = 1; k <= FINGER_TRAIL_COUNT; k += 1) {
     const past = sampleCursor(cursorTrack, Math.max(0, t - k * FINGER_TRAIL_STEP));
@@ -742,7 +745,7 @@ function fingerState(cursorTrack, rawCursor, t, projectPoint) {
       size: 1 - k * 0.08,
     });
   }
-  return { pressScale: 1, opacity: 1, trail };
+  return { pressScale: 1, opacity: 1, trail, viewportScale };
 }
 
 const GESTURE_LABELS = {
@@ -916,6 +919,7 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
       y: projected.y,
       pressed: rawCursor.pressed,
       scale: overlayScale * cursorMultiplier,
+      scaleMultiplier: cursorMultiplier,
       pressScale: rawCursor.pressed ? 0.88 : 1,
     };
     if (cursorStyle === 'finger') {

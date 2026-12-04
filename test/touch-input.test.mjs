@@ -290,6 +290,7 @@ test('the finger trails while it moves, has no hold ring, and swells and fades a
   assert.equal(moving.cursor.style, 'finger');
   assert.equal(moving.cursor.opacity, 1);
   assert.equal(moving.cursor.pressScale, 1);
+  assert.equal(moving.cursor.viewportScale, 1, 'the finger is sized in viewport CSS px');
   assert.ok(moving.cursor.trail.length >= 3, `expected a trail, got ${moving.cursor.trail.length}`);
   assert.ok(moving.cursor.trail.every((point, i, all) => i === 0 || point.opacity < all[i - 1].opacity));
   assert.ok(!moving.ripples.some((ripple) => String(ripple.key).startsWith('hold-ring')));
@@ -334,7 +335,10 @@ test('real headless Chromium matches (pointer: coarse) and receives real touch e
       document.addEventListener(type, (e) => { s.counts[type] = (s.counts[type] ?? 0) + 1; }, { passive: true, capture: true });
     }
     document.addEventListener('pointerdown', (e) => s.pointerTypes.push(e.pointerType), true);
-    for (const type of ['mousemove', 'mouseover']) document.addEventListener(type, () => { s.mouseEvents++; }, true);
+    // A tap fires compatibility mouse events, as on a phone; only a moved mouse would lack firesTouchEvents.
+    for (const type of ['mousemove', 'mouseover']) {
+      document.addEventListener(type, (e) => { if (!e.sourceCapabilities?.firesTouchEvents) s.mouseEvents++; }, true);
+    }
     document.getElementById('tap').addEventListener('click', () => { s.tapped = true; });
     const pad = document.getElementById('pad');
     pad.addEventListener('touchstart', (e) => { s.padStart = performance.now(); });

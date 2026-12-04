@@ -347,7 +347,8 @@ function renderCursorOverlay(cursor) {
   if (cursor.style === 'finger') {
     // A soft translucent fingertip (about 38 CSS px, an adult fingertip's contact patch on a
     // phone), darker while pressed, with a fading trail while it moves.
-    const diameter = 38 * cursor.scale;
+    const multiplier = cursor.scaleMultiplier ?? 1;
+    const diameter = 38 * (cursor.viewportScale ?? cursor.scale) * multiplier;
     const fill = cursor.color ?? 'rgba(255, 255, 255, 0.42)';
     const dot = (key, x, y, size, opacity, main) =>
       h('div', {
