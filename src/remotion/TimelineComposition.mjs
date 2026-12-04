@@ -344,6 +344,43 @@ function renderCursorOverlay(cursor) {
     });
   }
 
+  if (cursor.style === 'finger') {
+    // A soft translucent fingertip (about 38 CSS px, an adult fingertip's contact patch on a
+    // phone), darker while pressed, with a fading trail while it moves.
+    const diameter = 38 * cursor.scale;
+    const fill = cursor.color ?? 'rgba(255, 255, 255, 0.42)';
+    const dot = (key, x, y, size, opacity, main) =>
+      h('div', {
+        key,
+        'data-overlay': main ? 'cursor' : 'cursor-trail',
+        style: {
+          position: 'absolute',
+          left: x - size / 2,
+          top: y - size / 2,
+          width: size,
+          height: size,
+          borderRadius: '50%',
+          backgroundColor: fill,
+          border: cursor.shadow === false ? 'none' : `${Math.max(1, 1.5 * cursor.scale)}px solid rgba(255, 255, 255, 0.8)`,
+          boxShadow: cursor.shadow === false
+            ? 'none'
+            : `0 0 0 ${Math.max(0.5, 0.75 * cursor.scale)}px rgba(15, 23, 42, 0.28), 0 ${2 * cursor.scale}px ${10 * cursor.scale}px rgba(0, 0, 0, 0.28)`,
+          boxSizing: 'border-box',
+          opacity,
+          pointerEvents: 'none',
+        },
+      });
+    const trail = Array.isArray(cursor.trail) ? cursor.trail : [];
+    return h(
+      React.Fragment,
+      null,
+      ...trail.map((point, i) =>
+        dot(`trail-${i}`, point.x, point.y, diameter * point.size, point.opacity * (cursor.opacity ?? 1), false)
+      ),
+      dot('finger', cursor.x, cursor.y, diameter * cursor.pressScale, cursor.opacity ?? 1, true)
+    );
+  }
+
   if (cursor.style === 'ring') {
     const size = 26 * combinedScale;
     return h('div', {

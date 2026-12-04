@@ -9,6 +9,8 @@ Terms of screen-kit's domain. A term used in code, docs and tickets means what i
 - **Script**: the source of truth. An ordered list of steps; each has an action, its target, and narration per language.
 - **Step**: one action (hover, click, drag, wheel, trackpad gesture, touch gesture, keystroke, pause) with its narration
   line and optional camera hint. A terminal step also waits (`waitFor`, `hold`) and may mark the capture start.
+- **Input**: how a browser take drives the page: `mouse` (the default) or `touch` (a phone: coarse pointer, no hover, one
+  finger dispatching real touch events).
 - **Take**: one recording of a script in one engine. A browser take yields the clean viewport video (no cursor drawn into
   it), the event track and the window metadata; a terminal take is an asciicast (`.cast`) of the application's output
   with its actions file. Outputs are rendered from a take without running the application again.

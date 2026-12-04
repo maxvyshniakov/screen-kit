@@ -1,5 +1,7 @@
 import {
+  TOUCH_LIFT_DURATION,
   cameraViewportRect,
+  findUpperBoundIndex,
   portraitBaseDimensions,
   projectViewportToStage,
   sampleCamera,
@@ -712,6 +714,37 @@ const RIPPLE_COLORS = {
   middle: 'rgba(167, 139, 250, 0.92)',
 };
 
+const FINGER_TRAIL_COUNT = 5;
+const FINGER_TRAIL_STEP = 1 / 60;
+
+/**
+ * Finger overlay state at `t`: full opacity while touching; after lift it swells slightly and
+ * fades over `TOUCH_LIFT_DURATION`. While it moves, a short trail of earlier positions follows it.
+ */
+function fingerState(cursorTrack, rawCursor, t, projectPoint) {
+  if (!rawCursor.pressed) {
+    const index = findUpperBoundIndex(cursorTrack.samples, t);
+    const liftedAt = index >= 0 ? cursorTrack.samples[index].t : t;
+    const fade = Math.min(1, Math.max(0, (t - liftedAt) / TOUCH_LIFT_DURATION));
+    return { pressScale: 1 + 0.2 * fade, opacity: Math.max(0, 1 - fade) ** 1.5, trail: [] };
+  }
+  const head = projectPoint(rawCursor.x, rawCursor.y);
+  const trail = [];
+  for (let k = 1; k <= FINGER_TRAIL_COUNT; k += 1) {
+    const past = sampleCursor(cursorTrack, Math.max(0, t - k * FINGER_TRAIL_STEP));
+    if (!past || !past.pressed || !past.visible) break;
+    const projected = projectPoint(past.x, past.y);
+    if (Math.hypot(projected.x - head.x, projected.y - head.y) < 1) continue;
+    trail.push({
+      x: projected.x,
+      y: projected.y,
+      opacity: 0.4 * (1 - k / (FINGER_TRAIL_COUNT + 1)),
+      size: 1 - k * 0.08,
+    });
+  }
+  return { pressScale: 1, opacity: 1, trail };
+}
+
 const GESTURE_LABELS = {
   wheel: 'Scroll',
   scroll: 'Trackpad',
@@ -869,8 +902,9 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
       Number.isFinite(timeline.overlays.cursor.scale) && timeline.overlays.cursor.scale > 0
         ? timeline.overlays.cursor.scale
         : 1;
+    const cursorStyle = timeline.overlays.cursor.style ?? 'macos';
     cursor = {
-      style: timeline.overlays.cursor.style ?? 'macos',
+      style: cursorStyle,
       ...(timeline.overlays.cursor.color ? { color: timeline.overlays.cursor.color } : {}),
       ...(timeline.overlays.cursor.shadow !== undefined ? { shadow: timeline.overlays.cursor.shadow } : {}),
       ...(timeline.overlays.cursor.hidden !== undefined ? { hidden: timeline.overlays.cursor.hidden } : {}),
@@ -884,13 +918,19 @@ export function computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, ca
       scale: overlayScale * cursorMultiplier,
       pressScale: rawCursor.pressed ? 0.88 : 1,
     };
+    if (cursorStyle === 'finger') {
+      Object.assign(cursor, fingerState(timeline.overlays.cursor, rawCursor, t, projectPoint));
+    }
   }
 
   // 2. Click ripples + unified hold/drag press rings (same blue ring: grows 8 -> 36, holds while pressed, fades on release)
   const ripples = [];
   const cursorSamples = timeline.overlays?.cursor?.samples;
   const holdSpans = [];
-  if (Array.isArray(cursorSamples) && cursorSamples.length > 0 && timeline.overlays?.cursor?.enabled !== false) {
+  // A finger shows its own pressed state, so it gets tap ripples but no hold ring.
+  const holdRingEnabled =
+    timeline.overlays?.cursor?.enabled !== false && timeline.overlays?.cursor?.style !== 'finger';
+  if (Array.isArray(cursorSamples) && cursorSamples.length > 0 && holdRingEnabled) {
     let spanStart = null;
     for (let i = 0; i < cursorSamples.length; i += 1) {
       const s = cursorSamples[i];

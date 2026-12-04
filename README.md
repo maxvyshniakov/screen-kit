@@ -212,6 +212,58 @@ screen-kit run --config demo.screen-kit.mjs --out out/demo-uk \
   --narration uk --aligner whisper
 ```
 
+### Touch input (phone takes)
+
+`input: 'touch'` records a browser take as a phone: the context gets `hasTouch` and `isMobile`, Chromium starts with
+`--touch-events=enabled`, and the page matches `(pointer: coarse)` and `(hover: none)` (the take fails if it does not).
+The mouse never moves; every step drives one finger through real touch events (CDP `Input.dispatchTouchEvent`), so the
+page sees `touchstart` / `touchmove` / `touchend` and touch pointer events, and native scrolling and swipe handlers react.
+Mouse steps (`click`, `hover`, `drag`, `wheel`, `gesture`, `pointerdown`) are refused in a touch recipe and touch steps in
+a mouse recipe; `type` with a `target` taps it first. `isMobile` honours the page's `<meta name="viewport">`.
+
+```js
+recipes: {
+  'date-range-phone': {
+    source: 'browser',
+    input: 'touch',
+    viewport: [390, 844],
+    deviceScaleFactor: 3,
+    fps: 60,
+    colorSpace: 'p3',
+    steps: [
+      { type: 'tap', target: { role: 'button', name: 'Pick dates' }, settle: 0.5, label: 'open drawer' },
+      { type: 'swipe', from: '[data-calendar]', deltaX: -260, duration: 0.3, label: 'next month' },
+      {
+        type: 'longPress', target: '[data-day="2026-12-08"]', hold: 0.6, label: 'select range',
+        path: ['[data-day="2026-12-17"]', { to: [380, 520], hold: 1.2 }, '[data-day="2027-01-06"]'],
+      },
+      { type: 'swipe', from: [195, 420], deltaY: 400, duration: 0.25, easing: 'ease-in', label: 'dismiss' },
+    ],
+  },
+}
+```
+
+| Step | Fields (times in seconds, points as `[x, y]` CSS px or any target locator) |
+|---|---|
+| `tap` | `target` (or `tap`, or `x`/`y`; default: the finger's last point), `hold` 0.06, `count` 1-3 (2 = double tap), `settle` |
+| `swipe` | `from` (or `target`, `x`/`y`), `to` or `deltaX`/`deltaY`, `duration` 0.35, `easing` `'linear'`, `hold` 0.03 before moving, `releaseHold` 0, `settle` |
+| `longPress` | `target` (or `from`, `x`/`y`), `hold` 0.6, then optionally `to` + `duration`, or `path`: points or `{ to, duration, hold, easing }` legs; `easing` `'minimum-jerk'`, `releaseHold` 0.05, `settle` |
+| `touchdown` | `target` (or `x`/`y`) |
+| `touchmove` | `to` (or `target`, `x`/`y`, or `deltaX`/`deltaY` from the finger), `duration` (default from distance), `easing` `'minimum-jerk'` |
+| `touchup` | `settle` |
+
+- Moves are sampled every frame (up to 60 Hz) like the mouse glide. `easing` is `minimum-jerk`, `linear`, `ease-in`,
+  `ease-out`, `ease-in-out`, `sine-in-out`, `quint-in-out`, `expo-out` or `smoothstep`; `linear` and `ease-in` lift the
+  finger while it still moves (a flick), `minimum-jerk` and `ease-out` stop it first.
+- A long-press path resolves each point when the finger heads for it, so a point may name an element that appears on
+  the way (a month that turned while the finger held at an edge). A leg's `hold` keeps the finger still there.
+- Every step takes `label`, `camera` and `narration` like the mouse steps. The event track records `input: 'touch'`,
+  pointer events with `pointerType: 'touch'`, a `swipe` gesture per swipe and a `drag` gesture per long-press drag.
+- The timeline draws a finger instead of the arrow (`overlays.cursor.style` defaults to `'finger'`): a soft translucent
+  circle while touching, with a short trail while it moves, that swells and fades when lifted. Taps keep their ripples;
+  the `Swipe` pill shows like the trackpad pill, the `Drag` pill only with `overlays.gestures.includeDrag: true`, and
+  `overlays.gestures.enabled: false` hides both.
+
 ---
 
 ## CLI Reference

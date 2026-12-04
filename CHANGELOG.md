@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Browser takes record phones: `input: 'touch'` creates the context with `hasTouch` and `isMobile` and starts Chromium with `--touch-events=enabled`, so `(pointer: coarse)` and `(hover: none)` match (the take fails if they do not) and the mouse never moves. New touch steps drive one finger through real touch events: `tap` (`hold`, `count`), `swipe` (`from`, `to` or `deltaX`/`deltaY`, `duration`, `easing`), `longPress` (`hold`, then a `to` or a `path` of points and `{ to, duration, hold, easing }` legs resolved as the finger reaches them) and the `touchdown` / `touchmove` / `touchup` primitives, sampled per frame and labelled like mouse steps. Mouse steps are refused in a touch recipe and touch steps in a mouse recipe. The event track records `input: 'touch'` and `pointerType: 'touch'`, and the timeline draws a `finger` cursor (a translucent circle while touching, trailing while it moves, fading after lift) with tap ripples, a `Swipe` pill, and a `Drag` pill behind `gestures.includeDrag`.
+
 ## 0.3.0 - 2026-12-04
 
 - Serialize plain object Storybook `args` in `storyUrl` (`key:value;key:value`), enforce exact `mode` (`capture` / `preview` / `full`) and run-options hashing for `--changed`, read `VERSION` from `package.json`, reject removed `driver: 'agent-browser'` explicitly, treat missing `status --manifest` (`ENOENT`) as empty, update secondary still outputs cleanly in `review --update-baselines` without failing on video recipes, and consolidate Chromium resolution, CDP screencast capture, and `fs-paths` helpers.

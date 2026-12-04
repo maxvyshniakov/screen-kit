@@ -10,6 +10,8 @@ import { assertPathInsideDir, moveFileAtomic, sha256, writeFileAtomic } from './
 import { buildColorEncodeArgs, probeVideo } from './internal/media.mjs';
 import {
   GESTURE_KINDS as TIMELINE_GESTURE_KINDS,
+  TAKE_INPUTS,
+  applyEasing,
   validateEventTrack as checkEventTrackSchema,
   validateStepCameraHint,
   validateStepNarration,
@@ -88,6 +90,64 @@ const MODIFIER_MAP = new Map([
   ['shift', 'Shift'],
 ]);
 const VALID_MODIFIERS = new Set(['Meta', 'Control', 'Alt', 'Shift']);
+export const TOUCH_STEP_TYPES = Object.freeze(['tap', 'swipe', 'longPress', 'touchdown', 'touchmove', 'touchup']);
+const TOUCH_STEPS = new Set(TOUCH_STEP_TYPES);
+const MOUSE_STEPS = new Set([
+  'move', 'hover', 'click', 'dblclick', 'pointerdown', 'pointerup', 'drag', 'wheel', 'gesture', 'scrollGesture',
+]);
+export const TOUCH_EASINGS = Object.freeze([
+  'minimum-jerk', 'linear', 'ease-in', 'ease-out', 'ease-in-out', 'sine-in-out', 'quint-in-out', 'expo-out', 'smoothstep',
+]);
+/** Contact radius of a fingertip in CSS px, sent with every touch point. */
+const TOUCH_RADIUS = 11.5;
+
+export function validateTakeInput(input) {
+  if (typeof input !== 'string' || !TAKE_INPUTS.includes(input)) {
+    throw Error(`Invalid browser take input: ${JSON.stringify(input)}; expected "mouse" or "touch"`);
+  }
+  return input;
+}
+
+/** Progress along a touch path at `u` in [0, 1] for a named easing (`minimum-jerk` by default). */
+export function touchEasing(easing = 'minimum-jerk', u) {
+  if (!TOUCH_EASINGS.includes(easing)) {
+    throw Error(`Unsupported touch easing: ${JSON.stringify(easing)}; expected one of ${TOUCH_EASINGS.join(', ')}`);
+  }
+  return easing === 'minimum-jerk' ? minimumJerk(u) : applyEasing(easing, u);
+}
+
+/** Default seconds for a finger to travel `distance` CSS px while touching. */
+export function defaultTouchMoveDuration(distance) {
+  if (!(distance >= 0.5)) return 0;
+  return Math.min(1.2, Math.max(0.25, 0.25 + distance * 0.0012));
+}
+
+/**
+ * Sample a straight finger path at `sampleRate` Hz (excluding its start point) with a named easing.
+ * Each sample's `t` is seconds from the start of the move.
+ */
+export function touchPathSamples({ from, to, duration, easing = 'minimum-jerk', sampleRate = 60 } = {}) {
+  const [x0, y0] = toPointTuple(from, 'from');
+  const [x1, y1] = toPointTuple(to, 'to');
+  if (!Number.isFinite(duration) || duration < 0) throw Error(`Invalid touch move duration: ${duration}`);
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0 || sampleRate > 240) {
+    throw Error(`Invalid touch sampleRate: ${sampleRate}`);
+  }
+  touchEasing(easing, 0);
+  if (duration === 0) return [{ t: 0, x: roundCoord(x1), y: roundCoord(y1) }];
+  const count = Math.max(1, Math.round(duration * sampleRate));
+  const samples = [];
+  for (let i = 1; i <= count; i += 1) {
+    const u = i / count;
+    const s = i === count ? 1 : touchEasing(easing, u);
+    samples.push({
+      t: roundTime(u * duration),
+      x: roundCoord(x0 + (x1 - x0) * s),
+      y: roundCoord(y0 + (y1 - y0) * s),
+    });
+  }
+  return samples;
+}
 
 export function validateCaptureMode(mode) {
   if (typeof mode !== 'string' || !CAPTURE_MODES.includes(mode)) {
@@ -138,9 +198,14 @@ export function buildBrowserLaunchArgs({
   colorSpace = 'srgb',
   url,
   titleToken,
+  input = 'mouse',
   browserArgs = [],
 } = {}) {
   const args = [];
+  if (input === 'touch') {
+    // Expose the Touch Events API ('ontouchstart' in window) as a phone browser does.
+    args.push('--touch-events=enabled');
+  }
   if (mode === 'quality') {
     args.push(
       '--disable-backgrounding-occluded-windows',
@@ -1346,6 +1411,8 @@ export async function createBrowserTakeCapture({
     if (!['srgb', 'p3'].includes(colorSpace)) {
       throw Error(`Unsupported browser take colorSpace: ${colorSpace}`);
     }
+    const input = validateTakeInput(recipe.input ?? 'mouse');
+    const touch = input === 'touch';
 
     const defaultDsf = mode === 'quality' ? 2 : 1;
     const dsf = recipe.deviceScaleFactor ?? scale ?? recipe.scale ?? defaultDsf;
@@ -1476,6 +1543,7 @@ export async function createBrowserTakeCapture({
         colorSpace,
         url,
         titleToken,
+        input,
         browserArgs: recipe.browserArgs,
       });
 
@@ -1501,6 +1569,8 @@ export async function createBrowserTakeCapture({
       activeContext = await activeBrowser.newContext({
         viewport: { width: viewport.width, height: viewport.height },
         deviceScaleFactor: viewport.deviceScaleFactor,
+        // Touch emulation: (pointer: coarse), (hover: none), navigator.maxTouchPoints, mobile viewport.
+        ...(touch ? { hasTouch: true, isMobile: true } : {}),
       });
       const page = await activeContext.newPage();
 
@@ -1518,6 +1588,12 @@ export async function createBrowserTakeCapture({
 
       throwIfAborted(effectiveSignal);
       await waitForPageReady(page, recipe);
+      if (touch) {
+        const coarse = await page.evaluate(() => matchMedia('(pointer: coarse)').matches);
+        if (coarse !== true) {
+          throw Error('Touch input: the page does not match (pointer: coarse); touch emulation failed');
+        }
+      }
       for (const prep of recipe.prepare ?? []) await runPrepAction(page, prep, effectiveSignal);
       for (const setupAction of recipe.setup ?? []) await runPrepAction(page, setupAction, effectiveSignal);
       if ((recipe.prepare?.length ?? 0) + (recipe.setup?.length ?? 0) > 0) {
@@ -1531,7 +1607,8 @@ export async function createBrowserTakeCapture({
       let pointerX = initX;
       let pointerY = initY;
       throwIfAborted(effectiveSignal);
-      await page.mouse.move(pointerX, pointerY);
+      // A phone has no hovering pointer: touch takes never move the mouse.
+      if (!touch) await page.mouse.move(pointerX, pointerY);
 
       activeCdp = await activeContext.newCDPSession(page);
       let rawFrames = [];
@@ -1670,7 +1747,7 @@ export async function createBrowserTakeCapture({
         events.push({ t, ...event, ...(event.t !== undefined ? { t } : {}) });
       };
 
-      emit({ t: 0, type: 'pointermove', x: pointerX, y: pointerY });
+      if (!touch) emit({ t: 0, type: 'pointermove', x: pointerX, y: pointerY });
 
       const sampleRate = Math.min(requestedFps, 60);
       const glideTo = async (toX, toY, duration, arc = 0.08) => {
@@ -1716,6 +1793,75 @@ export async function createBrowserTakeCapture({
         }
       };
 
+      // Touch input: one finger driven through CDP Input.dispatchTouchEvent.
+      let fingerDown = false;
+      const dispatchTouch = (type, x, y) =>
+        activeCdp.send('Input.dispatchTouchEvent', {
+          type,
+          touchPoints: type === 'touchEnd'
+            ? []
+            : [{ x, y, radiusX: TOUCH_RADIUS, radiusY: TOUCH_RADIUS, force: 1, id: 0 }],
+        });
+      const touchStart = async (x, y) => {
+        if (fingerDown) throw Error('Touch input: touchdown while the finger is already down (add a touchup first)');
+        throwIfAborted(effectiveSignal);
+        pointerX = roundCoord(x);
+        pointerY = roundCoord(y);
+        const downT = nowT();
+        await dispatchTouch('touchStart', pointerX, pointerY);
+        fingerDown = true;
+        emit({ t: downT, type: 'pointerdown', x: pointerX, y: pointerY, button: 'left', pointerType: 'touch' });
+      };
+      const touchEnd = async () => {
+        if (!fingerDown) throw Error('Touch input: touchup while no finger is down');
+        throwIfAborted(effectiveSignal);
+        const upT = nowT();
+        await dispatchTouch('touchEnd', pointerX, pointerY);
+        fingerDown = false;
+        emit({ t: upT, type: 'pointerup', x: pointerX, y: pointerY, button: 'left', pointerType: 'touch' });
+      };
+      const touchGlide = async (toX, toY, duration, easing) => {
+        if (!fingerDown) throw Error('Touch input: touchmove needs a finger down (touchdown first)');
+        const distance = Math.hypot(toX - pointerX, toY - pointerY);
+        const moveDur = duration ?? defaultTouchMoveDuration(distance);
+        const samples = touchPathSamples({
+          from: [pointerX, pointerY],
+          to: [toX, toY],
+          duration: moveDur,
+          easing,
+          sampleRate,
+        });
+        const moveStartMs = performance.now();
+        for (let i = 0; i < samples.length; i++) {
+          throwIfAborted(effectiveSignal);
+          const sample = samples[i];
+          const remainingMs = moveStartMs + sample.t * 1000 - performance.now();
+          if (remainingMs > 1) {
+            await sleep(remainingMs, effectiveSignal);
+          } else if (remainingMs < -20 && i < samples.length - 1) {
+            continue;
+          }
+          throwIfAborted(effectiveSignal);
+          pointerX = sample.x;
+          pointerY = sample.y;
+          const moveT = nowT();
+          await dispatchTouch('touchMove', pointerX, pointerY);
+          emit({ t: moveT, type: 'pointermove', x: pointerX, y: pointerY, pointerType: 'touch' });
+        }
+      };
+      // Place an event at its own time among those already emitted (for a gesture summary written
+      // after its motion, whose targets resolve only as the finger reaches them).
+      const insertEvent = (event) => {
+        let index = events.length;
+        while (index > 0 && events[index - 1].t > event.t) index -= 1;
+        events.splice(index, 0, event);
+      };
+      const seconds = (value, fallback, label) => {
+        const resolved = value ?? fallback;
+        if (!Number.isFinite(resolved) || resolved < 0) throw Error(`Invalid touch ${label}: ${resolved}`);
+        return resolved;
+      };
+
       const steps = recipe.steps ?? [];
       let previousPlannedAt = 0;
 
@@ -1737,6 +1883,9 @@ export async function createBrowserTakeCapture({
         }
         if (Array.isArray(rawStep)) {
           const [cmd, arg] = rawStep;
+          if (cmd === 'click' && touch) {
+            throw Error('Touch input: use { type: "tap" } instead of the ["click", ...] command');
+          }
           if (cmd === 'click') {
             const [tx, ty] = await resolveTargetPoint(page, arg, undefined, { viewport, signal: effectiveSignal });
             await glideTo(tx, ty);
@@ -1796,7 +1945,8 @@ export async function createBrowserTakeCapture({
         }
 
         const kind = rawStep.type
-          ?? (rawStep.click !== undefined ? 'click'
+          ?? (rawStep.tap !== undefined ? 'tap'
+            : rawStep.click !== undefined ? 'click'
             : rawStep.drag !== undefined || (rawStep.from !== undefined && rawStep.to !== undefined) ? 'drag'
             : rawStep.hover !== undefined || (rawStep.move !== undefined && typeof rawStep.move !== 'boolean') ? 'move'
             : rawStep.wheel !== undefined ? 'wheel'
@@ -1807,6 +1957,15 @@ export async function createBrowserTakeCapture({
             : rawStep.eval !== undefined ? 'eval'
             : stepNarration !== undefined ? (rawStep.duration !== undefined ? 'pause' : 'step')
             : null);
+
+        if (touch && MOUSE_STEPS.has(kind)) {
+          throw Error(
+            `Touch input: step ${stepIndex} "${kind}" drives a mouse; use ${TOUCH_STEP_TYPES.join(', ')} with input: "touch"`
+          );
+        }
+        if (!touch && TOUCH_STEPS.has(kind)) {
+          throw Error(`Step ${stepIndex} "${kind}" is a touch step; set input: "touch" on the recipe`);
+        }
 
         const locatorOpts = {
           viewport,
@@ -2193,6 +2352,145 @@ export async function createBrowserTakeCapture({
             if (rawStep.settle) await sleep(rawStep.settle * 1000, effectiveSignal);
             break;
           }
+          case 'tap': {
+            const targetSpec = rawStep.target ?? rawStep.tap
+              ?? (Number.isFinite(rawStep.x) && Number.isFinite(rawStep.y) ? [rawStep.x, rawStep.y] : null);
+            const [tx, ty] = await resolveTargetPoint(page, targetSpec, [pointerX, pointerY], locatorOpts);
+            emitStepMarker([tx, ty]);
+            const hold = seconds(rawStep.hold, 0.06, 'tap hold');
+            const count = rawStep.count ?? 1;
+            if (!Number.isInteger(count) || count < 1 || count > 3) throw Error(`Invalid tap count: ${count}`);
+            for (let c = 1; c <= count; c++) {
+              await touchStart(tx, ty);
+              await sleep(hold * 1000, effectiveSignal);
+              await touchEnd();
+              if (c < count) await sleep(80, effectiveSignal);
+            }
+            if (rawStep.settle) await sleep(seconds(rawStep.settle, 0, 'settle') * 1000, effectiveSignal);
+            break;
+          }
+          case 'swipe': {
+            const fromSpec = rawStep.from ?? rawStep.target
+              ?? (Number.isFinite(rawStep.x) && Number.isFinite(rawStep.y) ? [rawStep.x, rawStep.y] : null);
+            if (fromSpec === null) throw Error('Swipe step needs from (or target, or x and y)');
+            const [fromX, fromY] = await resolveTargetPoint(page, fromSpec, undefined, locatorOpts);
+            let toX;
+            let toY;
+            if (rawStep.to !== undefined) {
+              [toX, toY] = await resolveTargetPoint(page, rawStep.to, undefined, locatorOpts);
+            } else if (rawStep.deltaX !== undefined || rawStep.deltaY !== undefined) {
+              const dx = rawStep.deltaX ?? 0;
+              const dy = rawStep.deltaY ?? 0;
+              if (!Number.isFinite(dx) || !Number.isFinite(dy)) throw Error('Swipe deltaX/deltaY must be finite');
+              toX = fromX + dx;
+              toY = fromY + dy;
+            } else {
+              throw Error('Swipe step needs to (or deltaX/deltaY)');
+            }
+            emitStepMarker([fromX, fromY]);
+            const duration = seconds(rawStep.duration, 0.35, 'swipe duration');
+            if (duration <= 0) throw Error(`Invalid touch swipe duration: ${duration}`);
+            const easing = rawStep.easing ?? 'linear';
+            touchEasing(easing, 0);
+            const hold = seconds(rawStep.hold, 0.03, 'swipe hold');
+            const releaseHold = seconds(rawStep.releaseHold, 0, 'swipe releaseHold');
+            await touchStart(fromX, fromY);
+            emit({
+              type: 'gesture',
+              kind: 'swipe',
+              x: pointerX,
+              y: pointerY,
+              deltaX: roundCoord(toX - fromX),
+              deltaY: roundCoord(toY - fromY),
+              duration: roundTime(duration),
+              pointerType: 'touch',
+            });
+            if (hold > 0) await sleep(hold * 1000, effectiveSignal);
+            await touchGlide(toX, toY, duration, easing);
+            if (releaseHold > 0) await sleep(releaseHold * 1000, effectiveSignal);
+            await touchEnd();
+            if (rawStep.settle) await sleep(seconds(rawStep.settle, 0, 'settle') * 1000, effectiveSignal);
+            break;
+          }
+          case 'longPress': {
+            const startSpec = rawStep.target ?? rawStep.from
+              ?? (Number.isFinite(rawStep.x) && Number.isFinite(rawStep.y) ? [rawStep.x, rawStep.y] : null);
+            const [startX, startY] = await resolveTargetPoint(page, startSpec, [pointerX, pointerY], locatorOpts);
+            emitStepMarker([startX, startY]);
+            const hold = seconds(rawStep.hold, 0.6, 'long-press hold');
+            const releaseHold = seconds(rawStep.releaseHold, 0.05, 'long-press releaseHold');
+            const waypoints = rawStep.path !== undefined
+              ? rawStep.path
+              : rawStep.to !== undefined
+                ? [{ to: rawStep.to, ...(rawStep.duration !== undefined ? { duration: rawStep.duration } : {}) }]
+                : [];
+            if (!Array.isArray(waypoints)) throw Error('Long-press path must be an array of points or { to, duration, hold, easing }');
+            await touchStart(startX, startY);
+            await sleep(hold * 1000, effectiveSignal);
+            if (waypoints.length > 0) {
+              const moveStartT = nowT();
+              const [dragFromX, dragFromY] = [pointerX, pointerY];
+              for (const waypoint of waypoints) {
+                const isLeg = waypoint && typeof waypoint === 'object' && !Array.isArray(waypoint) && waypoint.to !== undefined;
+                const leg = isLeg ? waypoint : { to: waypoint };
+                // Each point resolves when the finger heads for it: the page may have changed on the way.
+                const [legX, legY] = await resolveTargetPoint(page, leg.to, undefined, locatorOpts);
+                const legDuration = leg.duration === undefined ? undefined : seconds(leg.duration, 0, 'long-press leg duration');
+                await touchGlide(legX, legY, legDuration, leg.easing ?? rawStep.easing ?? 'minimum-jerk');
+                if (leg.hold !== undefined) await sleep(seconds(leg.hold, 0, 'long-press leg hold') * 1000, effectiveSignal);
+              }
+              insertEvent({
+                t: moveStartT,
+                type: 'gesture',
+                kind: 'drag',
+                x: dragFromX,
+                y: dragFromY,
+                deltaX: roundCoord(pointerX - dragFromX),
+                deltaY: roundCoord(pointerY - dragFromY),
+                duration: Math.max(0.05, roundTime(nowT() - moveStartT)),
+                pointerType: 'touch',
+              });
+            }
+            if (releaseHold > 0) await sleep(releaseHold * 1000, effectiveSignal);
+            await touchEnd();
+            if (rawStep.settle) await sleep(seconds(rawStep.settle, 0, 'settle') * 1000, effectiveSignal);
+            break;
+          }
+          case 'touchdown': {
+            const targetSpec = rawStep.target
+              ?? (Number.isFinite(rawStep.x) && Number.isFinite(rawStep.y) ? [rawStep.x, rawStep.y] : null);
+            const [tx, ty] = await resolveTargetPoint(page, targetSpec, [pointerX, pointerY], locatorOpts);
+            emitStepMarker([tx, ty]);
+            await touchStart(tx, ty);
+            break;
+          }
+          case 'touchmove': {
+            let tx;
+            let ty;
+            const targetSpec = rawStep.to ?? rawStep.target
+              ?? (Number.isFinite(rawStep.x) && Number.isFinite(rawStep.y) ? [rawStep.x, rawStep.y] : null);
+            if (targetSpec !== null) {
+              [tx, ty] = await resolveTargetPoint(page, targetSpec, undefined, locatorOpts);
+            } else if (rawStep.deltaX !== undefined || rawStep.deltaY !== undefined) {
+              const dx = rawStep.deltaX ?? 0;
+              const dy = rawStep.deltaY ?? 0;
+              if (!Number.isFinite(dx) || !Number.isFinite(dy)) throw Error('Touchmove deltaX/deltaY must be finite');
+              tx = pointerX + dx;
+              ty = pointerY + dy;
+            } else {
+              throw Error('Touchmove step needs to (or target, x and y, or deltaX/deltaY)');
+            }
+            emitStepMarker([tx, ty]);
+            const duration = rawStep.duration === undefined ? undefined : seconds(rawStep.duration, 0, 'touchmove duration');
+            await touchGlide(tx, ty, duration, rawStep.easing ?? 'minimum-jerk');
+            break;
+          }
+          case 'touchup': {
+            emitStepMarker([pointerX, pointerY]);
+            await touchEnd();
+            if (rawStep.settle) await sleep(seconds(rawStep.settle, 0, 'settle') * 1000, effectiveSignal);
+            break;
+          }
           case 'key': {
             const explicitTarget = rawStep.target !== undefined
               ? await resolveTargetPoint(page, rawStep.target, undefined, locatorOpts)
@@ -2233,21 +2531,27 @@ export async function createBrowserTakeCapture({
             if (targetSpec) {
               const [tx, ty] = await resolveTargetPoint(page, targetSpec, undefined, locatorOpts);
               emitStepMarker([tx, ty]);
-              if (rawStep.move !== false) {
-                await glideTo(tx, ty, rawStep.moveDuration, rawStep.arc ?? 0.08);
+              if (touch) {
+                await touchStart(tx, ty);
+                await sleep((rawStep.hold ?? 0.05) * 1000, effectiveSignal);
+                await touchEnd();
               } else {
+                if (rawStep.move !== false) {
+                  await glideTo(tx, ty, rawStep.moveDuration, rawStep.arc ?? 0.08);
+                } else {
+                  throwIfAborted(effectiveSignal);
+                  pointerX = roundCoord(tx);
+                  pointerY = roundCoord(ty);
+                  await page.mouse.move(pointerX, pointerY);
+                  emit({ type: 'pointermove', x: pointerX, y: pointerY });
+                }
                 throwIfAborted(effectiveSignal);
-                pointerX = roundCoord(tx);
-                pointerY = roundCoord(ty);
-                await page.mouse.move(pointerX, pointerY);
-                emit({ type: 'pointermove', x: pointerX, y: pointerY });
+                await page.mouse.down({ button: 'left' });
+                emit({ type: 'pointerdown', x: pointerX, y: pointerY, button: 'left' });
+                await sleep((rawStep.hold ?? 0.05) * 1000, effectiveSignal);
+                await page.mouse.up({ button: 'left' });
+                emit({ type: 'pointerup', x: pointerX, y: pointerY, button: 'left' });
               }
-              throwIfAborted(effectiveSignal);
-              await page.mouse.down({ button: 'left' });
-              emit({ type: 'pointerdown', x: pointerX, y: pointerY, button: 'left' });
-              await sleep((rawStep.hold ?? 0.05) * 1000, effectiveSignal);
-              await page.mouse.up({ button: 'left' });
-              emit({ type: 'pointerup', x: pointerX, y: pointerY, button: 'left' });
             } else {
               emitStepMarker(null);
             }
@@ -2385,6 +2689,7 @@ export async function createBrowserTakeCapture({
         version: 1,
         captureMode: mode,
         captureBackend: backend,
+        ...(touch ? { input } : {}),
         viewport,
         video: {
           file: basename(videoPath),
@@ -2447,6 +2752,7 @@ export async function createBrowserTakeCapture({
           captureBackend: backend,
           colorSpace,
           deviceScaleFactor: viewport.deviceScaleFactor,
+          ...(touch ? { input } : {}),
           kind: 'browser-take',
         },
       };

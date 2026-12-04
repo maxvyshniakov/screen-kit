@@ -43,6 +43,8 @@ export {
   CAMERA_EASINGS,
   CURSOR_STYLES,
   GESTURE_KINDS,
+  TAKE_INPUTS,
+  TOUCH_LIFT_DURATION,
   OUTPUT_FORMATS,
   SAFE_OUTPUT_ID_RE,
   STEP_CAMERA_FOCUSES,
@@ -82,9 +84,13 @@ export {
   resolveCaptureBackend,
   resolveTargetPoint,
   serializeEventTrack,
+  TOUCH_EASINGS,
+  TOUCH_STEP_TYPES,
+  touchPathSamples,
   transcodeCapturedStream,
   validateCaptureBackend,
   validateCaptureMode,
+  validateTakeInput,
 } from './take-browser.mjs';
 export {
   TTS_PROVIDERS,
