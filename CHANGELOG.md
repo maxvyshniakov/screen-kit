@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-04
+
 - Serialize plain object Storybook `args` in `storyUrl` (`key:value;key:value`), enforce exact `mode` (`capture` / `preview` / `full`) and run-options hashing for `--changed`, read `VERSION` from `package.json`, reject removed `driver: 'agent-browser'` explicitly, treat missing `status --manifest` (`ENOENT`) as empty, update secondary still outputs cleanly in `review --update-baselines` without failing on video recipes, and consolidate Chromium resolution, CDP screencast capture, and `fs-paths` helpers.
 - Handle `SIGTERM`, `SIGHUP`, and `SIGINT` across CLI runs (`screen-kit run`, `capture`, `render`, `preview`, `review`): abort active browser capture and Remotion renders (`cancelSignal`), close open browsers, reap any surviving child or process-group descendants (`SIGTERM` -> grace -> `SIGKILL`, with immediate `SIGKILL` on a second signal), exit with `128 + signal` (`143` / `129` / `130`), and optionally adopt browser and compositor PIDs under the caller's Spawnfather entry when `spawnfather` is installed.
 - Audio mix tracks with continuous program audio (narration and/or music) now use `kind: 'master'` with validated `narrationSegments` metadata (replaced cleanly on re-narration), `buildNarrationTracks` and `narrateTimeline` share one synthesis/alignment/Netflix-caption scheduling pipeline with `aligner`/`cwd` parity, and `computeStageBackground` invalidates cached multi-stop gradients on any stop change.
