@@ -33,3 +33,10 @@ Findings:
   the encoder never wrote. With the fix, resize and pinning report 0 dropped frames of 109 and 209.
 - Screencast at DPR 2 does drop painted frames on this machine; it has no such counters, so its
   takes keep the gap heuristic.
+- The recorder's encoder does lose painted frames on this machine: across the eight Data Grid
+  recipes, delivered minus encoded frames was 0–2 per take (overflow-snap 1–2, scroll 1, reorder
+  0–3) and 10–28 for quick-find. Capture discards were 0 in every take. The takes ended with the page idle, so these are not frames cut off
+  at stop. Chromium's MediaRecorder discards a frame when about 10 are already queued in the
+  encoder, so each loss marks an encoder stall of roughly 170 ms. They count as drops. The count is
+  a lower bound: frames the recorder encodes between `start()` and its `start` event are not in
+  the delivered count.
