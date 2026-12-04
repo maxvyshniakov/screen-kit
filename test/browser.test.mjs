@@ -82,10 +82,10 @@ test('resolveChromiumExecutable uses injected exists for cache discovery, checks
   assert.equal(linuxDefault, '/usr/bin/chromium');
 
   const linuxChrome = resolveChromiumExecutable({
-    env: {},
+    env: { PLAYWRIGHT_BROWSERS_PATH: pwCache },
     platform: 'linux',
-    home: join(dir, 'empty-home'),
-    exists: (p) => p === '/usr/bin/chromium' || p === '/usr/bin/google-chrome',
+    home: dir,
+    exists: (p) => p === pwCache || p === newerBin || p === '/usr/bin/chromium' || p === '/usr/bin/google-chrome',
     preferChrome: true,
   });
   assert.equal(linuxChrome, '/usr/bin/google-chrome');

@@ -81,6 +81,12 @@ export function resolveChromiumExecutable({
 
   const legacyCacheDir = join(env.AGENT_BROWSER_HOME ?? join(home, '.agent-browser'), 'browsers');
 
+  if (preferChrome && platform === 'linux') {
+    for (const chromePath of ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']) {
+      if (exists(chromePath)) return chromePath;
+    }
+  }
+
   for (const candidate of [
     ...candidateExecutablesInDir(pwCacheDir, 'chromium-', relatives, exists),
     ...candidateExecutablesInDir(legacyCacheDir, 'chrome-', relatives, exists),
