@@ -1,22 +1,13 @@
-import { access, copyFile, mkdir, readFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import sharp from 'sharp';
 import { comparison, difference } from './images.mjs';
-import { hash } from './run.mjs';
+import { fileExists, sha256 as hash } from './internal/fs-paths.mjs';
 import { validateEventTrack } from './take-browser.mjs';
 import { probeVideo } from './video.mjs';
 import { reviewVideo } from './review-video.mjs';
 
 export { reviewVideo };
-
-async function pathExists(p) {
-  try {
-    await access(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function inspectCast(bytes) {
   const [header, ...events] = bytes.toString('utf8').trim().split('\n').map(JSON.parse);
@@ -91,6 +82,7 @@ export async function reviewRun({
         check(`${name}:take`, hash(data) === input.sha256, 'source take hash matches the capture manifest');
       }
       // A multi-output take lists every render, the primary one first: each gets the primary's checks
+      const secondaryStills = [];
       for (const output of artifact.outputs ?? []) {
         const path = resolve(dirname(manifest), output.file);
         const data = await readFile(path);
@@ -103,6 +95,10 @@ export async function reviewRun({
         if (output.duration > 0 && found.frames > 1)
           check(`${name}:output`, Math.abs(found.duration - output.duration) <= 0.1,
             `${output.file} duration ${found.duration}s; expected ${output.duration}s`);
+        const outExt = extname(path).toLowerCase();
+        if (path !== file && ['.png', '.webp'].includes(outExt) && (found.frames ?? 1) === 1) {
+          secondaryStills.push({ relFile: output.file, absFile: path, width: found.width, height: found.height });
+        }
       }
       if (artifact.eventTrack) {
         const trackBytes = await readFile(resolve(dirname(manifest), artifact.eventTrack));
@@ -135,79 +131,97 @@ export async function reviewRun({
       const isStillImage = ['.png', '.webp'].includes(ext) && (actual.frames ?? 1) === 1;
       const verifiedSoFar = checks.slice(startCheckIdx).every((c) => c.ok);
 
-      if (baseline && isStillImage) {
+      const processStillBaseline = async ({ relFile, absFile, width, height, comparisonStem }) => {
         const baseRoot = resolve(baseline);
-        const relCandidate = join(baseRoot, artifact.file);
-        const flatCandidate = join(baseRoot, basename(artifact.file));
+        const relCandidate = join(baseRoot, relFile);
+        const flatCandidate = join(baseRoot, basename(relFile));
 
         if (updateBaselines) {
-          if (verifiedSoFar) {
-            const targetBaseline = (await pathExists(relCandidate))
-              ? relCandidate
-              : (await pathExists(flatCandidate))
-                ? flatCandidate
-                : relCandidate;
-            await mkdir(dirname(targetBaseline), { recursive: true });
-            await copyFile(file, targetBaseline);
-            baselinesUpdated.push(targetBaseline);
-            baselineInfo = {
-              baselineFile: targetBaseline,
-              diffRatio: 0,
-              changedPixels: 0,
-              comparisonFile: null,
-              baselineUpdated: true,
-            };
-            check(`${name}:baseline`, true, `baseline updated: ${targetBaseline}`);
-          }
-        } else {
-          const baselineFile = (await pathExists(relCandidate))
+          if (!verifiedSoFar) return null;
+          const targetBaseline = (await fileExists(relCandidate))
             ? relCandidate
-            : (await pathExists(flatCandidate))
+            : (await fileExists(flatCandidate))
               ? flatCandidate
-              : null;
+              : relCandidate;
+          await mkdir(dirname(targetBaseline), { recursive: true });
+          await copyFile(absFile, targetBaseline);
+          baselinesUpdated.push(targetBaseline);
+          check(`${name}:baseline`, true, `baseline updated: ${targetBaseline}`);
+          return {
+            baselineFile: targetBaseline,
+            diffRatio: 0,
+            changedPixels: 0,
+            comparisonFile: null,
+            baselineUpdated: true,
+          };
+        }
 
-          if (!baselineFile) {
-            let comparisonFile = null;
-            if (outDir) {
-              comparisonFile = join(resolve(outDir), 'comparisons', `${name}.png`);
-              await comparison(null, file, comparisonFile);
-            }
-            baselineInfo = {
-              baselineFile: null,
-              diffRatio: null,
-              changedPixels: null,
-              comparisonFile,
-            };
-            check(`${name}:baseline`, false, `missing baseline image for ${artifact.file}`);
-          } else {
-            const rawDiff = await difference(baselineFile, file);
-            const totalPixels = actual.width * actual.height;
-            const changedPixels = rawDiff === null ? null : Math.round(rawDiff * totalPixels);
-            const diffRatio = rawDiff === null ? null : Number(rawDiff.toFixed(6));
-            const hasDiff = rawDiff === null || changedPixels > 0;
-            let comparisonFile = null;
-            if (hasDiff && outDir) {
-              comparisonFile = join(resolve(outDir), 'comparisons', `${name}.png`);
-              await comparison(baselineFile, file, comparisonFile);
-            }
-            baselineInfo = {
-              baselineFile,
-              diffRatio,
-              changedPixels,
-              comparisonFile,
-            };
-            if (rawDiff === null) {
-              check(`${name}:baseline`, false, 'dimensions differ from baseline image');
-            } else if (changedPixels > 0) {
-              check(
-                `${name}:baseline`,
-                false,
-                `visual diff against baseline: ${changedPixels} changed pixels (${(rawDiff * 100).toFixed(2)}%)`
-              );
-            } else {
-              check(`${name}:baseline`, true, 'matches baseline image');
-            }
+        const baselineFile = (await fileExists(relCandidate))
+          ? relCandidate
+          : (await fileExists(flatCandidate))
+            ? flatCandidate
+            : null;
+
+        if (!baselineFile) {
+          let comparisonFile = null;
+          if (outDir) {
+            comparisonFile = join(resolve(outDir), 'comparisons', `${comparisonStem}.png`);
+            await comparison(null, absFile, comparisonFile);
           }
+          check(`${name}:baseline`, false, `missing baseline image for ${relFile}`);
+          return {
+            baselineFile: null,
+            diffRatio: null,
+            changedPixels: null,
+            comparisonFile,
+          };
+        }
+
+        const rawDiff = await difference(baselineFile, absFile);
+        const totalPixels = width * height;
+        const changedPixels = rawDiff === null ? null : Math.round(rawDiff * totalPixels);
+        const diffRatio = rawDiff === null ? null : Number(rawDiff.toFixed(6));
+        const hasDiff = rawDiff === null || changedPixels > 0;
+        let comparisonFile = null;
+        if (hasDiff && outDir) {
+          comparisonFile = join(resolve(outDir), 'comparisons', `${comparisonStem}.png`);
+          await comparison(baselineFile, absFile, comparisonFile);
+        }
+        if (rawDiff === null) {
+          check(`${name}:baseline`, false, 'dimensions differ from baseline image');
+        } else if (changedPixels > 0) {
+          check(
+            `${name}:baseline`,
+            false,
+            `visual diff against baseline: ${changedPixels} changed pixels (${(rawDiff * 100).toFixed(2)}%)`
+          );
+        } else {
+          check(`${name}:baseline`, true, 'matches baseline image');
+        }
+        return {
+          baselineFile,
+          diffRatio,
+          changedPixels,
+          comparisonFile,
+        };
+      };
+
+      if (baseline && isStillImage) {
+        baselineInfo = await processStillBaseline({
+          relFile: artifact.file,
+          absFile: file,
+          width: actual.width,
+          height: actual.height,
+          comparisonStem: name,
+        });
+      }
+
+      if (baseline && secondaryStills.length > 0) {
+        for (const still of secondaryStills) {
+          await processStillBaseline({
+            ...still,
+            comparisonStem: `${name}-${basename(still.relFile, extname(still.relFile))}`,
+          });
         }
       }
 
@@ -221,12 +235,12 @@ export async function reviewRun({
           : artifact.eventTrack;
         const videoOutDir = outDir ? join(resolve(outDir), name) : undefined;
         let videoBaseline;
-        if (baseline) {
+        if (baseline && !updateBaselines) {
           const baseRoot = resolve(baseline);
           const perRecipeStills = join(baseRoot, name, 'stills');
           const perRecipeDir = join(baseRoot, name);
-          if (await pathExists(perRecipeStills)) videoBaseline = perRecipeStills;
-          else if (await pathExists(perRecipeDir)) videoBaseline = perRecipeDir;
+          if (await fileExists(perRecipeStills)) videoBaseline = perRecipeStills;
+          else if (await fileExists(perRecipeDir)) videoBaseline = perRecipeDir;
           else if (Object.keys(report.recipes ?? {}).length === 1) videoBaseline = baseRoot;
           else videoBaseline = perRecipeDir;
         }
@@ -238,7 +252,7 @@ export async function reviewRun({
           timeline: extraOpts.timeline ?? timelineRef,
           eventTrack: extraOpts.eventTrack ?? eventTrackRef,
           outDir: extraOpts.outDir ?? videoOutDir,
-          baseline: extraOpts.baseline ?? videoBaseline,
+          baseline: updateBaselines ? undefined : (extraOpts.baseline ?? videoBaseline),
           multimodal: extraOpts.multimodal ?? multimodal,
           ...(extraOpts.signal ?? signal ? { signal: extraOpts.signal ?? signal } : {}),
           ...(extraOpts.supervisor ?? supervisor ? { supervisor: extraOpts.supervisor ?? supervisor } : {}),

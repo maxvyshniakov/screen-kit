@@ -1,10 +1,9 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { access, copyFile, link, mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
@@ -21,11 +20,13 @@ import { generateContactSheet } from './images.mjs';
 import { probeVideo } from './video.mjs';
 import { computeFrameScene, projectViewportToRender, screenToRender } from './timeline-scene.mjs';
 import { COMPOSITION_ID } from './remotion/Root.mjs';
+import { resolveChromiumExecutable } from './internal/chromium.mjs';
+import { assertPathInsideDir, moveFileAtomic, sha256 } from './internal/fs-paths.mjs';
 import { runRemotion } from './internal/remotion-retry.mjs';
 
 const exec = promisify(execFile);
 
-export { computeFrameScene, projectViewportToRender, screenToRender };
+export { computeFrameScene, moveFileAtomic, projectViewportToRender, screenToRender };
 
 export const RENDER_PROFILES = ['web-loop', 'youtube-master', 'shorts'];
 const POSTER_FORMATS = new Set(['png', 'webp']);
@@ -34,7 +35,6 @@ const EXTERNAL_URL_RE = /^(?:https?:|data:|blob:)/i;
 
 const REMOTION_ENTRY = fileURLToPath(new URL('./remotion/index.mjs', import.meta.url));
 
-const sha256 = (buffer) => createHash('sha256').update(buffer).digest('hex');
 const evenDimension = (value) => Math.max(2, Math.round(value / 2) * 2);
 
 function assertSafeOutputId(id, label = 'output.id') {
@@ -64,16 +64,6 @@ function assertSafeStillFilename(filename, label = 'filename') {
     throw Error(`${label} must not contain "..", path separators, or null bytes: ${filename}`);
   }
   return filename;
-}
-
-function assertPathInsideDir(filePath, baseDir, label = 'output path') {
-  const resolvedBase = resolve(baseDir);
-  const resolvedFile = resolve(filePath);
-  const rel = relative(resolvedBase, resolvedFile);
-  if (!rel || rel === '.' || rel === '..' || rel.startsWith('..') || isAbsolute(rel)) {
-    throw Error(`${label} escapes base directory (${resolvedBase}): ${filePath}`);
-  }
-  return resolvedFile;
 }
 
 function normalizeRemotionCodec(codec, format) {
@@ -540,29 +530,6 @@ async function prepareStagedTimeline(timeline, baseDir, publicDir, sharedState =
   return staged;
 }
 
-export async function moveFileAtomic(source, destination, fsOps = {}) {
-  const mkdirFn = fsOps.mkdir ?? mkdir;
-  const renameFn = fsOps.rename ?? rename;
-  const copyFileFn = fsOps.copyFile ?? copyFile;
-  const rmFn = fsOps.rm ?? rm;
-
-  await mkdirFn(dirname(destination), { recursive: true });
-  try {
-    await renameFn(source, destination);
-  } catch (error) {
-    if (error?.code !== 'EXDEV') throw error;
-    const tempDest = `${destination}.${randomUUID().slice(0, 8)}.tmp`;
-    try {
-      await copyFileFn(source, tempDest);
-      await renameFn(tempDest, destination);
-      await rmFn(source, { force: true });
-    } catch (copyError) {
-      await rmFn(tempDest, { force: true }).catch(() => {});
-      throw copyError;
-    }
-  }
-}
-
 async function loadTimelineInput(timelineInput, cwd) {
   if (typeof timelineInput === 'string') {
     const filePath = resolve(cwd ?? process.cwd(), timelineInput);
@@ -584,62 +551,11 @@ async function loadTimelineInput(timelineInput, cwd) {
 }
 
 function findLocalFullChromiumExecutable(env = process.env) {
-  const explicit = env.SCREEN_KIT_CHROMIUM_PATH ?? env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
-  if (explicit && existsSync(resolve(explicit))) {
-    return resolve(explicit);
+  try {
+    return resolveChromiumExecutable({ env });
+  } catch {
+    return null;
   }
-  const home = homedir();
-  const relCandidates =
-    process.platform === 'darwin'
-      ? [
-          'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-          'chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-          'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-        ]
-      : process.platform === 'linux'
-        ? ['chrome-linux64/chrome', 'chrome-linux/chrome', 'chrome']
-        : ['chrome-win64/chrome.exe', 'chrome-win/chrome.exe'];
-
-  const cacheRoots = [
-    env.PLAYWRIGHT_BROWSERS_PATH,
-    join(home, 'Library', 'Caches', 'ms-playwright'),
-    join(home, '.cache', 'ms-playwright'),
-    join(home, '.agent-browser', 'browsers'),
-  ].filter(Boolean);
-
-  for (const root of cacheRoots) {
-    if (!existsSync(root)) continue;
-    let subdirs = [];
-    try {
-      subdirs = readdirSync(root, { withFileTypes: true })
-        .filter((d) => d.isDirectory() && (d.name.startsWith('chromium-') || d.name.startsWith('chrome-')))
-        .map((d) => d.name)
-        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-    } catch {
-      subdirs = [];
-    }
-    for (const dir of subdirs) {
-      for (const rel of relCandidates) {
-        const candidate = join(root, dir, rel);
-        if (existsSync(candidate)) return candidate;
-      }
-    }
-  }
-
-  const systemCandidates =
-    process.platform === 'darwin'
-      ? [
-          '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-          '/Applications/Chromium.app/Contents/MacOS/Chromium',
-        ]
-      : process.platform === 'linux'
-        ? ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser']
-        : [];
-  for (const sysPath of systemCandidates) {
-    if (existsSync(sysPath)) return sysPath;
-  }
-  return null;
 }
 
 function buildDisplayP3FfmpegOverride() {

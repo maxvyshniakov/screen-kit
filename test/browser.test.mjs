@@ -1,13 +1,113 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { captureBrowserRecipe } from '../src/browser.mjs';
+import { captureBrowserRecipe, resolveChromiumExecutable, storyUrl } from '../src/browser.mjs';
+import { resolveChromiumExecutable as takeResolveChromiumExecutable } from '../src/take-browser.mjs';
+
+test('storyUrl serializes plain object args to Storybook key:value format while keeping string args unchanged', () => {
+  const fromObject = storyUrl(
+    'http://localhost:6006',
+    {
+      story: 'components-button--primary',
+      args: { size: 'large', label: 'Hello World', count: 3, disabled: false, omitted: undefined },
+    },
+    'dark'
+  );
+  assert.equal(
+    fromObject,
+    'http://localhost:6006/iframe.html?id=components-button--primary&viewMode=story&globals=theme:dark&args=size:large;label:Hello%20World;count:3;disabled:false'
+  );
+
+  const fromEmptyObject = storyUrl(
+    'http://localhost:6006/',
+    { story: 'components-button--primary', args: { omitted: undefined } },
+    'light'
+  );
+  assert.equal(
+    fromEmptyObject,
+    'http://localhost:6006/iframe.html?id=components-button--primary&viewMode=story&globals=theme:light'
+  );
+
+  const fromString = storyUrl(
+    'http://localhost:6006',
+    { story: 'components-button--primary', args: 'size:small;disabled:true' },
+    'dark'
+  );
+  assert.equal(
+    fromString,
+    'http://localhost:6006/iframe.html?id=components-button--primary&viewMode=story&globals=theme:dark&args=size:small;disabled:true'
+  );
+});
+
+test('resolveChromiumExecutable uses injected exists for cache discovery, checks /snap/bin/chromium, and shares one helper', async (t) => {
+  assert.equal(resolveChromiumExecutable, takeResolveChromiumExecutable);
+
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-chromium-stub-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const pwCache = join(dir, 'ms-playwright');
+  const newerBin = join(pwCache, 'chromium-1200', 'chrome-linux64', 'chrome');
+  const olderBin = join(pwCache, 'chromium-1100', 'chrome-linux64', 'chrome');
+  await mkdir(join(pwCache, 'chromium-1200', 'chrome-linux64'), { recursive: true });
+  await mkdir(join(pwCache, 'chromium-1100', 'chrome-linux64'), { recursive: true });
+  await writeFile(newerBin, '');
+  await writeFile(olderBin, '');
+
+  // Injected exists rejects newerBin even though it exists on disk, so olderBin must be selected.
+  const selected = resolveChromiumExecutable({
+    env: { PLAYWRIGHT_BROWSERS_PATH: pwCache },
+    platform: 'linux',
+    home: dir,
+    exists: (p) => p === pwCache || p === olderBin,
+  });
+  assert.equal(selected, olderBin);
+
+  // Linux snap fallback
+  const snap = resolveChromiumExecutable({
+    env: {},
+    platform: 'linux',
+    home: join(dir, 'empty-home'),
+    exists: (p) => p === '/snap/bin/chromium',
+  });
+  assert.equal(snap, '/snap/bin/chromium');
+
+  // Missing error hints bunx playwright-core install chromium (no agent-browser install)
+  assert.throws(
+    () =>
+      resolveChromiumExecutable({
+        env: {},
+        platform: 'linux',
+        home: join(dir, 'empty-home'),
+        exists: () => false,
+      }),
+    (err) => {
+      assert.match(err.message, /bunx playwright-core install chromium/);
+      assert.doesNotMatch(err.message, /agent-browser install/);
+      return true;
+    }
+  );
+});
+
+test('captureBrowserRecipe rejects removed driver: "agent-browser" with a clear error', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'screen-kit-agent-browser-reject-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  await assert.rejects(
+    captureBrowserRecipe({
+      cwd,
+      out: join(cwd, 'out'),
+      name: 'legacy',
+      recipe: { source: 'browser', driver: 'agent-browser', url: 'http://127.0.0.1:9999' },
+    }),
+    /agent-browser.*playwright-core/i
+  );
+});
 
 test('real browser waits for mounted content, applies input, crops and stacks themes', {
   skip: !process.env.SCREEN_KIT_BROWSER_TESTS,

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, readdir, rm, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { captureRun, statusRun, hash } from '../src/run.mjs';
+import { captureRun, runPipeline, selectedRecipes, statusRun, hash, VERSION } from '../src/run.mjs';
 import { reviewRun } from '../src/review.mjs';
 
 test('invalid sources fail before creating a misleading output directory', async () => {
@@ -71,4 +71,271 @@ test('raw asciicast captures pass review and reject out-of-order events even whe
     assert.equal(review.ok, false);
     assert.ok(review.checks.some(check => !check.ok && /ordered/i.test(check.message)));
   } finally { await rm(cwd, { recursive: true, force: true }); }
+});
+
+test('VERSION matches package.json version', async () => {
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(VERSION, pkg.version);
+});
+
+test('selectedRecipes and captureRun reject removed driver: "agent-browser"', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'screen-kit-core-agent-browser-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const config = {
+    recipes: {
+      legacy: { source: 'browser', driver: 'agent-browser', url: 'http://127.0.0.1:9999' },
+    },
+  };
+  assert.throws(() => selectedRecipes(config), /agent-browser.*playwright-core/i);
+  await assert.rejects(
+    captureRun({ config, cwd, out: join(cwd, 'out') }),
+    /agent-browser.*playwright-core/i
+  );
+});
+
+test('statusRun treats missing manifest (ENOENT) as empty and throws on malformed JSON', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'screen-kit-status-enoent-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const config = {
+    recipes: {
+      hero: { source: 'browser', url: 'http://127.0.0.1:9999/hero' },
+      cli: { source: 'terminal', command: ['echo', 'hi'], steps: [{ hold: 0.1 }] },
+    },
+  };
+
+  const missingStatus = await statusRun({ config, cwd, manifest: join(cwd, 'does-not-exist', 'run.json') });
+  assert.equal(missingStatus.recipes.hero.captured, false);
+  assert.equal(missingStatus.recipes.hero.recipeChanged, false);
+  assert.equal(missingStatus.recipes.cli.captured, false);
+
+  const badManifest = join(cwd, 'bad-run.json');
+  await writeFile(badManifest, '{ not valid json');
+  await assert.rejects(statusRun({ config, cwd, manifest: badManifest }), SyntaxError);
+});
+
+test('capture --changed and run --changed enforce exact mode matching and run option hashing', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'screen-kit-changed-mode-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const out = join(cwd, 'out');
+  await mkdir(out, { recursive: true });
+  const artifactBytes = Buffer.from('fake-artifact-bytes');
+  await writeFile(join(out, 'demo.mp4'), artifactBytes);
+
+  const recipe = { source: 'browser', url: 'http://127.0.0.1:9999', format: 'mp4' };
+  const config = { recipes: { demo: recipe } };
+  const recipeHash = hash(JSON.stringify(recipe));
+  const sentinelPlaywright = {
+    chromium: {
+      launch: async () => {
+        throw Error('SENTINEL_EXECUTED');
+      },
+    },
+  };
+
+  // 1. A runPipeline ("full") manifest entry must NOT be skipped by captureRun --changed
+  await writeFile(
+    join(out, 'run.json'),
+    JSON.stringify({
+      version: 1,
+      status: 'complete',
+      source: { revision: null, dirty: null },
+      recipes: {
+        demo: {
+          status: 'complete',
+          mode: 'full',
+          recipeHash,
+          file: 'demo.mp4',
+          sha256: hash(artifactBytes),
+        },
+      },
+    })
+  );
+  // captureRun will attempt real capture (and fail on missing server/browser) rather than skipping.
+  // Use a terminal recipe with a nonexistent command to assert captureRun does not skip on a "full" or missing-mode entry.
+  const termRecipe = { source: 'terminal', command: ['/nonexistent/bin'], steps: [{ hold: 0.1 }] };
+  const termConfig = { recipes: { term: termRecipe } };
+  const termBytes = Buffer.from('fake-term-png');
+  await writeFile(join(out, 'term.png'), termBytes);
+
+  for (const prevMode of ['full', 'preview', undefined]) {
+    await writeFile(
+      join(out, 'run.json'),
+      JSON.stringify({
+        version: 1,
+        status: 'complete',
+        source: { revision: null, dirty: null },
+        recipes: {
+          term: {
+            status: 'complete',
+            ...(prevMode !== undefined ? { mode: prevMode } : {}),
+            recipeHash: hash(JSON.stringify(termRecipe)),
+            file: 'term.png',
+            sha256: hash(termBytes),
+          },
+        },
+      })
+    );
+    await assert.rejects(
+      captureRun({ config: termConfig, cwd, out, changedOnly: true }),
+      /failed|No such file/i,
+      `captureRun --changed must not skip on mode=${String(prevMode)}`
+    );
+  }
+
+  // With mode: 'capture', captureRun --changed DOES skip cleanly.
+  await writeFile(
+    join(out, 'run.json'),
+    JSON.stringify({
+      version: 1,
+      status: 'complete',
+      source: { revision: null, dirty: null },
+      recipes: {
+        term: {
+          status: 'complete',
+          mode: 'capture',
+          recipeHash: hash(JSON.stringify(termRecipe)),
+          file: 'term.png',
+          sha256: hash(termBytes),
+        },
+      },
+    })
+  );
+  const skippedCapture = await captureRun({ config: termConfig, cwd, out, changedOnly: true });
+  assert.equal(skippedCapture.recipes.term.skipped, true);
+  assert.equal(skippedCapture.recipes.term.mode, 'capture');
+
+  // 2. A captureRun ("capture") entry must NOT be skipped by runPipeline --changed
+  await writeFile(
+    join(out, 'run.json'),
+    JSON.stringify({
+      version: 1,
+      status: 'complete',
+      source: { revision: null, dirty: null },
+      recipes: {
+        demo: {
+          status: 'complete',
+          mode: 'capture',
+          recipeHash,
+          file: 'demo.mp4',
+          sha256: hash(artifactBytes),
+        },
+      },
+    })
+  );
+  await assert.rejects(
+    runPipeline({
+      config,
+      cwd,
+      out,
+      changedOnly: true,
+      captureOptions: { playwright: sentinelPlaywright },
+    }),
+    /SENTINEL_EXECUTED/
+  );
+
+  // 3. runPipeline --changed skips only when mode AND runOptionsHash match; changing any run option forces re-run
+  const baseOptions = {
+    config,
+    cwd,
+    out,
+    changedOnly: true,
+    profiles: ['web-loop'],
+    colorSpace: 'srgb',
+    captureOptions: { playwright: sentinelPlaywright, captureMode: 'headless' },
+  };
+  // Compute matching runOptionsHash via a first run? Better: stamp an entry with the exact runOptionsHash by
+  // checking a mismatch first, then verifying each option change invalidates a seeded runOptionsHash.
+  // Seed a manifest entry with a known mismatched runOptionsHash -> must NOT skip.
+  await writeFile(
+    join(out, 'run.json'),
+    JSON.stringify({
+      version: 1,
+      status: 'complete',
+      source: { revision: null, dirty: null },
+      recipes: {
+        demo: {
+          status: 'complete',
+          mode: 'full',
+          recipeHash,
+          runOptionsHash: 'stale-options-hash',
+          file: 'demo.mp4',
+          sha256: hash(artifactBytes),
+        },
+      },
+    })
+  );
+  await assert.rejects(runPipeline(baseOptions), /SENTINEL_EXECUTED/);
+
+  // Seed matching runOptionsHash and verify changing profiles, colorSpace, narration, burnCaptions, captureOptions, or reuseTake forces re-run.
+  const matchingOptionsHash = hash(
+    JSON.stringify({
+      captureOptions: { captureMode: 'headless', playwright: '[Function]' },
+      colorSpace: 'srgb',
+      mode: 'full',
+      narration: null,
+      profiles: ['web-loop'],
+      renderOptions: {},
+      reuseTake: false,
+      reviewOptions: {},
+    })
+  );
+  // Note: sentinelPlaywright is { chromium: { launch: '[Function]' } } in stableSerialize
+  const exactOptionsHash = hash(
+    JSON.stringify({
+      captureOptions: { captureMode: 'headless', playwright: { chromium: { launch: '[Function]' } } },
+      colorSpace: 'srgb',
+      mode: 'full',
+      narration: null,
+      profiles: ['web-loop'],
+      renderOptions: {},
+      reuseTake: false,
+      reviewOptions: {},
+    })
+  );
+  assert.notEqual(matchingOptionsHash, exactOptionsHash);
+
+  const writeFullManifest = async () => {
+    await writeFile(
+      join(out, 'run.json'),
+      JSON.stringify({
+        version: 1,
+        status: 'complete',
+        source: { revision: null, dirty: null },
+        recipes: {
+          demo: {
+            status: 'complete',
+            mode: 'full',
+            recipeHash,
+            runOptionsHash: exactOptionsHash,
+            file: 'demo.mp4',
+            sha256: hash(artifactBytes),
+          },
+        },
+      })
+    );
+  };
+
+  await writeFullManifest();
+  const skippedRun = await runPipeline(baseOptions);
+  assert.equal(skippedRun.ok, true);
+  assert.equal(skippedRun.skipped, true);
+
+  for (const [label, override] of [
+    ['profiles', { profiles: ['shorts'] }],
+    ['colorSpace', { colorSpace: 'p3' }],
+    ['narration', { narration: 'en' }],
+    ['burnCaptions', { narration: 'en', burnCaptions: true }],
+    ['captureOptions', { captureOptions: { playwright: sentinelPlaywright, captureMode: 'quality' } }],
+    ['reuseTake', { reuseTake: true }],
+  ]) {
+    await writeFullManifest();
+    await assert.rejects(
+      runPipeline({ ...baseOptions, ...override }),
+      /SENTINEL_EXECUTED/,
+      `runPipeline --changed must not skip when ${label} changes`
+    );
+  }
 });
