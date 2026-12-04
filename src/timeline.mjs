@@ -32,7 +32,12 @@ export const CAMERA_EASINGS = [
   'smoothstep',
   'hold',
 ];
-export const CURSOR_STYLES = ['macos', 'pointer', 'dot', 'ring'];
+export const CURSOR_STYLES = ['macos', 'pointer', 'dot', 'ring', 'finger'];
+/** Input devices a browser take can drive: `mouse` (default) or `touch` (phone emulation). */
+export const TAKE_INPUTS = ['mouse', 'touch'];
+export const POINTER_TYPES = ['mouse', 'touch'];
+/** Seconds a lifted finger stays on screen while it fades out. */
+export const TOUCH_LIFT_DURATION = 0.2;
 export const MOUSE_BUTTONS = ['left', 'right', 'middle'];
 export const GESTURE_KINDS = ['wheel', 'scroll', 'pinch', 'pan', 'swipe', 'drag', 'touch'];
 export const OUTPUT_FORMATS = ['mp4', 'webm', 'png', 'webp'];
@@ -544,6 +549,10 @@ export function validateEventTrack(eventTrack) {
     return { ok: errors.length === 0, errors };
   }
 
+  if (eventTrack.input !== undefined && !TAKE_INPUTS.includes(eventTrack.input)) {
+    errors.push(`eventTrack.input must be one of ${TAKE_INPUTS.join(', ')}`);
+  }
+
   let prevT = 0;
   eventTrack.events.forEach((event, index) => {
     const prefix = `eventTrack.events[${index}]`;
@@ -562,6 +571,10 @@ export function validateEventTrack(eventTrack) {
     if (!EVENT_TYPES.has(event.type)) {
       errors.push(`${prefix}.type must be one of ${[...EVENT_TYPES].join(', ')}`);
       return;
+    }
+
+    if (event.pointerType !== undefined && !POINTER_TYPES.includes(event.pointerType)) {
+      errors.push(`${prefix}.pointerType must be one of ${POINTER_TYPES.join(', ')}`);
     }
 
     switch (event.type) {
@@ -1538,6 +1551,8 @@ function hasTrackedDragRelease(events, dragIndex, dragStartT, dragEndT, pointerA
 /**
  * Compile viewport-space cursor samples from Event Track v1 events with consistent
  * drag `pressed` state tracking and drag end-sample parity across compiler and reviewer.
+ * Touch pointer events (`pointerType: 'touch'`) draw a finger that is visible only while it
+ * touches the screen, plus `TOUCH_LIFT_DURATION` seconds after it lifts.
  */
 export function compileCursorSamples(events, duration = 0) {
   if (!Array.isArray(events)) return [];
@@ -1545,6 +1560,7 @@ export function compileCursorSamples(events, duration = 0) {
   let pointerDown = false;
   let activeDragEndT = null;
   let pendingDragRelease = null;
+  let pendingTouchHide = null;
 
   const pushCursorSample = (t, x, y, nextPressed, visible = true) => {
     const sample = {
@@ -1577,12 +1593,38 @@ export function compileCursorSamples(events, duration = 0) {
     }
   };
 
+  const flushPendingTouchHideBefore = (nextT) => {
+    if (pendingTouchHide && nextT >= pendingTouchHide.t) {
+      pushCursorSample(pendingTouchHide.t, pendingTouchHide.x, pendingTouchHide.y, false, false);
+      pendingTouchHide = null;
+    }
+  };
+
   const currentPressed = (t) => pointerDown || (activeDragEndT !== null && t < activeDragEndT);
 
   for (let i = 0; i < events.length; i += 1) {
     const event = events[i];
     if (!isObject(event) || !isFiniteNumber(event.t)) continue;
     flushPendingDragBefore(event.t);
+    flushPendingTouchHideBefore(event.t);
+    if (event.pointerType === 'touch') {
+      if (!isFiniteNumber(event.x) || !isFiniteNumber(event.y)) continue;
+      // Before its first touch the finger is off screen.
+      if (cursorSamples.length === 0 && event.t > 0) pushCursorSample(0, event.x, event.y, false, false);
+      if (event.type === 'pointerdown') {
+        pendingTouchHide = null;
+        pointerDown = true;
+        pushCursorSample(event.t, event.x, event.y, true, true);
+      } else if (event.type === 'pointermove') {
+        pushCursorSample(event.t, event.x, event.y, pointerDown, pointerDown);
+      } else if (event.type === 'pointerup') {
+        pointerDown = false;
+        pushCursorSample(event.t, event.x, event.y, false, true);
+        pendingTouchHide = { t: roundTime(event.t + TOUCH_LIFT_DURATION), x: event.x, y: event.y };
+      }
+      // A touch gesture event describes the motion the touch events already carry.
+      continue;
+    }
     if (activeDragEndT !== null && event.t >= activeDragEndT && !pointerDown) {
       activeDragEndT = null;
     }
@@ -1658,13 +1700,19 @@ export function compileCursorSamples(events, duration = 0) {
   if (pendingDragRelease) {
     pushCursorSample(pendingDragRelease.t, pendingDragRelease.x, pendingDragRelease.y, false, true);
   }
+  if (pendingTouchHide) {
+    pushCursorSample(pendingTouchHide.t, pendingTouchHide.x, pendingTouchHide.y, false, false);
+  }
 
   cursorSamples.sort((a, b) => a.t - b.t);
   return cursorSamples;
 }
 
-function compileOverlays(events, recipeOverlays, duration) {
+function compileOverlays(events, recipeOverlays, duration, input = 'mouse') {
   const cursorCfg = recipeOverlays?.cursor ?? {};
+  if (cursorCfg.style === 'finger' && input !== 'touch') {
+    throw Error('overlays.cursor.style "finger" needs a touch take (input: "touch")');
+  }
   const rippleCfg = recipeOverlays?.ripples ?? {};
   const gestureCfg = recipeOverlays?.gestures ?? {};
   const keystrokeCfg = recipeOverlays?.keystrokes ?? {};
@@ -1724,7 +1772,7 @@ function compileOverlays(events, recipeOverlays, duration) {
         }
         break;
       case 'gesture':
-        if (gestureEnabled) {
+        if (gestureEnabled && (event.kind !== 'drag' || event.pointerType !== 'touch' || includeDragGesture)) {
           gestures.push({
             t: roundTime(event.t),
             kind: event.kind,
@@ -1797,7 +1845,7 @@ function compileOverlays(events, recipeOverlays, duration) {
     overlays: {
       cursor: {
         enabled: cursorCfg.enabled !== false,
-        style: cursorCfg.style ?? 'macos',
+        style: cursorCfg.style ?? (input === 'touch' ? 'finger' : 'macos'),
         ...(cursorCfg.color !== undefined ? { color: cursorCfg.color } : {}),
         ...(cursorCfg.shadow !== undefined ? { shadow: cursorCfg.shadow } : {}),
         ...(cursorCfg.hidden !== undefined ? { hidden: cursorCfg.hidden } : {}),
@@ -2184,7 +2232,12 @@ export function compileTimeline({ take, eventTrack, recipe = {} } = {}) {
     ...(recipeWindow.trafficLights !== undefined ? { trafficLights: recipeWindow.trafficLights } : {}),
   };
 
-  const { overlays, steps } = compileOverlays(eventTrack.events, effectiveRecipe.overlays, resolvedTake.duration ?? 0);
+  const { overlays, steps } = compileOverlays(
+    eventTrack.events,
+    effectiveRecipe.overlays,
+    resolvedTake.duration ?? 0,
+    eventTrack.input ?? 'mouse'
+  );
   const cursorTrackForCamera = {
     enabled: true,
     style: 'macos',

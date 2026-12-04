@@ -6,7 +6,7 @@ export const TEST_GROUPS = {
   // Its own tests first and alone in the cheap tier: a broken gate fails in a second.
   'gate tests': { files: ['verify-steps'], seconds: 1, cheap: true, memory: 0.2 },
   'terminal tests': { files: ['terminal', 'terminal-render', 'symbol-font', 'core-rerender', 'core', 'video'], seconds: 10, memory: 0.5 },
-  'browser tests': { files: ['browser', 'take-browser'], seconds: 3, memory: 0.3 },
+  'browser tests': { files: ['browser', 'take-browser', 'touch-input'], seconds: 3, memory: 0.3 },
   'pipeline tests': {
     files: ['benchmark-pipeline', 'living-docs', 'architecture-foundation', 'architecture-seams', 'wave7-regressions',
       'core-review', 'publish', 'timeline', 'catalog', 'images', 'signal-teardown'],

@@ -33,6 +33,9 @@ Capture work runs through the consumer's machine-slot wrapper and closes its own
 - Theme, story args, viewport, pixel scale, real input and optional preparation code.
 - Whole viewport, crop, multiple bands, multiple themes and desktop/phone composites.
 - Keep Display P3 profiles and encoded colour values through crop, stacking and WebP export.
+- Mouse or touch input (`input: 'mouse' | 'touch'`). Touch emulates a phone (coarse pointer, no hover, Touch Events
+  API) and drives one finger with real touch events: tap, swipe, long press with a drag path, and the
+  touchdown/touchmove/touchup primitives. The timeline draws a finger instead of the arrow.
 - Record actual browser interaction for MP4/WebM takes. Report measured duration/frame counts;
   requested timing is not evidence of achieved frame rate.
 
