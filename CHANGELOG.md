@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Update Playwright (`playwright-core` 1.65.2, Chromium 159), Remotion 4.0.548 and sharp 0.35.6.
+
 ## 0.3.0 - 2026-12-04
 
 - Serialize plain object Storybook `args` in `storyUrl` (`key:value;key:value`), enforce exact `mode` (`capture` / `preview` / `full`) and run-options hashing for `--changed`, read `VERSION` from `package.json`, reject removed `driver: 'agent-browser'` explicitly, treat missing `status --manifest` (`ENOENT`) as empty, update secondary still outputs cleanly in `review --update-baselines` without failing on video recipes, and consolidate Chromium resolution, CDP screencast capture, and `fs-paths` helpers.
