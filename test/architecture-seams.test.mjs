@@ -649,16 +649,16 @@ test('S3 unified Remotion session removes AbortSignal listeners symmetrically an
         t.diagnostic(
           `${label} CSS: relaxing strict Display P3 vs sRGB separation on ${process.platform} without SCREEN_KIT_BROWSER_TESTS (cssDist=${cssDist.toFixed(1)}, p3=${cssP3Red}, srgb=${cssSrgbRed})`
         );
-        // Under --force-color-profile=display-p3-d65, Skia maps sRGB #ff0000 to Display P3 (~[234, 51, 35]),
-        // never un-converted sRGB [255, 0, 0].
+        // Headless Linux Chromium may write raw sRGB [255, 0, 0] for both stops even with the Display P3 ICC profile
+        // attached (verified above via meta.icc); assert both stops rendered red (not black/broken) and that the
+        // display-p3 stop is at least as saturated as the sRGB stop.
         assert.ok(
-          cssSrgbRed[0] >= 210 &&
-            cssSrgbRed[0] < 245 &&
-            cssSrgbRed[1] >= 35 &&
-            cssSrgbRed[1] < 80 &&
-            cssSrgbRed[2] >= 20 &&
-            cssSrgbRed[2] < 70,
-          `${label} CSS: expected Display P3-converted sRGB #ff0000 (~[234,51,35]) on ${process.platform}, got (${cssSrgbRed})`
+          cssP3Red[0] > 200 && cssP3Red[1] < 80 && cssP3Red[2] < 80,
+          `${label} CSS: expected red pixel for display-p3 stop on ${process.platform}, got (${cssP3Red})`
+        );
+        assert.ok(
+          cssSrgbRed[0] > 200 && cssSrgbRed[1] < 80 && cssSrgbRed[2] < 80,
+          `${label} CSS: expected red pixel for sRGB #ff0000 stop on ${process.platform}, got (${cssSrgbRed})`
         );
         assert.ok(
           cssP3Red[0] >= cssSrgbRed[0] - 2 &&

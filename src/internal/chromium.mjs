@@ -35,6 +35,7 @@ export function resolveChromiumExecutable({
   platform = process.platform,
   home = homedir(),
   exists = existsSync,
+  preferChrome = false,
 } = {}) {
   const explicit = executablePath ?? env.SCREEN_KIT_CHROMIUM_PATH ?? env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
   if (explicit) {
@@ -80,6 +81,12 @@ export function resolveChromiumExecutable({
 
   const legacyCacheDir = join(env.AGENT_BROWSER_HOME ?? join(home, '.agent-browser'), 'browsers');
 
+  if (preferChrome && platform === 'linux') {
+    for (const chromePath of ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']) {
+      if (exists(chromePath)) return chromePath;
+    }
+  }
+
   for (const candidate of [
     ...candidateExecutablesInDir(pwCacheDir, 'chromium-', relatives, exists),
     ...candidateExecutablesInDir(legacyCacheDir, 'chrome-', relatives, exists),
@@ -94,13 +101,21 @@ export function resolveChromiumExecutable({
         '/Applications/Chromium.app/Contents/MacOS/Chromium',
       ]
     : platform === 'linux'
-      ? [
-          '/usr/bin/google-chrome',
-          '/usr/bin/google-chrome-stable',
-          '/usr/bin/chromium',
-          '/usr/bin/chromium-browser',
-          '/snap/bin/chromium',
-        ]
+      ? preferChrome
+        ? [
+            '/usr/bin/google-chrome',
+            '/usr/bin/google-chrome-stable',
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser',
+            '/snap/bin/chromium',
+          ]
+        : [
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser',
+            '/usr/bin/google-chrome',
+            '/usr/bin/google-chrome-stable',
+            '/snap/bin/chromium',
+          ]
       : [];
 
   for (const sysPath of systemPaths) {
