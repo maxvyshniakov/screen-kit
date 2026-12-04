@@ -378,6 +378,8 @@ test('real headless Chromium matches (pointer: coarse) and receives real touch e
             const s = window.__touch;
             if (!s.coarse || !s.hoverNone) throw Error('media queries: ' + JSON.stringify(s));
             if (!s.touchApi || s.maxTouchPoints < 1) throw Error('touch API: ' + JSON.stringify(s));
+            if (devicePixelRatio !== 3) throw Error('devicePixelRatio: ' + devicePixelRatio);
+            if (innerWidth !== 390) throw Error('layout width: ' + innerWidth);
             if (!s.tapped) throw Error('tap did not click');
             if (s.mouseEvents !== 0) throw Error('mouse events reached the page: ' + s.mouseEvents);
             if (s.pointerTypes.some((type) => type !== 'touch')) throw Error('pointer types: ' + s.pointerTypes);
@@ -398,7 +400,6 @@ test('real headless Chromium matches (pointer: coarse) and receives real touch e
   const track = validateEventTrack(JSON.parse(await readFile(captured.eventTrack, 'utf8')));
   assert.equal(track.input, 'touch');
   assert.deepEqual(track.viewport, { width: 390, height: 844, deviceScaleFactor: 3 });
-  assert.deepEqual([captured.width, captured.height], [1170, 2532]);
   assert.deepEqual(track.events.filter((event) => event.type === 'gesture').map((event) => event.kind), ['swipe', 'drag']);
   const timeline = compileTimeline({ eventTrack: track, recipe: {} });
   assert.equal(timeline.overlays.cursor.style, 'finger');

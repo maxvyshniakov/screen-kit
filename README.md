@@ -220,6 +220,8 @@ The mouse never moves; every step drives one finger through real touch events (C
 page sees `touchstart` / `touchmove` / `touchend` and touch pointer events, and native scrolling and swipe handlers react.
 Mouse steps (`click`, `hover`, `drag`, `wheel`, `gesture`, `pointerdown`) are refused in a touch recipe and touch steps in
 a mouse recipe; `type` with a `target` taps it first. `isMobile` honours the page's `<meta name="viewport">`.
+As with mouse takes, a 3x 60 fps take needs `captureMode: 'quality'`; headless screencast frames are 1x unless
+`browserArgs` adds `--force-device-scale-factor=3` (then about 16 fps).
 
 ```js
 recipes: {
