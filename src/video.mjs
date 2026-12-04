@@ -19,13 +19,16 @@ const codecArgs = format => format === 'mp4'
  * Encode into a hidden file beside `output`, check FFmpeg wrote a real video, and publish it atomically; the
  * hidden file never outlives the call.
  */
-async function publishVideo(output, encode) {
+async function publishVideo(output, encode, { signal } = {}) {
+  signal?.throwIfAborted();
   await mkdir(dirname(output), { recursive: true });
   const format = extname(output).slice(1);
   const temporary = join(dirname(output), `.${basename(output)}-${randomUUID()}.${format}`);
   try {
     await encode(temporary);
+    signal?.throwIfAborted();
     const info = await probeVideo(temporary);
+    signal?.throwIfAborted();
     if (!info.frames || !(info.duration > 0)) throw Error('encoder produced an empty video');
     await moveFileAtomic(temporary, output);
     return { file: output, format, ...info };
@@ -81,12 +84,13 @@ export async function encodeRawVideo({ frames, width, height, output, fps, color
       throw error;
     } finally { child.stdin.end(); }
     await exited;
-  });
+  }, { signal });
 }
 
 /** Encode a real captured take or image sequence. Never records or drives an application. */
-export async function renderVideo({ input, output, fps, colorSpace = 'srgb' } = {}) {
+export async function renderVideo({ input, output, fps, colorSpace = 'srgb', signal } = {}) {
   if (!input || !output) throw Error('video rendering requires input and output paths');
+  signal?.throwIfAborted();
   input = resolve(input);
   let format;
   ({ output, format } = videoOutput(output));
@@ -95,9 +99,10 @@ export async function renderVideo({ input, output, fps, colorSpace = 'srgb' } = 
   if (fps !== undefined && !(Number.isFinite(fps) && fps > 0 && fps <= 120)) throw Error('fps must be between 0 and 120');
   const sequence = /%(?:0\d+)?d/.test(input);
   if (!sequence) await access(input);
+  signal?.throwIfAborted();
   const inputOptions = sequence ? ['-framerate', String(fps ?? 1)] : [];
   return publishVideo(output, temporary => exec('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', ...inputOptions, '-i', input,
     '-an', '-vf', vf, '-pix_fmt', 'yuv420p',
     ...(fps && !sequence ? ['-r', String(fps)] : []), ...codecArgs(format), ...colorFlags, '-threads', '2', temporary],
-  { timeout: 300000, maxBuffer: 5e6 }));
+  { timeout: 300000, maxBuffer: 5e6, ...(signal ? { signal } : {}) }), { signal });
 }

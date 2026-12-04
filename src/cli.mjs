@@ -8,6 +8,12 @@ import { compileTimeline } from './timeline.mjs';
 import { renderVideo } from './video.mjs';
 import { generateAsset } from './assets.mjs';
 import { publishWebBundle, publishYouTube } from './publish.mjs';
+import {
+  createProcessSupervisor,
+  HANDLED_SIGNALS,
+  shouldEnableSpawnfatherAdoption,
+  signalExitCode,
+} from './internal/process-tree.mjs';
 
 const help = `screen-kit ${VERSION}
 
@@ -148,7 +154,85 @@ const booleanFlags = new Set([
   'changed', 'update-baselines',
   'multimodal', 'preview-only', 'reuse-take', 'dry-run', 'verify-cursor', 'sfx', 'keep-stems', 'burn-captions',
 ]);
-try {
+const supervisor = createProcessSupervisor({
+  adopt: shouldEnableSpawnfatherAdoption(process.env),
+});
+const signal = supervisor.signal;
+
+let terminatingSignal = null;
+let terminatingExitCode = null;
+let forceKillRequested = false;
+let cancelSettleWait = null;
+
+const createSettleWait = (ms) => {
+  let cancel = () => {};
+  const promise = new Promise((resolveWait) => {
+    const stop = () => {
+      clearTimeout(timer);
+      cancel = () => {};
+      if (cancelSettleWait === stop) cancelSettleWait = null;
+      resolveWait();
+    };
+    const timer = setTimeout(stop, ms);
+    cancel = stop;
+    cancelSettleWait = stop;
+  });
+  return { promise, cancel };
+};
+
+let commandPromise = null;
+
+const onSignal = (sig) => {
+  if (terminatingSignal !== null) {
+    if (forceKillRequested) return;
+    forceKillRequested = true;
+    const exitCode = terminatingExitCode ?? signalExitCode(sig);
+    process.exitCode = exitCode;
+    cancelSettleWait?.();
+    void supervisor
+      .reap({ forceKillOnly: true, killWaitMs: 300 })
+      .catch(() => {})
+      .finally(() => {
+        process.exit(exitCode);
+      });
+    return;
+  }
+
+  terminatingSignal = sig;
+  terminatingExitCode = signalExitCode(sig);
+  process.exitCode = terminatingExitCode;
+  supervisor.abort(new DOMException(`Received ${sig}`, 'AbortError'));
+
+  void (async () => {
+    try {
+      if (commandPromise) {
+        const settleWait = createSettleWait(1500);
+        try {
+          await Promise.race([
+            commandPromise.catch(() => {}),
+            settleWait.promise,
+          ]);
+        } finally {
+          settleWait.cancel();
+        }
+      }
+      if (!forceKillRequested) {
+        await supervisor.reap({ graceMs: 500, killWaitMs: 500 });
+      }
+    } catch {
+      // Best-effort teardown before exiting with the signal code.
+    }
+    if (!forceKillRequested) {
+      process.exit(terminatingExitCode);
+    }
+  })();
+};
+
+for (const sig of HANDLED_SIGNALS) {
+  process.on(sig, onSignal);
+}
+
+const runCliCommand = async () => {
   if (['help', '--help', '-h'].includes(command)) { console.log(help); }
   else if (['--version', '-V'].includes(command)) console.log(VERSION);
   else {
@@ -183,6 +267,7 @@ try {
         ...(flags.out ? { out: flags.out } : {}),
         manifest: flags.manifest,
         ...(command === 'capture' && flags.changed !== undefined ? { changedOnly } : {}),
+        ...(command === 'capture' ? { signal, supervisor } : {}),
       };
       console.log(JSON.stringify(await (command === 'capture' ? captureRun(options) : statusRun(options)), null, 2));
     } else if (command === 'timeline') {
@@ -269,6 +354,8 @@ try {
             ...(cursorThresholdPx !== undefined ? { cursorThresholdPx } : {}),
             ...(cursorDetection ? { cursorDetection } : {}),
             ...(multimodalOpt ? { multimodal: multimodalOpt } : {}),
+            signal,
+            supervisor,
           })
         : await reviewRun({
             manifest: flags.manifest,
@@ -285,6 +372,8 @@ try {
                   },
                 }
               : {}),
+            signal,
+            supervisor,
           });
       const text = JSON.stringify(result, null, 2) + '\n';
       if (flags.out) await writeFile(resolve(flags.out), text);
@@ -304,15 +393,19 @@ try {
           ...(flags['color-space'] ? { colorSpace: flags['color-space'] } : {}),
           ...(flags.fps ? { fps: Number(flags.fps) } : {}),
           ...(flags.at ? { posterTime: Number(flags.at) } : {}),
+          signal,
+          supervisor,
         });
       } else if(extname(flags.input)==='.cast') {
         const {renderTerminalTake}=await import('./terminal.mjs');
         const output=resolve(flags.out),extension=extname(output);
         result=await renderTerminalTake({cast:resolve(flags.input),out:dirname(output),name:basename(output,extension),
-          recipe:{format:extension.slice(1),...(flags.fps?{fps:Number(flags.fps)}:{}),...(flags.at?{at:Number(flags.at)}:{})}});
+          recipe:{format:extension.slice(1),...(flags.fps?{fps:Number(flags.fps)}:{}),...(flags.at?{at:Number(flags.at)}:{})},
+          signal, supervisor});
       } else result=await renderVideo({ input: flags.input, output: flags.out,
         ...(flags.fps ? { fps: Number(flags.fps) } : {}),
-        ...(flags['color-space'] ? { colorSpace: flags['color-space'] } : {}) });
+        ...(flags['color-space'] ? { colorSpace: flags['color-space'] } : {}),
+        signal, supervisor });
       console.log(JSON.stringify(result, null, 2));
     } else if (command === 'preview') {
       const timelineArg = flags.input ?? flags.timeline;
@@ -327,6 +420,8 @@ try {
         ...(columns !== undefined ? { columns } : {}),
         ...(width !== undefined ? { width } : {}),
         ...(flags['color-space'] ? { colorSpace: flags['color-space'] } : {}),
+        signal,
+        supervisor,
       });
       console.log(JSON.stringify(result, null, 2));
     } else if (command === 'narrate') {
@@ -534,6 +629,8 @@ try {
           ...(flags['whisper-model'] ? { whisperModel: flags['whisper-model'] } : {}),
           ...(alignerModel ? { alignerOptions: { model: alignerModel } } : {}),
         },
+        signal,
+        supervisor,
       });
       console.log(JSON.stringify(result, null, 2));
       if (!result.ok) process.exitCode = 1;
@@ -612,7 +709,20 @@ try {
       }
     } else throw Error(`unknown command: ${command}`);
   }
+};
+
+try {
+  commandPromise = runCliCommand();
+  await commandPromise;
 } catch (error) {
-  console.error(`screen-kit: ${error.message}`);
-  process.exitCode = 1;
+  if (terminatingSignal === null) {
+    console.error(`screen-kit: ${error.message}`);
+    process.exitCode = 1;
+  }
+} finally {
+  if (terminatingSignal === null) {
+    for (const sig of HANDLED_SIGNALS) {
+      process.off(sig, onSignal);
+    }
+  }
 }

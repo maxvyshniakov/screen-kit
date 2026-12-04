@@ -55,9 +55,12 @@ export async function reviewRun({
   baseline,
   updateBaselines = false,
   multimodal,
+  signal,
+  supervisor,
 } = {}) {
   if (!manifest) throw Error('review requires a run.json manifest');
   if (updateBaselines && !baseline) throw Error('updateBaselines requires a baseline directory');
+  signal?.throwIfAborted();
   manifest = resolve(manifest);
   const report = JSON.parse(await readFile(manifest, 'utf8'));
   const checks = [];
@@ -70,6 +73,7 @@ export async function reviewRun({
   check('recipes', Object.keys(report.recipes ?? {}).length > 0, 'run contains captured recipes');
 
   for (const [name, artifact] of Object.entries(report.recipes ?? {})) {
+    signal?.throwIfAborted();
     const startCheckIdx = checks.length;
     check(`${name}:capture`, artifact.status === 'complete', artifact.error ?? `capture status: ${artifact.status}`);
     if (artifact.status !== 'complete') {
@@ -236,6 +240,8 @@ export async function reviewRun({
           outDir: extraOpts.outDir ?? videoOutDir,
           baseline: extraOpts.baseline ?? videoBaseline,
           multimodal: extraOpts.multimodal ?? multimodal,
+          ...(extraOpts.signal ?? signal ? { signal: extraOpts.signal ?? signal } : {}),
+          ...(extraOpts.supervisor ?? supervisor ? { supervisor: extraOpts.supervisor ?? supervisor } : {}),
         });
         videos[name] = videoResult;
         for (const videoCheck of videoResult.checks) {
@@ -253,6 +259,7 @@ export async function reviewRun({
         ...baselineInfo,
       };
     } catch (error) {
+      if (error?.name === 'AbortError' || signal?.aborted) throw error;
       check(`${name}:file`, false, error.message);
       recipes[name] = {
         ok: false,

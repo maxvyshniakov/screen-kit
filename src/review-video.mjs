@@ -107,13 +107,14 @@ async function fileExists(filePath) {
 /**
  * Probe video stream metadata and file size using `ffprobe`.
  */
-export async function probeVideoDetails(videoPath) {
+export async function probeVideoDetails(videoPath, { signal } = {}) {
+  signal?.throwIfAborted();
   const file = resolve(videoPath);
   const infoStat = await stat(file);
   const { stdout } = await exec(
     'ffprobe',
     ['-v', 'error', '-count_frames', '-show_streams', '-show_format', '-of', 'json', file],
-    { maxBuffer: 10e6 }
+    { maxBuffer: 10e6, ...(signal ? { signal } : {}) }
   );
   const parsed = JSON.parse(stdout);
   const stream = (parsed.streams ?? []).find((s) => s.codec_type === 'video');
@@ -146,6 +147,8 @@ export async function probeVideoDetails(videoPath) {
  * Inspect video packet presentation timestamps via `ffprobe` to detect capture gaps and frame drops.
  */
 export async function probeFrameTimestamps(videoPath, options = {}) {
+  const { signal } = options;
+  signal?.throwIfAborted();
   const file = resolve(videoPath);
   const gapFactor = options.maxGapFactor ?? DEFAULT_GAP_FACTOR;
   const { stdout } = await exec(
@@ -157,7 +160,7 @@ export async function probeFrameTimestamps(videoPath, options = {}) {
       '-of', 'json',
       file,
     ],
-    { maxBuffer: 25e6 }
+    { maxBuffer: 25e6, ...(signal ? { signal } : {}) }
   );
   const parsed = JSON.parse(stdout);
   const packets = Array.isArray(parsed.packets) ? parsed.packets : [];
@@ -259,10 +262,12 @@ export async function detectFreezeAndBlackFrames(videoPath, options = {}) {
     };
   }
 
+  const { signal } = options;
+  signal?.throwIfAborted();
   const { stderr } = await exec(
     'ffmpeg',
     ['-hide_banner', '-nostats', '-i', file, '-vf', filters.join(','), '-f', 'null', '-'],
-    { maxBuffer: 20e6, timeout: 180000 }
+    { maxBuffer: 20e6, timeout: 180000, ...(signal ? { signal } : {}) }
   );
 
   const freezeSegments = [];
@@ -917,6 +922,8 @@ export async function verifyRenderedCursorPixels({
   browserExecutable,
   scratchDir,
   renderStills,
+  signal,
+  supervisor,
 } = {}) {
   if (!isFiniteNumber(thresholdPx) || thresholdPx <= 0) {
     throw Error('thresholdPx must be a positive finite number');
@@ -927,6 +934,7 @@ export async function verifyRenderedCursorPixels({
   if (renderStills !== undefined && typeof renderStills !== 'function') {
     throw Error('renderStills must be a function when provided');
   }
+  signal?.throwIfAborted();
 
   const parsedPrimaryColor = parseColor(markerColor);
   const parsedAltColor = pickAlternateMarkerColor(parsedPrimaryColor);
@@ -1126,13 +1134,17 @@ export async function verifyRenderedCursorPixels({
       baseDir: resolvedBaseDir,
       browserExecutable,
       scratchDir,
+      ...(signal ? { signal } : {}),
+      ...(supervisor ? { supervisor } : {}),
     });
 
+    signal?.throwIfAborted();
     const byKey = new Map(rendered.stills.map((s) => [s.key, s]));
     const locatedByIndex = new Map();
     const missedSpecs = [];
 
     for (const spec of frameSpecs) {
+      signal?.throwIfAborted();
       const cleanStill = byKey.get(`clean-${spec.index}`);
       const markerStill = byKey.get(`marker-${spec.index}`);
 
@@ -1151,6 +1163,7 @@ export async function verifyRenderedCursorPixels({
     // Batched fallback if the background directly behind the cursor matched `markerColor` (e.g. solid #ff00ff UI)
     let altStills = [];
     if (missedSpecs.length > 0) {
+      signal?.throwIfAborted();
       const altRequests = missedSpecs.map((spec) => ({
         key: `alt-${spec.index}`,
         variant: 'altMarker',
@@ -1168,6 +1181,8 @@ export async function verifyRenderedCursorPixels({
         baseDir: resolvedBaseDir,
         browserExecutable,
         scratchDir,
+        ...(signal ? { signal } : {}),
+        ...(supervisor ? { supervisor } : {}),
       });
       altStills = altRendered.stills ?? [];
       const altByKey = new Map(altStills.map((s) => [s.key, s]));
@@ -1305,7 +1320,8 @@ export function resolveStillTargets({
   });
 }
 
-async function extractFramePng(videoFile, timestamp, outputFile) {
+async function extractFramePng(videoFile, timestamp, outputFile, { signal } = {}) {
+  signal?.throwIfAborted();
   await exec(
     'ffmpeg',
     [
@@ -1317,22 +1333,24 @@ async function extractFramePng(videoFile, timestamp, outputFile) {
       '-frames:v', '1',
       outputFile,
     ],
-    { timeout: 60000, maxBuffer: 5e6 }
+    { timeout: 60000, maxBuffer: 5e6, ...(signal ? { signal } : {}) }
   );
 }
 
 /**
  * Extract per-step PNG stills from `video` into `<outDir>/stills/`.
  */
-export async function extractStills({ video, targets, outDir }) {
+export async function extractStills({ video, targets, outDir, signal }) {
+  signal?.throwIfAborted();
   const videoFile = resolve(video);
   const stillsDir = join(resolve(outDir), 'stills');
   await mkdir(stillsDir, { recursive: true });
 
   const stills = [];
   for (const target of targets) {
+    signal?.throwIfAborted();
     const file = join(stillsDir, target.filename);
-    await extractFramePng(videoFile, target.t, file);
+    await extractFramePng(videoFile, target.t, file, { signal });
     const meta = await sharp(file).metadata();
     stills.push({
       index: target.index,
@@ -1867,11 +1885,14 @@ export async function reviewVideo({
   contactSheet: contactSheetOptions = {},
   narration: narrationOptions,
   multimodal,
+  signal,
+  supervisor,
 } = {}) {
   if (!video) throw Error('reviewVideo requires a video path');
   if (!isFiniteNumber(cursorThresholdPx) || cursorThresholdPx <= 0) {
     throw Error('cursorThresholdPx must be a positive finite number');
   }
+  signal?.throwIfAborted();
   const videoFile = resolve(video);
   const resolvedOutDir = outDir ? resolve(outDir) : null;
   const timeline = await loadJsonOrObject(timelineInput, 'timeline');
@@ -1887,7 +1908,7 @@ export async function reviewVideo({
   };
 
   // 1. ffprobe metadata & file size validation
-  const probe = await probeVideoDetails(videoFile);
+  const probe = await probeVideoDetails(videoFile, { signal });
   let profileExpected = {};
   if (outputId) {
     const fromTimeline = Array.isArray(timeline?.outputs)
@@ -2002,6 +2023,7 @@ export async function reviewVideo({
   const frameTiming = await probeFrameTimestamps(videoFile, {
     ...gapOptions,
     nominalFps: probe.nominalFps || probe.fps,
+    ...(signal ? { signal } : {}),
   });
   const rawCapture = isObject(eventTrack?.video?.capture) ? eventTrack.video.capture : null;
   if (rawCapture) {
@@ -2085,6 +2107,7 @@ export async function reviewVideo({
     duration: probe.duration,
     freeze: freezeOptions,
     black: blackOptions,
+    ...(signal ? { signal } : {}),
   });
 
   const freezeOutsideActions =
@@ -2220,7 +2243,12 @@ export async function reviewVideo({
         timestamps,
         stillCount,
       });
-      const extractedStills = await extractStills({ video: videoFile, targets, outDir: workingOutDir });
+      const extractedStills = await extractStills({
+        video: videoFile,
+        targets,
+        outDir: workingOutDir,
+        ...(signal ? { signal } : {}),
+      });
       if (resolvedOutDir) {
         artifacts.stills = extractedStills;
         artifacts.contactSheet = await generateContactSheet({
@@ -2320,6 +2348,8 @@ export async function reviewVideo({
         outputHeight: verifyOpts.outputHeight ?? (probe.height || undefined),
         fps: verifyOpts.fps ?? (cursorFps || undefined),
         baseDir: inferredBaseDir,
+        ...(verifyOpts.signal ?? signal ? { signal: verifyOpts.signal ?? signal } : {}),
+        ...(verifyOpts.supervisor ?? supervisor ? { supervisor: verifyOpts.supervisor ?? supervisor } : {}),
       });
     }
   } else if (!resolvedCursorSamples && cursorDetection && timeline?.overlays?.cursor?.enabled) {
@@ -2344,7 +2374,7 @@ export async function reviewVideo({
         const boundedT = Math.max(0, Math.min(rawT, maxFrameTime));
         const frameT = snapToFrameBoundary(boundedT, cursorFps);
         const framePath = join(frameDir, `cursor-${padIndex(i)}.png`);
-        await extractFramePng(videoFile, frameT, framePath);
+        await extractFramePng(videoFile, frameT, framePath, { signal });
         let locateOptions = cursorDetection;
         if (!cursorDetection.region && isFiniteNumber(cursorDetection.searchRadius) && cursorDetection.searchRadius > 0) {
           const vp = sampleCursor(timeline.overlays.cursor, frameT);
@@ -2530,9 +2560,10 @@ export async function reviewVideo({
     prompt: multimodal?.prompt ?? DEFAULT_MULTIMODAL_PROMPT,
   };
 
+  signal?.throwIfAborted();
   const multimodalResult = await runMultimodalReview({
     payload: multimodalPayload,
-    multimodal,
+    multimodal: multimodal && signal && !multimodal.signal ? { ...multimodal, signal } : multimodal,
   });
 
   if (multimodalResult.enabled) {
@@ -2581,6 +2612,7 @@ export async function reviewVideo({
     },
   };
 
+  signal?.throwIfAborted();
   if (resolvedOutDir) {
     const reportPath = join(resolvedOutDir, 'review.json');
     report.artifacts.report = reportPath;
