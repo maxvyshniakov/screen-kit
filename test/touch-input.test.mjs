@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
+import { encodePcm16Wav } from '../src/audio-mix.mjs';
+import { narrateTimeline } from '../src/narration.mjs';
 import {
-  TOUCH_EASINGS,
+  PATH_EASINGS,
   buildBrowserLaunchArgs,
   captureBrowserTake,
-  touchPathSamples,
+  minimumJerkTrajectory,
   validateEventTrack,
   validateTakeInput,
 } from '../src/take-browser.mjs';
@@ -95,7 +97,9 @@ test('validateTakeInput accepts mouse and touch only', () => {
   }
 });
 
-test('touchPathSamples spans the path at the sample rate, ends exactly at its target, and follows the easing', () => {
+const touchPathSamples = (options) => minimumJerkTrajectory({ arc: 0, includeStart: false, ...options });
+
+test('a straight eased trajectory spans the path at the sample rate, ends exactly at its target, and follows the easing', () => {
   const linear = touchPathSamples({ from: [10, 400], to: [310, 400], duration: 0.5, easing: 'linear', sampleRate: 60 });
   assert.equal(linear.length, 30);
   assert.deepEqual(linear.at(-1), { t: 0.5, x: 310, y: 400 });
@@ -111,8 +115,8 @@ test('touchPathSamples spans the path at the sample rate, ends exactly at its ta
   assert.ok(easeIn.at(-1).x - easeIn.at(-2).x > 20, 'ease-in keeps the finger fast at release (a flick)');
 
   assert.deepEqual(touchPathSamples({ from: [0, 0], to: [5, 5], duration: 0 }), [{ t: 0, x: 5, y: 5 }]);
-  assert.throws(() => touchPathSamples({ from: [0, 0], to: [5, 5], duration: 0.2, easing: 'bounce' }), /Unsupported touch easing/);
-  assert.ok(TOUCH_EASINGS.includes('minimum-jerk'));
+  assert.throws(() => touchPathSamples({ from: [0, 0], to: [5, 5], duration: 0.2, easing: 'bounce' }), /Unsupported path easing/);
+  assert.ok(PATH_EASINGS.includes('minimum-jerk'));
 });
 
 test('buildBrowserLaunchArgs enables the Touch Events API only for touch input', () => {
@@ -279,6 +283,14 @@ test('a touch timeline defaults to the finger cursor, keeps tap ripples and the 
   const mouseTrack = { ...touchTrack(), input: undefined, events: [{ t: 0, type: 'pointermove', x: 1, y: 1 }] };
   assert.equal(compileTimeline({ eventTrack: mouseTrack, recipe: {} }).overlays.cursor.style, 'macos');
 
+  assert.throws(
+    () => compileTimeline({ eventTrack: mouseTrack, recipe: { overlays: { cursor: { style: 'finger' } } } }),
+    /"finger" needs a touch take/,
+  );
+  // An explicit mouse gesture of kind drag keeps its pill; only touch drags are gated.
+  const mouseDrag = { ...mouseTrack, events: [{ t: 0, type: 'gesture', kind: 'drag', x: 1, y: 1, deltaX: 5, deltaY: 0, duration: 0.3 }] };
+  assert.deepEqual(compileTimeline({ eventTrack: mouseDrag, recipe: {} }).overlays.gestures.map((g) => g.kind), ['drag']);
+
   assert.throws(() => validateEventTrack({ ...touchTrack(), input: 'pen' }), /input must be one of mouse, touch/);
   const penEvent = { ...touchTrack(), events: [{ t: 0, type: 'pointerdown', x: 1, y: 1, button: 'left', pointerType: 'pen' }] };
   assert.throws(() => validateEventTrack(penEvent), /pointerType must be one of mouse, touch/);
@@ -302,6 +314,40 @@ test('the finger trails while it moves, has no hold ring, and swells and fades a
   assert.ok(lifting.cursor.opacity > 0 && lifting.cursor.opacity < 1);
   assert.ok(lifting.cursor.pressScale > 1);
   assert.equal(computeOverlaysAtTime(timeline, 2.2, 390, 844).cursor, null);
+});
+
+test('narration holds keep a lifted finger hidden and add no mouse moves to a touch track', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-touch-narrate-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pcm = Buffer.alloc(24000 * 2 * 2);
+  for (let i = 0; i < pcm.length / 2; i += 1) pcm.writeInt16LE(Math.round(Math.sin(i / 8) * 8000), i * 2);
+  await writeFile(join(dir, 'step-0.wav'), encodePcm16Wav(pcm, { sampleRate: 24000, channels: 1 }));
+
+  const track = touchTrack();
+  track.events.unshift({ t: 0, type: 'step', index: 0, label: 'tap' });
+  track.events.splice(3, 0, { t: 0.9, type: 'step', index: 1, label: 'swipe' });
+  const timeline = compileTimeline({ eventTrack: track, recipe: {} });
+  timeline.steps[0] = { ...timeline.steps[0], narration: 'Tap the date field.', audioFile: 'step-0.wav' };
+
+  const narrated = await narrateTimeline({
+    timeline,
+    eventTrack: track,
+    cwd: dir,
+    outDir: join(dir, 'narrated'),
+    aligner: 'proportional',
+    padVideo: false,
+    writeSubtitles: false,
+  });
+  assert.ok(narrated.paddedSeconds > 0.5, `expected a narration hold, got ${narrated.paddedSeconds}`);
+  const holdStart = narrated.steps[0].origEnd + narrated.steps[0].shiftBefore;
+  const holdEnd = holdStart + narrated.steps[0].padDuration;
+  const cursor = narrated.timeline.overlays.cursor;
+  for (let at = holdStart; at <= holdEnd; at += 0.05) {
+    assert.equal(sampleCursor(cursor, at).visible, false, `finger visible during the hold at ${at}`);
+  }
+  const retimed = JSON.parse(await readFile(narrated.eventTrackFile, 'utf8'));
+  const pointerEvents = retimed.events.filter((event) => event.type.startsWith('pointer'));
+  assert.ok(pointerEvents.every((event) => event.pointerType === 'touch'), 'no mouse pointermoves in a touch track');
 });
 
 test('real headless Chromium matches (pointer: coarse) and receives real touch events from tap, swipe and long-press drag', {

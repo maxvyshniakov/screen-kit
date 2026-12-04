@@ -2451,18 +2451,20 @@ function retimeCursorSamplesWithHolds(origCursor, scheduledSteps) {
       if (sampledAtBoundary) {
         const holdStartT = round(cutoff + step.shiftBefore, 4);
         const holdEndT = round(holdStartT + step.padDuration, 4);
+        // A finger held on the screen stays pressed through the hold (an arrow is shown released).
+        const holdPressed = origCursor.style === 'finger' ? sampledAtBoundary.pressed : false;
         pushSample({
           t: holdStartT,
           x: sampledAtBoundary.x,
           y: sampledAtBoundary.y,
-          pressed: false,
+          pressed: holdPressed,
           visible: sampledAtBoundary.visible,
         });
         pushSample({
           t: holdEndT,
           x: sampledAtBoundary.x,
           y: sampledAtBoundary.y,
-          pressed: false,
+          pressed: holdPressed,
           visible: sampledAtBoundary.visible,
         });
       }
@@ -2570,7 +2572,8 @@ function retimeEventTrackWithHolds(eventTrack, scheduledSteps, origCursor, video
       outEvents.push({ ...ev, t: round(ev.t + step.shiftBefore, 4) });
     }
 
-    if (step.padDuration > 1e-4 && origCursor?.samples?.length > 0) {
+    // A touch track gets no hold moves: a finger stays where it is, lifted or not, without new events.
+    if (step.padDuration > 1e-4 && origCursor?.samples?.length > 0 && cloned.input !== 'touch') {
       const sampled = sampleCursor(
         { enabled: true, style: origCursor.style ?? 'macos', samples: origCursor.samples },
         cutoff

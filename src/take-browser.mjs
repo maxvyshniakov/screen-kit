@@ -95,7 +95,7 @@ const TOUCH_STEPS = new Set(TOUCH_STEP_TYPES);
 const MOUSE_STEPS = new Set([
   'move', 'hover', 'click', 'dblclick', 'pointerdown', 'pointerup', 'drag', 'wheel', 'gesture', 'scrollGesture',
 ]);
-export const TOUCH_EASINGS = Object.freeze([
+export const PATH_EASINGS = Object.freeze([
   'minimum-jerk', 'linear', 'ease-in', 'ease-out', 'ease-in-out', 'sine-in-out', 'quint-in-out', 'expo-out', 'smoothstep',
 ]);
 /** Contact radius of a fingertip in CSS px, sent with every touch point. */
@@ -108,45 +108,18 @@ export function validateTakeInput(input) {
   return input;
 }
 
-/** Progress along a touch path at `u` in [0, 1] for a named easing (`minimum-jerk` by default). */
-export function touchEasing(easing = 'minimum-jerk', u) {
-  if (!TOUCH_EASINGS.includes(easing)) {
-    throw Error(`Unsupported touch easing: ${JSON.stringify(easing)}; expected one of ${TOUCH_EASINGS.join(', ')}`);
+/** Progress along a path at `u` in [0, 1] for a named easing (`minimum-jerk` by default). */
+export function pathEasing(easing = 'minimum-jerk', u) {
+  if (!PATH_EASINGS.includes(easing)) {
+    throw Error(`Unsupported path easing: ${JSON.stringify(easing)}; expected one of ${PATH_EASINGS.join(', ')}`);
   }
   return easing === 'minimum-jerk' ? minimumJerk(u) : applyEasing(easing, u);
 }
 
-/** Default seconds for a finger to travel `distance` CSS px while touching. */
+/** Default seconds for a finger to travel `distance` CSS px while touching (slower than a mouse glide). */
 export function defaultTouchMoveDuration(distance) {
   if (!(distance >= 0.5)) return 0;
   return Math.min(1.2, Math.max(0.25, 0.25 + distance * 0.0012));
-}
-
-/**
- * Sample a straight finger path at `sampleRate` Hz (excluding its start point) with a named easing.
- * Each sample's `t` is seconds from the start of the move.
- */
-export function touchPathSamples({ from, to, duration, easing = 'minimum-jerk', sampleRate = 60 } = {}) {
-  const [x0, y0] = toPointTuple(from, 'from');
-  const [x1, y1] = toPointTuple(to, 'to');
-  if (!Number.isFinite(duration) || duration < 0) throw Error(`Invalid touch move duration: ${duration}`);
-  if (!Number.isFinite(sampleRate) || sampleRate <= 0 || sampleRate > 240) {
-    throw Error(`Invalid touch sampleRate: ${sampleRate}`);
-  }
-  touchEasing(easing, 0);
-  if (duration === 0) return [{ t: 0, x: roundCoord(x1), y: roundCoord(y1) }];
-  const count = Math.max(1, Math.round(duration * sampleRate));
-  const samples = [];
-  for (let i = 1; i <= count; i += 1) {
-    const u = i / count;
-    const s = i === count ? 1 : touchEasing(easing, u);
-    samples.push({
-      t: roundTime(u * duration),
-      x: roundCoord(x0 + (x1 - x0) * s),
-      y: roundCoord(y0 + (y1 - y0) * s),
-    });
-  }
-  return samples;
 }
 
 export function validateCaptureMode(mode) {
@@ -345,7 +318,10 @@ function defaultMoveDuration(distance) {
   return Math.min(0.75, Math.max(0.18, 0.18 + distance * 0.00045));
 }
 
-/** Sample a minimum-jerk pointer trajectory in CSS pixels with optional slight quadratic arc. */
+/**
+ * Sample a pointer trajectory in CSS pixels with optional slight quadratic arc. Progress follows the
+ * minimum-jerk profile unless `easing` names another of `PATH_EASINGS`.
+ */
 export function minimumJerkTrajectory({
   from,
   to,
@@ -354,6 +330,7 @@ export function minimumJerkTrajectory({
   startTime = 0,
   arc = 0.08,
   includeStart = true,
+  easing = 'minimum-jerk',
 } = {}) {
   const [x0, y0] = toPointTuple(from, 'from');
   const [x1, y1] = toPointTuple(to, 'to');
@@ -364,6 +341,7 @@ export function minimumJerkTrajectory({
     throw Error(`Invalid trajectory startTime: ${startTime}`);
   }
   if (!Number.isFinite(arc)) throw Error(`Invalid trajectory arc: ${arc}`);
+  pathEasing(easing, 0);
 
   const dx = x1 - x0;
   const dy = y1 - y0;
@@ -385,7 +363,7 @@ export function minimumJerkTrajectory({
 
   for (let i = includeStart ? 0 : 1; i <= steps; i++) {
     const u = i / steps;
-    const s = minimumJerk(u);
+    const s = pathEasing(easing, u);
     const q = 1 - s;
     const rawX = i === 0 ? x0 : i === steps ? x1 : q * q * x0 + 2 * q * s * cx + s * s * x1;
     const rawY = i === 0 ? y0 : i === steps ? y1 : q * q * y0 + 2 * q * s * cy + s * s * y1;
@@ -1750,6 +1728,27 @@ export async function createBrowserTakeCapture({
       if (!touch) emit({ t: 0, type: 'pointermove', x: pointerX, y: pointerY });
 
       const sampleRate = Math.min(requestedFps, 60);
+      // Play timed path samples in real time: dispatch each as it falls due, skip late ones (never
+      // the last), and record a pointermove per dispatched sample.
+      const playPath = async (samples, dispatchMove, eventFields = {}) => {
+        const startMs = performance.now();
+        for (let i = 0; i < samples.length; i++) {
+          throwIfAborted(effectiveSignal);
+          const sample = samples[i];
+          const remainingMs = startMs + sample.t * 1000 - performance.now();
+          if (remainingMs > 1) {
+            await sleep(remainingMs, effectiveSignal);
+          } else if (remainingMs < -20 && i < samples.length - 1) {
+            continue;
+          }
+          throwIfAborted(effectiveSignal);
+          pointerX = sample.x;
+          pointerY = sample.y;
+          const moveT = nowT();
+          await dispatchMove(pointerX, pointerY);
+          emit({ t: moveT, type: 'pointermove', x: pointerX, y: pointerY, ...eventFields });
+        }
+      };
       const glideTo = async (toX, toY, duration, arc = 0.08) => {
         throwIfAborted(effectiveSignal);
         const distance = Math.hypot(toX - pointerX, toY - pointerY);
@@ -1773,24 +1772,7 @@ export async function createBrowserTakeCapture({
           arc,
           includeStart: false,
         });
-        const glideStartMs = performance.now();
-        for (let i = 0; i < samples.length; i++) {
-          throwIfAborted(effectiveSignal);
-          const sample = samples[i];
-          const dueMs = glideStartMs + sample.t * 1000;
-          const remainingMs = dueMs - performance.now();
-          if (remainingMs > 1) {
-            await sleep(remainingMs, effectiveSignal);
-          } else if (remainingMs < -20 && i < samples.length - 1) {
-            continue;
-          }
-          throwIfAborted(effectiveSignal);
-          pointerX = sample.x;
-          pointerY = sample.y;
-          const moveT = nowT();
-          await page.mouse.move(pointerX, pointerY);
-          emit({ t: moveT, type: 'pointermove', x: pointerX, y: pointerY });
-        }
+        await playPath(samples, (x, y) => page.mouse.move(x, y));
       };
 
       // Touch input: one finger driven through CDP Input.dispatchTouchEvent.
@@ -1823,30 +1805,25 @@ export async function createBrowserTakeCapture({
       const touchGlide = async (toX, toY, duration, easing) => {
         if (!fingerDown) throw Error('Touch input: touchmove needs a finger down (touchdown first)');
         const distance = Math.hypot(toX - pointerX, toY - pointerY);
-        const moveDur = duration ?? defaultTouchMoveDuration(distance);
-        const samples = touchPathSamples({
+        const samples = minimumJerkTrajectory({
           from: [pointerX, pointerY],
           to: [toX, toY],
-          duration: moveDur,
-          easing,
+          duration: duration ?? defaultTouchMoveDuration(distance),
           sampleRate,
+          arc: 0,
+          includeStart: false,
+          easing,
         });
-        const moveStartMs = performance.now();
-        for (let i = 0; i < samples.length; i++) {
-          throwIfAborted(effectiveSignal);
-          const sample = samples[i];
-          const remainingMs = moveStartMs + sample.t * 1000 - performance.now();
-          if (remainingMs > 1) {
-            await sleep(remainingMs, effectiveSignal);
-          } else if (remainingMs < -20 && i < samples.length - 1) {
-            continue;
-          }
-          throwIfAborted(effectiveSignal);
-          pointerX = sample.x;
-          pointerY = sample.y;
-          const moveT = nowT();
-          await dispatchTouch('touchMove', pointerX, pointerY);
-          emit({ t: moveT, type: 'pointermove', x: pointerX, y: pointerY, pointerType: 'touch' });
+        await playPath(samples, (x, y) => dispatchTouch('touchMove', x, y), { pointerType: 'touch' });
+      };
+      const tapAt = async (x, y, rawHold, defaultHold, count = 1) => {
+        const hold = seconds(rawHold, defaultHold, 'tap hold');
+        if (!Number.isInteger(count) || count < 1 || count > 3) throw Error(`Invalid tap count: ${count}`);
+        for (let c = 1; c <= count; c++) {
+          await touchStart(x, y);
+          await sleep(hold * 1000, effectiveSignal);
+          await touchEnd();
+          if (c < count) await sleep(80, effectiveSignal);
         }
       };
       // Place an event at its own time among those already emitted (for a gesture summary written
@@ -2357,15 +2334,7 @@ export async function createBrowserTakeCapture({
               ?? (Number.isFinite(rawStep.x) && Number.isFinite(rawStep.y) ? [rawStep.x, rawStep.y] : null);
             const [tx, ty] = await resolveTargetPoint(page, targetSpec, [pointerX, pointerY], locatorOpts);
             emitStepMarker([tx, ty]);
-            const hold = seconds(rawStep.hold, 0.06, 'tap hold');
-            const count = rawStep.count ?? 1;
-            if (!Number.isInteger(count) || count < 1 || count > 3) throw Error(`Invalid tap count: ${count}`);
-            for (let c = 1; c <= count; c++) {
-              await touchStart(tx, ty);
-              await sleep(hold * 1000, effectiveSignal);
-              await touchEnd();
-              if (c < count) await sleep(80, effectiveSignal);
-            }
+            await tapAt(tx, ty, rawStep.hold, 0.06, rawStep.count ?? 1);
             if (rawStep.settle) await sleep(seconds(rawStep.settle, 0, 'settle') * 1000, effectiveSignal);
             break;
           }
@@ -2391,7 +2360,7 @@ export async function createBrowserTakeCapture({
             const duration = seconds(rawStep.duration, 0.35, 'swipe duration');
             if (duration <= 0) throw Error(`Invalid touch swipe duration: ${duration}`);
             const easing = rawStep.easing ?? 'linear';
-            touchEasing(easing, 0);
+            pathEasing(easing, 0);
             const hold = seconds(rawStep.hold, 0.03, 'swipe hold');
             const releaseHold = seconds(rawStep.releaseHold, 0, 'swipe releaseHold');
             await touchStart(fromX, fromY);
@@ -2532,9 +2501,7 @@ export async function createBrowserTakeCapture({
               const [tx, ty] = await resolveTargetPoint(page, targetSpec, undefined, locatorOpts);
               emitStepMarker([tx, ty]);
               if (touch) {
-                await touchStart(tx, ty);
-                await sleep((rawStep.hold ?? 0.05) * 1000, effectiveSignal);
-                await touchEnd();
+                await tapAt(tx, ty, rawStep.hold, 0.05);
               } else {
                 if (rawStep.move !== false) {
                   await glideTo(tx, ty, rawStep.moveDuration, rawStep.arc ?? 0.08);

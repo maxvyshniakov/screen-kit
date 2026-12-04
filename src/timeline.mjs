@@ -1710,6 +1710,9 @@ export function compileCursorSamples(events, duration = 0) {
 
 function compileOverlays(events, recipeOverlays, duration, input = 'mouse') {
   const cursorCfg = recipeOverlays?.cursor ?? {};
+  if (cursorCfg.style === 'finger' && input !== 'touch') {
+    throw Error('overlays.cursor.style "finger" needs a touch take (input: "touch")');
+  }
   const rippleCfg = recipeOverlays?.ripples ?? {};
   const gestureCfg = recipeOverlays?.gestures ?? {};
   const keystrokeCfg = recipeOverlays?.keystrokes ?? {};
@@ -1769,7 +1772,7 @@ function compileOverlays(events, recipeOverlays, duration, input = 'mouse') {
         }
         break;
       case 'gesture':
-        if (gestureEnabled && (event.kind !== 'drag' || includeDragGesture)) {
+        if (gestureEnabled && (event.kind !== 'drag' || event.pointerType !== 'touch' || includeDragGesture)) {
           gestures.push({
             t: roundTime(event.t),
             kind: event.kind,
