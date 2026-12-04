@@ -1080,6 +1080,51 @@ test('reviewVideo catches CFR-resampled raw capture gaps, excuses intentional qu
         (f) => f.category === 'capture-gap' && /active-motion gap/i.test(f.message)
       )
     );
+
+    // 6. A damage-driven tab capture delivers no frame while the page paints nothing (a drag before its activation
+    // distance, a sub-pixel ease-in). Chrome's own drop count decides: active-motion gaps alone do not fail it (#27).
+    const tabCaptureTrack = {
+      ...staticPauseTrack,
+      captureBackend: 'tab-capture',
+      video: {
+        ...staticPauseTrack.video,
+        capture: {
+          ...staticPauseTrack.video.capture,
+          backend: 'tab-capture',
+          activeMotionMaxGapMs: 167,
+          activeMotionGapsOver2Frames: 8,
+          sourceFrames: 120,
+          discardedFrames: 0,
+          encodedFrames: 120,
+          droppedFrames: 0,
+        },
+      },
+    };
+    const unpaintedGapPass = await reviewVideo({ video: cfrVideo, eventTrack: tabCaptureTrack });
+    assert.equal(
+      unpaintedGapPass.checks.find((c) => c.name === 'capture-gaps')?.ok,
+      true,
+      JSON.stringify(unpaintedGapPass.checks, null, 2)
+    );
+    assert.match(unpaintedGapPass.checks.find((c) => c.name === 'capture-gaps').message, /0 painted frame\(s\) dropped/);
+
+    const droppedTrack = {
+      ...tabCaptureTrack,
+      video: {
+        ...tabCaptureTrack.video,
+        capture: { ...tabCaptureTrack.video.capture, discardedFrames: 2, encodedFrames: 117, droppedFrames: 3 },
+      },
+    };
+    const droppedFail = await reviewVideo({ video: cfrVideo, eventTrack: droppedTrack });
+    assert.equal(droppedFail.checks.find((c) => c.name === 'capture-gaps')?.ok, false);
+    assert.ok(
+      droppedFail.findings.some(
+        (f) => f.category === 'capture-gap' && /dropped 3 painted frame\(s\) \(2 by capture, 1 by encoder;/.test(f.message)
+      ),
+      JSON.stringify(droppedFail.findings, null, 2)
+    );
+    const droppedAllowed = await reviewVideo({ video: cfrVideo, eventTrack: droppedTrack, gaps: { maxDroppedFrames: 3 } });
+    assert.equal(droppedAllowed.checks.find((c) => c.name === 'capture-gaps')?.ok, true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

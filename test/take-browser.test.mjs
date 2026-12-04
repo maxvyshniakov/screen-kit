@@ -15,6 +15,7 @@ import {
   buildBrowserLaunchArgs,
   captureBrowserTake,
   computeRawCaptureStats,
+  tabCaptureDropStats,
   computeSmoothSubSteps,
   createMacFocusController,
   encodeScreencastFrames,
@@ -1391,6 +1392,24 @@ test('validateCaptureBackend and resolveCaptureBackend default quality to tab-ca
     () => resolveCaptureBackend({ captureBackend: 'tab-capture', captureMode: 'headless' }),
     /requires captureMode "quality"/,
   );
+});
+
+test('tabCaptureDropStats counts capture discards and encoder drops, not frames the page never painted (#27)', () => {
+  // 117 painted frames during a take, 2 discarded by the capture, 115 delivered, 114 encoded: 3 painted frames lost.
+  assert.deepEqual(tabCaptureDropStats({ sourceFrames: 117, discardedFrames: 2, deliveredFrames: 115 }, 114), {
+    sourceFrames: 117,
+    discardedFrames: 2,
+    deliveredFrames: 115,
+    encodedFrames: 114,
+    droppedFrames: 3,
+  });
+  // A take whose page sat still for long stretches: few frames, none lost.
+  assert.equal(tabCaptureDropStats({ sourceFrames: 104, discardedFrames: 0, deliveredFrames: 104 }, 104).droppedFrames, 0);
+  // A packet the muxer split never counts as a negative drop.
+  assert.equal(tabCaptureDropStats({ sourceFrames: 50, discardedFrames: 0, deliveredFrames: 50 }, 51).droppedFrames, 0);
+  // No counters from the browser: no drop evidence, so review falls back to the gap statistics.
+  assert.deepEqual(tabCaptureDropStats(null, 100), {});
+  assert.deepEqual(tabCaptureDropStats({ sourceFrames: 10, discardedFrames: undefined, deliveredFrames: 10 }, 10), {});
 });
 
 test('buildBrowserLaunchArgs constructs tab-capture, insecure-origin, P3, and backgrounding flags accurately', () => {
