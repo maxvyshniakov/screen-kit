@@ -268,6 +268,7 @@ async function runRenderSignalScenario(t, sig, expectedCode) {
   let ownedBefore = [];
   const pollDeadline = Date.now() + 60000;
   let sawBoth = false;
+  const seenCommands = new Set();
 
   while (Date.now() < pollDeadline) {
     if (cli.exitCode !== null || cli.signalCode !== null) {
@@ -275,6 +276,7 @@ async function runRenderSignalScenario(t, sig, expectedCode) {
     }
     const table = await readProcessTable();
     const { targets } = collectOwnedTargets(table, cli.pid);
+    for (const r of targets) seenCommands.add(r.command.split(' ')[0].split('/').slice(-3).join('/'));
     const hasBrowser = targets.some((r) => BROWSER_CMD_RE.test(r.command));
     const hasFfmpeg = targets.some((r) => COMPOSITOR_FFMPEG_RE.test(r.command));
     if (hasBrowser && hasFfmpeg) {
@@ -287,7 +289,7 @@ async function runRenderSignalScenario(t, sig, expectedCode) {
 
   assert.ok(
     sawBoth,
-    `expected both Remotion browser and compositor ffmpeg descendants of CLI ${cli.pid} within timeout, stderr: ${stderr}`
+    `expected both Remotion browser and compositor ffmpeg descendants of CLI ${cli.pid} within timeout; descendants seen: ${[...seenCommands].join(', ') || 'none'}; stderr: ${stderr}`
   );
 
   const exitPromise = waitForExit(cli, 15000);
