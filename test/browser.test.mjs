@@ -72,6 +72,15 @@ test('resolveChromiumExecutable uses injected exists for cache discovery, checks
   });
   assert.equal(selected, olderBin);
 
+  // Linux prefers google-chrome (proprietary H.264 decode for Remotion <Html5Video>) over chromium
+  const linuxChrome = resolveChromiumExecutable({
+    env: {},
+    platform: 'linux',
+    home: join(dir, 'empty-home'),
+    exists: (p) => p === '/usr/bin/chromium' || p === '/usr/bin/google-chrome',
+  });
+  assert.equal(linuxChrome, '/usr/bin/google-chrome');
+
   // Linux snap fallback
   const snap = resolveChromiumExecutable({
     env: {},
