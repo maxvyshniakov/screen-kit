@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
 import { stack } from './images.mjs';
+import { resolveChromiumExecutable } from './internal/chromium.mjs';
+
+export { resolveChromiumExecutable };
 
 const toAbortError = (sig, fallback = 'Browser capture aborted') => {
   if (sig?.reason instanceof Error) return sig.reason;
@@ -90,117 +91,19 @@ export function storyUrl(base, recipe, theme) {
   if (!base || !recipe.story) throw Error('Browser recipe needs url or base and story');
   const url = new URL('iframe.html', base.replace(/\/$/, '') + '/');
   url.search = `id=${encodeURIComponent(recipe.story)}&viewMode=story&globals=theme:${encodeURIComponent(theme)}`;
-  if (recipe.args) url.search += `&args=${recipe.args}`;
+  if (typeof recipe.args === 'string' && recipe.args.length > 0) {
+    url.search += `&args=${recipe.args}`;
+  } else if (recipe.args && typeof recipe.args === 'object' && !Array.isArray(recipe.args)) {
+    const pairs = Object.entries(recipe.args)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => `${encodeURIComponent(key)}:${encodeURIComponent(String(value))}`);
+    if (pairs.length > 0) url.search += `&args=${pairs.join(';')}`;
+  }
   return url.href;
 }
 
 function validateName(name) {
   if (!/^[\w][\w.-]*$/.test(name)) throw Error(`Invalid recipe name: ${name}`);
-}
-
-function candidateExecutablesInDir(baseDir, subdirPrefix, relativePaths, exists = existsSync) {
-  if (!baseDir || !exists(baseDir)) return [];
-  let entries;
-  try {
-    entries = readdirSync(baseDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && entry.name.startsWith(subdirPrefix))
-      .map((entry) => entry.name)
-      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  } catch {
-    return [];
-  }
-  const found = [];
-  for (const dir of entries) {
-    for (const rel of relativePaths) {
-      const candidate = join(baseDir, dir, rel);
-      if (exists(candidate)) found.push(candidate);
-    }
-  }
-  return found;
-}
-
-export function resolveChromiumExecutable({
-  playwrightChromium,
-  executablePath,
-  env = process.env,
-  platform = process.platform,
-  home = homedir(),
-  exists = existsSync,
-} = {}) {
-  const explicit = executablePath ?? env.SCREEN_KIT_CHROMIUM_PATH ?? env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
-  if (explicit) {
-    const resolved = resolve(explicit);
-    if (!exists(resolved)) throw Error(`Configured Chromium executable does not exist: ${resolved}`);
-    return resolved;
-  }
-
-  if (playwrightChromium && typeof playwrightChromium.executablePath === 'function') {
-    try {
-      const pwDefault = playwrightChromium.executablePath();
-      if (pwDefault && exists(pwDefault)) return pwDefault;
-    } catch {
-      // Fall through to browser cache and system path discovery.
-    }
-  }
-
-  const macRelatives = [
-    'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-    'chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-    'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-    'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-  ];
-  const linuxRelatives = [
-    'chrome-linux64/chrome',
-    'chrome-linux/chrome',
-    'chrome',
-  ];
-  const winRelatives = [
-    'chrome-win64/chrome.exe',
-    'chrome-win/chrome.exe',
-    'chrome.exe',
-  ];
-  const relatives = platform === 'darwin' ? macRelatives : platform === 'win32' ? winRelatives : linuxRelatives;
-
-  const pwCacheDir = env.PLAYWRIGHT_BROWSERS_PATH && env.PLAYWRIGHT_BROWSERS_PATH !== '0'
-    ? resolve(env.PLAYWRIGHT_BROWSERS_PATH)
-    : platform === 'darwin'
-      ? join(home, 'Library', 'Caches', 'ms-playwright')
-      : platform === 'win32'
-        ? join(env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'ms-playwright')
-        : join(home, '.cache', 'ms-playwright');
-
-  const agentBrowserDir = join(env.AGENT_BROWSER_HOME ?? join(home, '.agent-browser'), 'browsers');
-
-  for (const candidate of [
-    ...candidateExecutablesInDir(pwCacheDir, 'chromium-', relatives, exists),
-    ...candidateExecutablesInDir(agentBrowserDir, 'chrome-', relatives, exists),
-  ]) {
-    if (exists(candidate)) return candidate;
-  }
-
-  const systemPaths = platform === 'darwin'
-    ? [
-        '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-        '/Applications/Chromium.app/Contents/MacOS/Chromium',
-      ]
-    : platform === 'linux'
-      ? [
-          '/usr/bin/chromium',
-          '/usr/bin/chromium-browser',
-          '/usr/bin/google-chrome',
-          '/usr/bin/google-chrome-stable',
-          '/snap/bin/chromium',
-        ]
-      : [];
-
-  for (const sysPath of systemPaths) {
-    if (exists(sysPath)) return sysPath;
-  }
-
-  throw Error(
-    'No local Chromium executable found. Run `npx playwright install chromium` or set SCREEN_KIT_CHROMIUM_PATH.'
-  );
 }
 
 function normalizeColorScheme(theme) {
@@ -344,6 +247,7 @@ export async function createBrowserCapture({
   scale = 3,
   executablePath,
   playwright,
+  writeFrame,
   headless = true,
   signal,
   supervisor,
@@ -737,43 +641,22 @@ export async function createBrowserCapture({
       await page.mouse.move(0, 0);
 
       cdp = await activeContext.newCDPSession(page);
-      const initialShot = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 92 });
-      const initialFrameFile = join(framesDir, 'init.jpg');
-      await writeFile(initialFrameFile, Buffer.from(initialShot.data, 'base64'));
-
-      const rawFrames = [];
-      const pendingWrites = [];
-      let nextFrameIndex = 1;
-      let screencasting = true;
-      let start = performance.now();
-
-      cdp.on('Page.screencastFrame', ({ data, metadata, sessionId }) => {
-        const elapsed = (performance.now() - start) / 1000;
-        cdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
-        if (!screencasting) return;
-        const index = nextFrameIndex++;
-        const frameFile = join(framesDir, `f${String(index).padStart(6, '0')}.jpg`);
-        rawFrames.push({
-          index,
-          file: frameFile,
-          cdpTimestamp: metadata?.timestamp,
-          elapsed,
-        });
-        pendingWrites.push(writeFile(frameFile, Buffer.from(data, 'base64')));
-      });
-
-      await cdp.send('Page.startScreencast', {
-        format: 'jpeg',
-        quality: 92,
+      const { encodeScreencastFrames, startCdpScreencastCapture } = await import('./take-browser.mjs');
+      const screencast = await startCdpScreencastCapture({
+        cdp,
+        framesDir,
         maxWidth: Math.round(viewport[0] * effectiveScale),
         maxHeight: Math.round(viewport[1] * effectiveScale),
-        everyNthFrame: 1,
-        maxFramesInFlight: 3,
+        format: 'jpeg',
+        quality: 92,
+        ...(writeFrame ? { writeFrame } : {}),
+        ...(signal ? { signal } : {}),
       });
 
-      start = performance.now();
+      const start = screencast.startMs;
       const file = join(out, `${name}.${format}`);
       const events = [];
+      let settledWrites = [];
       try {
         let previous = 0;
         for (const action of recipe.steps ?? []) {
@@ -792,16 +675,15 @@ export async function createBrowserCapture({
         await sleep(Math.max(0, duration * 1000 - (performance.now() - start)), signal);
         await sleep(40, signal);
       } finally {
-        screencasting = false;
-        await cdp.send('Page.stopScreencast').catch(() => {});
-        await Promise.all(pendingWrites);
+        settledWrites = await screencast.stop();
       }
 
       if (signal?.aborted) throw toAbortError(signal);
-      const { encodeScreencastFrames } = await import('./take-browser.mjs');
+      const rejectedWrite = settledWrites.find((result) => result.status === 'rejected');
+      if (rejectedWrite) throw rejectedWrite.reason;
       const encoded = await encodeScreencastFrames({
-        initialFrameFile,
-        rawFrames,
+        initialFrameFile: screencast.initialFrameFile,
+        rawFrames: screencast.rawFrames,
         framesDir,
         outputFile: file,
         format,
@@ -831,6 +713,11 @@ export async function createBrowserCapture({
   async function capture(name, recipe, base) {
     if (signal?.aborted) throw toAbortError(signal);
     validateName(name);
+    if (recipe?.driver === 'agent-browser') {
+      throw Error(
+        `${name}: driver "agent-browser" is no longer supported; built-in playwright-core browser capture replaced it (remove driver: "agent-browser")`
+      );
+    }
     const requestedFormat = recipe.format ?? recipe.output?.format;
     if (['webm', 'mp4'].includes(requestedFormat)) {
       return captureVideo(name, recipe, base);

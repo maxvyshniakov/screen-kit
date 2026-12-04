@@ -1,12 +1,11 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
 import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { helpers, storyUrl } from './browser.mjs';
+import { resolveChromiumExecutable } from './internal/chromium.mjs';
 import { assertPathInsideDir, moveFileAtomic, sha256, writeFileAtomic } from './internal/fs-paths.mjs';
 import { buildColorEncodeArgs, probeVideo } from './internal/media.mjs';
 import {
@@ -15,6 +14,8 @@ import {
   validateStepCameraHint,
   validateStepNarration,
 } from './timeline.mjs';
+
+export { resolveChromiumExecutable };
 
 const exec = promisify(execFile);
 
@@ -390,109 +391,121 @@ export function serializeEventTrack(track) {
   return JSON.stringify(track, null, 2) + '\n';
 }
 
-function candidateExecutablesInDir(baseDir, subdirPrefix, relativePaths) {
-  if (!baseDir || !existsSync(baseDir)) return [];
-  let entries;
-  try {
-    entries = readdirSync(baseDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && entry.name.startsWith(subdirPrefix))
-      .map((entry) => entry.name)
-      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  } catch {
-    return [];
-  }
-  const found = [];
-  for (const dir of entries) {
-    for (const rel of relativePaths) {
-      const candidate = join(baseDir, dir, rel);
-      if (existsSync(candidate)) found.push(candidate);
-    }
-  }
-  return found;
-}
-
 /**
- * Resolve a local Chromium binary cleanly without relying on any sibling repo checkout.
- * Checks explicit overrides, Playwright's configured executable, Playwright browser caches,
- * agent-browser's downloaded Chrome for Testing cache, and standard system installations.
+ * Start a CDP `Page.startScreencast` capture session, writing an initial screenshot and
+ * incoming screencast frames into `framesDir`. Shared by `take-browser.mjs` and `browser.mjs`.
  */
-export function resolveChromiumExecutable({
-  playwrightChromium,
-  executablePath,
-  env = process.env,
-  platform = process.platform,
-  home = homedir(),
-  exists = existsSync,
+export async function startCdpScreencastCapture({
+  cdp,
+  framesDir,
+  maxWidth,
+  maxHeight,
+  format = 'jpeg',
+  quality = 94,
+  writeFrame = writeFile,
+  onRecordingStart,
+  signal,
 } = {}) {
-  const explicit = executablePath ?? env.SCREEN_KIT_CHROMIUM_PATH ?? env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
-  if (explicit) {
-    const resolved = resolve(explicit);
-    if (!exists(resolved)) throw Error(`Configured Chromium executable does not exist: ${resolved}`);
-    return resolved;
+  if (!['jpeg', 'png'].includes(format)) {
+    throw Error(`Unsupported screencastFormat: ${format}`);
   }
+  const ext = format === 'png' ? 'png' : 'jpg';
+  throwIfAborted(signal);
 
-  if (playwrightChromium && typeof playwrightChromium.executablePath === 'function') {
+  const initialShot = await cdp.send('Page.captureScreenshot', {
+    format,
+    ...(format === 'jpeg' ? { quality } : {}),
+  });
+  const initialFrameFile = join(framesDir, `init.${ext}`);
+  await writeFrame(initialFrameFile, Buffer.from(initialShot.data, 'base64'));
+
+  onRecordingStart?.();
+  throwIfAborted(signal);
+
+  const rawFrames = [];
+  const pendingWrites = [];
+  let nextFrameIndex = 1;
+  let active = true;
+  let startMs = performance.now();
+
+  const onFrame = ({ data, metadata, sessionId }) => {
+    const elapsed = (performance.now() - startMs) / 1000;
+    cdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
+    if (!active) return;
+    const index = nextFrameIndex++;
+    const file = join(framesDir, `f${String(index).padStart(6, '0')}.${ext}`);
+    rawFrames.push({
+      index,
+      file,
+      cdpTimestamp: metadata?.timestamp,
+      elapsed,
+    });
+    const writeOp = Promise.resolve().then(() =>
+      writeFrame(file, Buffer.from(data, 'base64'))
+    );
+    // Prevent unhandledRejection if `framesDir` is removed or disk write fails mid-flight.
+    writeOp.catch(() => {});
+    pendingWrites.push(writeOp);
+  };
+
+  let listenerDetached = false;
+  const detachListener = () => {
+    if (listenerDetached) return;
+    listenerDetached = true;
     try {
-      const pwDefault = playwrightChromium.executablePath();
-      if (pwDefault && exists(pwDefault)) return pwDefault;
+      if (typeof cdp?.off === 'function') {
+        cdp.off('Page.screencastFrame', onFrame);
+      } else if (typeof cdp?.removeListener === 'function') {
+        cdp.removeListener('Page.screencastFrame', onFrame);
+      }
     } catch {
-      // Fall through to cache discovery.
+      // Ignore listener detachment errors during teardown.
     }
+  };
+
+  cdp.on('Page.screencastFrame', onFrame);
+  try {
+    await cdp.send('Page.startScreencast', {
+      format,
+      ...(format === 'jpeg' ? { quality } : {}),
+      maxWidth,
+      maxHeight,
+      everyNthFrame: 1,
+      maxFramesInFlight: 3,
+    });
+    if (signal?.aborted) {
+      active = false;
+      detachListener();
+      await cdp?.send('Page.stopScreencast').catch(() => {});
+      await Promise.allSettled(pendingWrites);
+      throwIfAborted(signal);
+    }
+  } catch (error) {
+    active = false;
+    detachListener();
+    await Promise.allSettled(pendingWrites);
+    throw error;
   }
 
-  const macRelatives = [
-    'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-    'chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-    'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-    'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-  ];
-  const linuxRelatives = [
-    'chrome-linux64/chrome',
-    'chrome-linux/chrome',
-    'chrome',
-  ];
-  const winRelatives = [
-    'chrome-win64/chrome.exe',
-    'chrome-win/chrome.exe',
-    'chrome.exe',
-  ];
-  const relatives = platform === 'darwin' ? macRelatives : platform === 'win32' ? winRelatives : linuxRelatives;
+  startMs = performance.now();
 
-  const pwCacheDir = env.PLAYWRIGHT_BROWSERS_PATH && env.PLAYWRIGHT_BROWSERS_PATH !== '0'
-    ? resolve(env.PLAYWRIGHT_BROWSERS_PATH)
-    : platform === 'darwin'
-      ? join(home, 'Library', 'Caches', 'ms-playwright')
-      : platform === 'win32'
-        ? join(env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'ms-playwright')
-        : join(home, '.cache', 'ms-playwright');
-
-  const agentBrowserDir = join(env.AGENT_BROWSER_HOME ?? join(home, '.agent-browser'), 'browsers');
-
-  for (const candidate of [
-    ...candidateExecutablesInDir(pwCacheDir, 'chromium-', relatives),
-    ...candidateExecutablesInDir(agentBrowserDir, 'chrome-', relatives),
-  ]) {
-    if (exists(candidate)) return candidate;
-  }
-
-  const systemPaths = platform === 'darwin'
-    ? [
-        '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-        '/Applications/Chromium.app/Contents/MacOS/Chromium',
-      ]
-    : platform === 'linux'
-      ? ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']
-      : [];
-
-  for (const sysPath of systemPaths) {
-    if (exists(sysPath)) return sysPath;
-  }
-
-  throw Error(
-    'No local Chromium executable found. Run `npx playwright install chromium` or `agent-browser install`, ' +
-    'or set SCREEN_KIT_CHROMIUM_PATH.'
-  );
+  return {
+    initialFrameFile,
+    rawFrames,
+    startMs,
+    deactivate() {
+      active = false;
+    },
+    detachListener,
+    async stop({ stopCdp = true } = {}) {
+      active = false;
+      detachListener();
+      if (stopCdp) {
+        await cdp?.send('Page.stopScreencast').catch(() => {});
+      }
+      return Promise.allSettled(pendingWrites);
+    },
+  };
 }
 
 /** macOS JXA focus handback per docs/research/retina-spike.md so headful Retina capture stays behind the owner's windows. */
@@ -1293,6 +1306,12 @@ export async function createBrowserTakeCapture({
     if (name !== undefined && !/^[\w][\w.-]*$/.test(name)) {
       throw Error(`Invalid recipe name: ${name}`);
     }
+    if (recipe?.driver === 'agent-browser') {
+      const prefix = name ? `${name}: ` : '';
+      throw Error(
+        `${prefix}driver "agent-browser" is no longer supported; built-in playwright-core browser capture replaced it (remove driver: "agent-browser")`
+      );
+    }
     if (recipe.frame || recipe.clip || (recipe.themes?.length ?? 1) > 1) {
       throw Error('Browser video takes require a single uncropped viewport');
     }
@@ -1341,9 +1360,7 @@ export async function createBrowserTakeCapture({
 
     let framesDir = null;
     let previousFrontmost = null;
-    let screencasting = false;
-    let screencastCdp = null;
-    let screencastListener = null;
+    let screencastSession = null;
     let tabCaptureActive = false;
     let tabCapturePage = null;
     let rawStreamFile = null;
@@ -1353,30 +1370,13 @@ export async function createBrowserTakeCapture({
     let drained = false;
 
     const onCaptureAbort = () => {
-      screencasting = false;
+      screencastSession?.deactivate();
       tabCaptureActive = false;
       void cleanupActive();
     };
     if (effectiveSignal) {
       effectiveSignal.addEventListener('abort', onCaptureAbort, { once: true });
     }
-
-    const detachScreencastListener = () => {
-      const cdpTarget = screencastCdp ?? activeCdp;
-      const listener = screencastListener;
-      screencastCdp = null;
-      screencastListener = null;
-      if (!cdpTarget || !listener) return;
-      try {
-        if (typeof cdpTarget.off === 'function') {
-          cdpTarget.off('Page.screencastFrame', listener);
-        } else if (typeof cdpTarget.removeListener === 'function') {
-          cdpTarget.removeListener('Page.screencastFrame', listener);
-        }
-      } catch {
-        // Ignore listener detachment errors during teardown.
-      }
-    };
 
     const stopTabCapture = async () => {
       if (!tabCaptureActive) return;
@@ -1438,10 +1438,11 @@ export async function createBrowserTakeCapture({
       if (!runnerClosed && phase !== 'closed') {
         setPhase('draining');
       }
-      screencasting = false;
-      detachScreencastListener();
+      const screencastWriteResults = screencastSession
+        ? await screencastSession.stop({ stopCdp: false })
+        : [];
       await stopTabCapture();
-      const writeResults = await Promise.allSettled(pendingWrites);
+      const writeResults = [...screencastWriteResults, ...(await Promise.allSettled(pendingWrites))];
       await cleanupActive();
       if (previousFrontmost) {
         const frontmostToRestore = previousFrontmost;
@@ -1533,7 +1534,7 @@ export async function createBrowserTakeCapture({
       await page.mouse.move(pointerX, pointerY);
 
       activeCdp = await activeContext.newCDPSession(page);
-      const rawFrames = [];
+      let rawFrames = [];
       let initialFrameFile = null;
       let startedAt = null;
       let takeStartMs = performance.now();
@@ -1639,61 +1640,21 @@ export async function createBrowserTakeCapture({
           takeStartMs = performance.now();
         }
       } else {
-        const screencastFormat = recipe.screencastFormat ?? 'jpeg';
-        if (!['jpeg', 'png'].includes(screencastFormat)) {
-          throw Error(`Unsupported screencastFormat: ${screencastFormat}`);
-        }
-        const screencastQuality = recipe.screencastQuality ?? 94;
-        const ext = screencastFormat === 'png' ? 'png' : 'jpg';
-
-        throwIfAborted(effectiveSignal);
-        const initialShot = await activeCdp.send('Page.captureScreenshot', {
-          format: screencastFormat,
-          ...(screencastFormat === 'jpeg' ? { quality: screencastQuality } : {}),
-        });
-        initialFrameFile = join(framesDir, `init.${ext}`);
-        await writeFrame(initialFrameFile, Buffer.from(initialShot.data, 'base64'));
-
-        setPhase('recording');
-        throwIfAborted(effectiveSignal);
-
-        let nextFrameIndex = 1;
-        screencasting = true;
-        takeStartMs = performance.now();
-
-        screencastCdp = activeCdp;
-        screencastListener = ({ data, metadata, sessionId }) => {
-          const elapsed = (performance.now() - takeStartMs) / 1000;
-          activeCdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
-          if (!screencasting) return;
-          const index = nextFrameIndex++;
-          const file = join(framesDir, `f${String(index).padStart(6, '0')}.${ext}`);
-          rawFrames.push({
-            index,
-            file,
-            cdpTimestamp: metadata?.timestamp,
-            elapsed,
-          });
-          const writeOp = Promise.resolve().then(() =>
-            writeFrame(file, Buffer.from(data, 'base64'))
-          );
-          // Prevent unhandledRejection if `framesDir` is removed or disk write fails mid-flight.
-          writeOp.catch(() => {});
-          pendingWrites.push(writeOp);
-        };
-        activeCdp.on('Page.screencastFrame', screencastListener);
-
-        await activeCdp.send('Page.startScreencast', {
-          format: screencastFormat,
-          ...(screencastFormat === 'jpeg' ? { quality: screencastQuality } : {}),
+        screencastSession = await startCdpScreencastCapture({
+          cdp: activeCdp,
+          framesDir,
           maxWidth: Math.round(viewport.width * viewport.deviceScaleFactor),
           maxHeight: Math.round(viewport.height * viewport.deviceScaleFactor),
-          everyNthFrame: 1,
-          maxFramesInFlight: 3,
+          format: recipe.screencastFormat ?? 'jpeg',
+          quality: recipe.screencastQuality ?? 94,
+          writeFrame,
+          onRecordingStart: () => setPhase('recording'),
+          signal: effectiveSignal,
         });
-
+        initialFrameFile = screencastSession.initialFrameFile;
+        rawFrames = screencastSession.rawFrames;
         startedAt = new Date().toISOString();
-        takeStartMs = performance.now();
+        takeStartMs = screencastSession.startMs;
       }
 
       const events = [];
@@ -2501,8 +2462,9 @@ export async function createBrowserTakeCapture({
       if (!drained && !runnerClosed && phase !== 'closed') {
         setPhase('draining');
       }
-      screencasting = false;
-      detachScreencastListener();
+      if (screencastSession) {
+        await screencastSession.stop({ stopCdp: false });
+      }
       if (!effectiveSignal?.aborted) {
         await stopTabCapture();
       } else {

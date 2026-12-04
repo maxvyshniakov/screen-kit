@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import sharp from 'sharp';
 import { captureBrowserRecipe, createBrowserCapture, resolveChromiumExecutable } from '../src/browser.mjs';
 import { reviewRun } from '../src/review.mjs';
-import { captureRun } from '../src/run.mjs';
+import { captureRun, hash } from '../src/run.mjs';
 
 const exec = promisify(execFile);
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -629,4 +629,256 @@ test('reviewRun and CLI review --baseline detect visual diffs, emit side-by-side
     baselineDir,
   ]);
   assert.equal(JSON.parse(postUpdateCliOut).ok, true);
+});
+
+test('reviewRun --update-baselines seeds secondary still outputs and skips video baseline-diff without false pass', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-update-baselines-mixed-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const outDir = join(dir, 'out');
+  const baselineDir = join(dir, 'baselines');
+  await mkdir(outDir, { recursive: true });
+
+  const primaryPngPath = join(outDir, 'primary.png');
+  const secondaryPngPath = join(outDir, 'secondary.png');
+  const videoPath = join(outDir, 'clip.mp4');
+
+  const primaryBytes = await sharp({
+    create: { width: 64, height: 48, channels: 3, background: { r: 30, g: 120, b: 200 } },
+  })
+    .png()
+    .toBuffer();
+  const secondaryBytes = await sharp({
+    create: { width: 48, height: 32, channels: 3, background: { r: 200, g: 80, b: 40 } },
+  })
+    .png()
+    .toBuffer();
+  await writeFile(primaryPngPath, primaryBytes);
+  await writeFile(secondaryPngPath, secondaryBytes);
+
+  await exec('ffmpeg', [
+    '-y',
+    '-f', 'lavfi',
+    '-i', 'color=c=blue:s=64x64:d=0.4:r=10',
+    '-c:v', 'libx264',
+    '-pix_fmt', 'yuv420p',
+    videoPath,
+  ]);
+  const videoBytes = await readFile(videoPath);
+
+  const manifestPath = join(outDir, 'run.json');
+  await writeFile(
+    manifestPath,
+    JSON.stringify(
+      {
+        version: 1,
+        status: 'complete',
+        recipes: {
+          multi: {
+            status: 'complete',
+            file: 'primary.png',
+            width: 64,
+            height: 48,
+            frames: 1,
+            bytes: primaryBytes.length,
+            sha256: hash(primaryBytes),
+            outputs: [
+              { file: 'primary.png', width: 64, height: 48, frames: 1, bytes: primaryBytes.length, sha256: hash(primaryBytes) },
+              { file: 'secondary.png', width: 48, height: 32, frames: 1, bytes: secondaryBytes.length, sha256: hash(secondaryBytes) },
+            ],
+          },
+          clip: {
+            status: 'complete',
+            file: 'clip.mp4',
+            width: 64,
+            height: 64,
+            frames: 4,
+            duration: 0.4,
+            bytes: videoBytes.length,
+            sha256: hash(videoBytes),
+          },
+        },
+      },
+      null,
+      2
+    )
+  );
+
+  const updated = await reviewRun({
+    manifest: manifestPath,
+    baseline: baselineDir,
+    updateBaselines: true,
+  });
+  assert.equal(updated.ok, true);
+  assert.deepEqual(
+    updated.baselinesUpdated.sort(),
+    [join(baselineDir, 'primary.png'), join(baselineDir, 'secondary.png')].sort()
+  );
+  assert.ok(await stat(join(baselineDir, 'primary.png')));
+  assert.ok(await stat(join(baselineDir, 'secondary.png')));
+  // Video baseline-diff must neither fail nor falsely report ok: true during --update-baselines.
+  assert.equal(
+    updated.checks.some((c) => c.name.includes('baseline-diff')),
+    false,
+    'video:baseline-diff should not be emitted during --update-baselines'
+  );
+
+  // Subsequent still baseline comparison verifies both primary and secondary stills pass.
+  const verified = await reviewRun({
+    manifest: manifestPath,
+    baseline: baselineDir,
+    videoReview: false,
+  });
+  assert.equal(verified.ok, true);
+});
+
+test('reviewRun --update-baselines does not overwrite secondary stills when primary video fails, and surfaces non-colliding secondary diff metadata', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-video-secondary-still-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const outDir = join(dir, 'out');
+  const baselineDir = join(dir, 'baselines');
+  const reviewOutDir = join(dir, 'review-out');
+  await mkdir(join(outDir, 'sub'), { recursive: true });
+
+  const blackVideoPath = join(outDir, 'black.mp4');
+  await exec('ffmpeg', [
+    '-y',
+    '-f', 'lavfi',
+    '-i', 'color=c=black:s=64x64:d=0.5:r=10',
+    '-c:v', 'libx264',
+    '-pix_fmt', 'yuv420p',
+    blackVideoPath,
+  ]);
+  const blackVideoBytes = await readFile(blackVideoPath);
+
+  const secondaryPngPath = join(outDir, 'shot.png');
+  const secondaryPngBytes = await sharp({
+    create: { width: 48, height: 32, channels: 3, background: { r: 20, g: 140, b: 220 } },
+  })
+    .png()
+    .toBuffer();
+  await writeFile(secondaryPngPath, secondaryPngBytes);
+
+  const secondaryWebpPath = join(outDir, 'shot.webp');
+  const secondaryWebpBytes = await sharp({
+    create: { width: 48, height: 32, channels: 3, background: { r: 220, g: 90, b: 30 } },
+  })
+    .webp({ lossless: true })
+    .toBuffer();
+  await writeFile(secondaryWebpPath, secondaryWebpBytes);
+
+  const nestedPngPath = join(outDir, 'sub', 'shot.png');
+  await writeFile(nestedPngPath, secondaryPngBytes);
+
+  // 1. Failing primary video + valid secondary still: --update-baselines must NOT write secondary baseline.
+  const failingManifestPath = join(outDir, 'run-failing.json');
+  await writeFile(
+    failingManifestPath,
+    JSON.stringify({
+      version: 1,
+      status: 'complete',
+      recipes: {
+        demo: {
+          status: 'complete',
+          file: 'black.mp4',
+          width: 64,
+          height: 64,
+          frames: 5,
+          duration: 0.5,
+          bytes: blackVideoBytes.length,
+          sha256: hash(blackVideoBytes),
+          outputs: [
+            { file: 'black.mp4', width: 64, height: 64, frames: 5, duration: 0.5, bytes: blackVideoBytes.length, sha256: hash(blackVideoBytes) },
+            { file: 'shot.png', width: 48, height: 32, frames: 1, bytes: secondaryPngBytes.length, sha256: hash(secondaryPngBytes) },
+          ],
+        },
+      },
+    })
+  );
+
+  const failedUpdate = await reviewRun({
+    manifest: failingManifestPath,
+    baseline: baselineDir,
+    updateBaselines: true,
+    videoReview: { black: { enabled: true, duration: 0.1 } },
+  });
+  assert.equal(failedUpdate.ok, false);
+  assert.equal(failedUpdate.recipes.demo.ok, false);
+  assert.ok(failedUpdate.checks.some((c) => c.name === 'demo:video:black-frames' && !c.ok));
+  assert.deepEqual(failedUpdate.baselinesUpdated, []);
+  await assert.rejects(stat(join(baselineDir, 'shot.png')), { code: 'ENOENT' });
+
+  // 2. Non-still primary with multiple colliding-stem secondary stills: surface baseline diff metadata and unique comparisonFiles.
+  const blueVideoPath = join(outDir, 'blue.mp4');
+  await exec('ffmpeg', [
+    '-y',
+    '-f', 'lavfi',
+    '-i', 'color=c=blue:s=64x64:d=0.4:r=10',
+    '-c:v', 'libx264',
+    '-pix_fmt', 'yuv420p',
+    blueVideoPath,
+  ]);
+  const blueVideoBytes = await readFile(blueVideoPath);
+
+  const diffBaselineBytes = await sharp({
+    create: { width: 48, height: 32, channels: 3, background: { r: 250, g: 250, b: 250 } },
+  })
+    .png()
+    .toBuffer();
+  const diffBaselineWebpBytes = await sharp({
+    create: { width: 48, height: 32, channels: 3, background: { r: 250, g: 250, b: 250 } },
+  })
+    .webp({ lossless: true })
+    .toBuffer();
+  await mkdir(join(baselineDir, 'sub'), { recursive: true });
+  await writeFile(join(baselineDir, 'shot.png'), diffBaselineBytes);
+  await writeFile(join(baselineDir, 'shot.webp'), diffBaselineWebpBytes);
+  await writeFile(join(baselineDir, 'sub', 'shot.png'), diffBaselineBytes);
+
+  const multiSecondaryManifestPath = join(outDir, 'run-multi-secondary.json');
+  await writeFile(
+    multiSecondaryManifestPath,
+    JSON.stringify({
+      version: 1,
+      status: 'complete',
+      recipes: {
+        combo: {
+          status: 'complete',
+          file: 'blue.mp4',
+          width: 64,
+          height: 64,
+          frames: 4,
+          duration: 0.4,
+          bytes: blueVideoBytes.length,
+          sha256: hash(blueVideoBytes),
+          outputs: [
+            { file: 'blue.mp4', width: 64, height: 64, frames: 4, duration: 0.4, bytes: blueVideoBytes.length, sha256: hash(blueVideoBytes) },
+            { file: 'shot.png', width: 48, height: 32, frames: 1, bytes: secondaryPngBytes.length, sha256: hash(secondaryPngBytes) },
+            { file: 'shot.webp', width: 48, height: 32, frames: 1, bytes: secondaryWebpBytes.length, sha256: hash(secondaryWebpBytes) },
+            { file: 'sub/shot.png', width: 48, height: 32, frames: 1, bytes: secondaryPngBytes.length, sha256: hash(secondaryPngBytes) },
+          ],
+        },
+      },
+    })
+  );
+
+  const diffResult = await reviewRun({
+    manifest: multiSecondaryManifestPath,
+    baseline: baselineDir,
+    outDir: reviewOutDir,
+    videoReview: false,
+  });
+  assert.equal(diffResult.ok, false);
+  assert.equal(diffResult.recipes.combo.ok, false);
+  assert.equal(diffResult.recipes.combo.secondaryBaselines.length, 3);
+  assert.ok(diffResult.recipes.combo.baselineFile);
+  assert.ok(diffResult.recipes.combo.changedPixels > 0);
+  assert.ok(diffResult.recipes.combo.comparisonFile);
+
+  const comparisonFiles = diffResult.recipes.combo.secondaryBaselines.map((entry) => entry.comparisonFile);
+  assert.equal(new Set(comparisonFiles).size, 3, 'secondary still comparison files must not collide across extensions or subdirs');
+  for (const cmpFile of comparisonFiles) {
+    assert.ok(await stat(cmpFile));
+  }
 });

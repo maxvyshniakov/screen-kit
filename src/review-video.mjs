@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import sharp from 'sharp';
@@ -14,6 +14,7 @@ import {
 } from './timeline.mjs';
 import { projectViewportToRender } from './timeline-scene.mjs';
 import { reviewNarration } from './narration.mjs';
+import { fileExists } from './internal/fs-paths.mjs';
 import { postGoogleGenAiJson, stripJsonCodeFence } from './internal/google-genai.mjs';
 import { isFiniteNumber, isObject, round } from './internal/values.mjs';
 
@@ -93,15 +94,6 @@ async function loadJsonOrObject(input, label) {
   }
   if (isObject(input)) return input;
   throw Error(`${label} must be an object or path to a JSON file`);
-}
-
-async function fileExists(filePath) {
-  try {
-    await access(filePath);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**

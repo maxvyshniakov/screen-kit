@@ -1,11 +1,68 @@
-import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { access, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { resolve, relative, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { fileExists, sha256 } from './internal/fs-paths.mjs';
 
-export const VERSION = '0.2.0';
-export const hash = data => createHash('sha256').update(data).digest('hex');
+const require = createRequire(import.meta.url);
+export const VERSION = require('../package.json').version;
+export const hash = sha256;
+
+export function stableSerialize(value, seen = new WeakSet()) {
+  if (value === null || typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'function') {
+    return JSON.stringify(`[Function:${value.name || 'anonymous'}:${Function.prototype.toString.call(value)}]`);
+  }
+  if (typeof value === 'symbol' || typeof value === 'bigint') return JSON.stringify(String(value));
+  if (value instanceof RegExp) return JSON.stringify(`[RegExp:${String(value)}]`);
+  if (value instanceof Date) {
+    const iso = Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
+    return JSON.stringify(`[Date:${iso}]`);
+  }
+  if (value instanceof URL) return JSON.stringify(`[URL:${value.href}]`);
+  if (value instanceof Set) {
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
+    const items = [...value].map((item) => (item === undefined ? 'null' : stableSerialize(item, seen))).sort();
+    seen.delete(value);
+    return `{"$set":[${items.join(',')}]}`;
+  }
+  if (value instanceof Map) {
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
+    const entries = [...value.entries()]
+      .map(
+        ([k, v]) =>
+          `[${k === undefined ? 'null' : stableSerialize(k, seen)},${v === undefined ? 'null' : stableSerialize(v, seen)}]`
+      )
+      .sort();
+    seen.delete(value);
+    return `{"$map":[${entries.join(',')}]}`;
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
+    const serialized = `[${value.map((item) => (item === undefined ? 'null' : stableSerialize(item, seen))).join(',')}]`;
+    seen.delete(value);
+    return serialized;
+  }
+  if (typeof value === 'object') {
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
+    const keys = Object.keys(value).sort();
+    const parts = [];
+    for (const key of keys) {
+      if (value[key] === undefined) continue;
+      parts.push(`${JSON.stringify(key)}:${stableSerialize(value[key], seen)}`);
+    }
+    seen.delete(value);
+    return `{${parts.join(',')}}`;
+  }
+  return 'null';
+}
 
 function toAbortError(signal, fallback = 'Operation aborted') {
   if (signal?.reason instanceof Error) return signal.reason;
@@ -61,6 +118,11 @@ export function selectedRecipes(config, only) {
       recipe.format = 'mp4';
     }
     if (!['terminal', 'browser'].includes(recipe.source)) throw Error(`${name}: unsupported source ${recipe.source}`);
+    if (recipe.driver === 'agent-browser') {
+      throw Error(
+        `${name}: driver "agent-browser" is no longer supported; built-in playwright-core browser capture replaced it (remove driver: "agent-browser")`
+      );
+    }
     return [name, recipe];
   });
 }
@@ -70,15 +132,6 @@ export function sourceRevision(cwd) {
     const git = (...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     return { revision: git('rev-parse', 'HEAD'), dirty: Boolean(git('status', '--porcelain')) };
   } catch { return { revision: null, dirty: null }; }
-}
-
-async function fileExists(path) {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 async function isUrlReachable(url, timeoutMs = 1500, signal) {
@@ -313,10 +366,12 @@ async function isRecipeUnchanged({
   outDir,
   currentSource,
   expectedMode,
+  expectedOptionsHash,
 }) {
   const prevEntry = previous?.recipes?.[name];
   if (!prevEntry || prevEntry.status !== 'complete') return false;
-  if (expectedMode && prevEntry.mode && prevEntry.mode !== expectedMode) return false;
+  if (expectedMode && prevEntry.mode !== expectedMode) return false;
+  if (expectedOptionsHash && prevEntry.runOptionsHash !== expectedOptionsHash) return false;
   if (!prevEntry.file || typeof prevEntry.file !== 'string') return false;
 
   if (prevEntry.recipeHash !== hash(JSON.stringify(recipe))) return false;
@@ -414,6 +469,7 @@ export async function captureRun({
         manifestDir,
         outDir: out,
         currentSource: source,
+        expectedMode: 'capture',
       });
       if (unchanged) {
         const { skipped: _prevSkipped, ...cleanPrev } = previous.recipes[name];
@@ -436,11 +492,11 @@ export async function captureRun({
         if (skippedNames.has(name)) continue;
 
         const start = Date.now();
-        report.recipes[name] = { status: 'running', recipeHash: hash(JSON.stringify(recipe)) };
+        report.recipes[name] = { status: 'running', mode: 'capture', recipeHash: hash(JSON.stringify(recipe)) };
         await save();
         try {
           const video = ['mp4', 'webm'].includes(recipe.format ?? recipe.outputs?.[0]?.format);
-          const browserTake = recipe.source === 'browser' && (video || recipe.captureMode !== undefined) && recipe.driver !== 'agent-browser';
+          const browserTake = recipe.source === 'browser' && (video || recipe.captureMode !== undefined);
           const effectiveBase = recipe.base ?? config.server?.url;
           let artifact;
           if (browserTake) {
@@ -562,7 +618,14 @@ export async function captureRun({
 /** Compare recipes and source revision without launching an application or altering artifacts. */
 export async function statusRun({ config, cwd = process.cwd(), manifest, only } = {}) {
   const selected = selectedRecipes(config, only);
-  const previous = manifest ? JSON.parse(await readFile(resolve(cwd, manifest), 'utf8')) : { recipes: {} };
+  let previous = { recipes: {} };
+  if (manifest) {
+    try {
+      previous = JSON.parse(await readFile(resolve(cwd, manifest), 'utf8'));
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
   const source = sourceRevision(cwd);
   const recipes = {};
   for (const [name, recipe] of selected) {
@@ -651,6 +714,16 @@ export async function runPipeline({
 
   const out = resolve(cwd, outInput ?? join(cwd, 'out', 'screen-kit'));
   const mode = previewOnly ? 'preview' : 'full';
+  const runOptionsHash = hash(stableSerialize({
+    mode,
+    reuseTake: Boolean(reuseTake),
+    profiles: profiles ?? null,
+    colorSpace: colorSpace ?? null,
+    narration: narrationConfig,
+    captureOptions,
+    renderOptions,
+    reviewOptions,
+  }));
   const manifestPath = resolve(cwd, manifest ?? join(out, 'run.json'));
   const manifestDir = dirname(manifestPath);
   const previous = changedOnly ? await readExistingManifest(manifestPath) : null;
@@ -667,6 +740,7 @@ export async function runPipeline({
         outDir: out,
         currentSource: source,
         expectedMode: mode,
+        expectedOptionsHash: runOptionsHash,
       });
       if (unchanged) {
         const { skipped: _prevSkipped, ...cleanPrev } = previous.recipes[name];
@@ -878,6 +952,7 @@ export async function runPipeline({
             status: 'complete',
             mode: 'preview',
             recipeHash,
+            runOptionsHash,
             file: relative(out, primaryArtifact),
             take: relative(out, videoPath),
             eventTrack: relative(out, activeEventTrackPath),
@@ -977,6 +1052,7 @@ export async function runPipeline({
               status: recipeOk ? 'complete' : 'failed',
               mode: 'full',
               recipeHash,
+              runOptionsHash,
               file: relative(out, primaryOutput.file),
               take: relative(out, videoPath),
               eventTrack: relative(out, activeEventTrackPath),
