@@ -552,7 +552,7 @@ async function loadTimelineInput(timelineInput, cwd) {
 
 function findLocalFullChromiumExecutable(env = process.env) {
   try {
-    return resolveChromiumExecutable({ env });
+    return resolveChromiumExecutable({ env, preferChrome: true });
   } catch {
     return null;
   }
