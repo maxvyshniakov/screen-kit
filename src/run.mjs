@@ -9,13 +9,39 @@ const require = createRequire(import.meta.url);
 export const VERSION = require('../package.json').version;
 export const hash = sha256;
 
-function stableSerialize(value, seen = new WeakSet()) {
+export function stableSerialize(value, seen = new WeakSet()) {
   if (value === null || typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
     return JSON.stringify(value);
   }
-  if (typeof value === 'function') return '"[Function]"';
+  if (typeof value === 'function') {
+    return JSON.stringify(`[Function:${value.name || 'anonymous'}:${Function.prototype.toString.call(value)}]`);
+  }
   if (typeof value === 'symbol' || typeof value === 'bigint') return JSON.stringify(String(value));
-  if (value instanceof RegExp) return JSON.stringify(String(value));
+  if (value instanceof RegExp) return JSON.stringify(`[RegExp:${String(value)}]`);
+  if (value instanceof Date) {
+    const iso = Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
+    return JSON.stringify(`[Date:${iso}]`);
+  }
+  if (value instanceof URL) return JSON.stringify(`[URL:${value.href}]`);
+  if (value instanceof Set) {
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
+    const items = [...value].map((item) => (item === undefined ? 'null' : stableSerialize(item, seen))).sort();
+    seen.delete(value);
+    return `{"$set":[${items.join(',')}]}`;
+  }
+  if (value instanceof Map) {
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
+    const entries = [...value.entries()]
+      .map(
+        ([k, v]) =>
+          `[${k === undefined ? 'null' : stableSerialize(k, seen)},${v === undefined ? 'null' : stableSerialize(v, seen)}]`
+      )
+      .sort();
+    seen.delete(value);
+    return `{"$map":[${entries.join(',')}]}`;
+  }
   if (Array.isArray(value)) {
     if (seen.has(value)) return '"[Circular]"';
     seen.add(value);

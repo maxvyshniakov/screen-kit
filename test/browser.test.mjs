@@ -8,7 +8,11 @@ import sharp from 'sharp';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { captureBrowserRecipe, resolveChromiumExecutable, storyUrl } from '../src/browser.mjs';
-import { resolveChromiumExecutable as takeResolveChromiumExecutable } from '../src/take-browser.mjs';
+import {
+  captureBrowserTake,
+  resolveChromiumExecutable as takeResolveChromiumExecutable,
+  startCdpScreencastCapture,
+} from '../src/take-browser.mjs';
 
 test('storyUrl serializes plain object args to Storybook key:value format while keeping string args unchanged', () => {
   const fromObject = storyUrl(
@@ -94,7 +98,7 @@ test('resolveChromiumExecutable uses injected exists for cache discovery, checks
   );
 });
 
-test('captureBrowserRecipe rejects removed driver: "agent-browser" with a clear error', async (t) => {
+test('captureBrowserRecipe and captureBrowserTake reject removed driver: "agent-browser" with a clear error', async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), 'screen-kit-agent-browser-reject-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
 
@@ -106,6 +110,168 @@ test('captureBrowserRecipe rejects removed driver: "agent-browser" with a clear 
       recipe: { source: 'browser', driver: 'agent-browser', url: 'http://127.0.0.1:9999' },
     }),
     /agent-browser.*playwright-core/i
+  );
+
+  await assert.rejects(
+    captureBrowserTake({
+      out: join(cwd, 'out'),
+      name: 'legacy',
+      recipe: { source: 'browser', driver: 'agent-browser', url: 'http://127.0.0.1:9999' },
+    }),
+    /legacy:.*agent-browser.*playwright-core/i
+  );
+
+  await assert.rejects(
+    captureBrowserTake({
+      out: join(cwd, 'out'),
+      recipe: { source: 'browser', driver: 'agent-browser', url: 'http://127.0.0.1:9999' },
+    }),
+    { message: /^driver "agent-browser".*playwright-core/i }
+  );
+});
+
+test('startCdpScreencastCapture detaches listener on startup failure/abort and captureBrowserRecipe propagates frame write errors', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'screen-kit-screencast-errors-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const framesDir = join(cwd, 'frames');
+  await mkdir(framesDir, { recursive: true });
+
+  // 1. Page.startScreencast rejection detaches the Page.screencastFrame listener.
+  const listeners = new Map();
+  let offCalls = 0;
+  const failingCdp = {
+    on(event, fn) {
+      listeners.set(event, fn);
+    },
+    off(event, fn) {
+      offCalls += 1;
+      if (listeners.get(event) === fn) listeners.delete(event);
+    },
+    async send(method) {
+      if (method === 'Page.captureScreenshot') return { data: Buffer.from('init').toString('base64') };
+      if (method === 'Page.startScreencast') throw Error('startScreencast boom');
+      return {};
+    },
+  };
+  await assert.rejects(
+    startCdpScreencastCapture({
+      cdp: failingCdp,
+      framesDir,
+      maxWidth: 320,
+      maxHeight: 240,
+      writeFrame: async () => {},
+    }),
+    /startScreencast boom/
+  );
+  assert.equal(offCalls, 1);
+  assert.equal(listeners.size, 0);
+
+  // 2. Abort while Page.startScreencast is in flight detaches listener and stops screencast.
+  const ac = new AbortController();
+  const abortListeners = new Map();
+  let stopCalled = false;
+  const abortingCdp = {
+    on(event, fn) {
+      abortListeners.set(event, fn);
+    },
+    off(event, fn) {
+      if (abortListeners.get(event) === fn) abortListeners.delete(event);
+    },
+    async send(method) {
+      if (method === 'Page.captureScreenshot') return { data: Buffer.from('init').toString('base64') };
+      if (method === 'Page.startScreencast') {
+        ac.abort('cancelled mid-start');
+        return {};
+      }
+      if (method === 'Page.stopScreencast') {
+        stopCalled = true;
+        return {};
+      }
+      return {};
+    },
+  };
+  await assert.rejects(
+    startCdpScreencastCapture({
+      cdp: abortingCdp,
+      framesDir,
+      maxWidth: 320,
+      maxHeight: 240,
+      writeFrame: async () => {},
+      signal: ac.signal,
+    }),
+    (err) => err?.name === 'AbortError'
+  );
+  assert.equal(abortListeners.size, 0);
+  assert.equal(stopCalled, true);
+
+  // 3. captureBrowserRecipe propagates frame disk-write rejections from screencast.stop().
+  let frameListener = null;
+  const mockCdp = {
+    on(event, fn) {
+      if (event === 'Page.screencastFrame') frameListener = fn;
+    },
+    off(event, fn) {
+      if (event === 'Page.screencastFrame' && frameListener === fn) frameListener = null;
+    },
+    async send(method) {
+      if (method === 'Page.captureScreenshot') return { data: Buffer.from('init').toString('base64') };
+      if (method === 'Page.startScreencast') {
+        frameListener?.({
+          data: Buffer.from('frame1').toString('base64'),
+          metadata: { timestamp: 1 },
+          sessionId: 1,
+        });
+        return {};
+      }
+      return {};
+    },
+    async detach() {},
+  };
+  const mockPage = {
+    async goto() {},
+    async evaluate() { return true; },
+    mouse: { async move() {} },
+    async close() {},
+  };
+  const mockContext = {
+    async newPage() { return mockPage; },
+    async newCDPSession() { return mockCdp; },
+    async close() {},
+  };
+  const mockPlaywright = {
+    chromium: {
+      async launch() {
+        return {
+          async newContext() { return mockContext; },
+          async close() {},
+        };
+      },
+    },
+  };
+
+  let writeCount = 0;
+  await assert.rejects(
+    captureBrowserRecipe({
+      cwd,
+      out: join(cwd, 'out'),
+      name: 'write-fail',
+      playwright: mockPlaywright,
+      writeFrame: async () => {
+        writeCount += 1;
+        if (writeCount > 1) {
+          throw Object.assign(Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+        }
+      },
+      recipe: {
+        source: 'browser',
+        url: 'http://127.0.0.1:9999',
+        viewport: [320, 240],
+        format: 'mp4',
+        fps: 10,
+        duration: 0.05,
+      },
+    }),
+    /ENOSPC: no space left on device/
   );
 });
 

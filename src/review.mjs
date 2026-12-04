@@ -38,6 +38,17 @@ async function inspectArtifact(file, bytes) {
   };
 }
 
+function secondaryComparisonStem(recipeName, relFile) {
+  const normalized = relFile
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/\//g, '__')
+    .replace(/\./g, '_')
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return `${recipeName}-${normalized || 'still'}`;
+}
+
 /** Verify exported bytes against the capture manifest; no application is launched. */
 export async function reviewRun({
   manifest,
@@ -73,6 +84,7 @@ export async function reviewRun({
     }
 
     let baselineInfo = null;
+    const secondaryBaselines = [];
     try {
       const file = resolve(dirname(manifest), artifact.file);
       const bytes = await readFile(file);
@@ -129,6 +141,45 @@ export async function reviewRun({
         check(`${name}:checkpoint`, checkpoint.passed, `expected screen content at ${checkpoint.at}s: ${JSON.stringify(checkpoint.expect)}`);
 
       const isStillImage = ['.png', '.webp'].includes(ext) && (actual.frames ?? 1) === 1;
+
+      if (isVideo && videoReview !== false) {
+        const extraOpts = typeof videoReview === 'object' && videoReview !== null ? videoReview : {};
+        const timelineRef = typeof artifact.timeline === 'string'
+          ? resolve(dirname(manifest), artifact.timeline)
+          : artifact.timeline;
+        const eventTrackRef = typeof artifact.eventTrack === 'string'
+          ? resolve(dirname(manifest), artifact.eventTrack)
+          : artifact.eventTrack;
+        const videoOutDir = outDir ? join(resolve(outDir), name) : undefined;
+        let videoBaseline;
+        if (baseline && !updateBaselines) {
+          const baseRoot = resolve(baseline);
+          const perRecipeStills = join(baseRoot, name, 'stills');
+          const perRecipeDir = join(baseRoot, name);
+          if (await fileExists(perRecipeStills)) videoBaseline = perRecipeStills;
+          else if (await fileExists(perRecipeDir)) videoBaseline = perRecipeDir;
+          else if (Object.keys(report.recipes ?? {}).length === 1) videoBaseline = baseRoot;
+          else videoBaseline = perRecipeDir;
+        }
+        const cheapOnly = !timelineRef && !videoReview;
+        const videoResult = await reviewVideo({
+          ...(cheapOnly ? { freeze: { enabled: false }, black: { enabled: false } } : {}),
+          ...extraOpts,
+          video: file,
+          timeline: extraOpts.timeline ?? timelineRef,
+          eventTrack: extraOpts.eventTrack ?? eventTrackRef,
+          outDir: extraOpts.outDir ?? videoOutDir,
+          baseline: updateBaselines ? undefined : (extraOpts.baseline ?? videoBaseline),
+          multimodal: extraOpts.multimodal ?? multimodal,
+          ...(extraOpts.signal ?? signal ? { signal: extraOpts.signal ?? signal } : {}),
+          ...(extraOpts.supervisor ?? supervisor ? { supervisor: extraOpts.supervisor ?? supervisor } : {}),
+        });
+        videos[name] = videoResult;
+        for (const videoCheck of videoResult.checks) {
+          check(`${name}:video:${videoCheck.name}`, videoCheck.ok, videoCheck.message);
+        }
+      }
+
       const verifiedSoFar = checks.slice(startCheckIdx).every((c) => c.ok);
 
       const processStillBaseline = async ({ relFile, absFile, width, height, comparisonStem }) => {
@@ -218,48 +269,21 @@ export async function reviewRun({
 
       if (baseline && secondaryStills.length > 0) {
         for (const still of secondaryStills) {
-          await processStillBaseline({
+          const info = await processStillBaseline({
             ...still,
-            comparisonStem: `${name}-${basename(still.relFile, extname(still.relFile))}`,
+            comparisonStem: secondaryComparisonStem(name, still.relFile),
           });
+          if (info) {
+            secondaryBaselines.push({ file: still.relFile, ...info });
+          }
         }
-      }
-
-      if (isVideo && videoReview !== false) {
-        const extraOpts = typeof videoReview === 'object' && videoReview !== null ? videoReview : {};
-        const timelineRef = typeof artifact.timeline === 'string'
-          ? resolve(dirname(manifest), artifact.timeline)
-          : artifact.timeline;
-        const eventTrackRef = typeof artifact.eventTrack === 'string'
-          ? resolve(dirname(manifest), artifact.eventTrack)
-          : artifact.eventTrack;
-        const videoOutDir = outDir ? join(resolve(outDir), name) : undefined;
-        let videoBaseline;
-        if (baseline && !updateBaselines) {
-          const baseRoot = resolve(baseline);
-          const perRecipeStills = join(baseRoot, name, 'stills');
-          const perRecipeDir = join(baseRoot, name);
-          if (await fileExists(perRecipeStills)) videoBaseline = perRecipeStills;
-          else if (await fileExists(perRecipeDir)) videoBaseline = perRecipeDir;
-          else if (Object.keys(report.recipes ?? {}).length === 1) videoBaseline = baseRoot;
-          else videoBaseline = perRecipeDir;
-        }
-        const cheapOnly = !timelineRef && !videoReview;
-        const videoResult = await reviewVideo({
-          ...(cheapOnly ? { freeze: { enabled: false }, black: { enabled: false } } : {}),
-          ...extraOpts,
-          video: file,
-          timeline: extraOpts.timeline ?? timelineRef,
-          eventTrack: extraOpts.eventTrack ?? eventTrackRef,
-          outDir: extraOpts.outDir ?? videoOutDir,
-          baseline: updateBaselines ? undefined : (extraOpts.baseline ?? videoBaseline),
-          multimodal: extraOpts.multimodal ?? multimodal,
-          ...(extraOpts.signal ?? signal ? { signal: extraOpts.signal ?? signal } : {}),
-          ...(extraOpts.supervisor ?? supervisor ? { supervisor: extraOpts.supervisor ?? supervisor } : {}),
-        });
-        videos[name] = videoResult;
-        for (const videoCheck of videoResult.checks) {
-          check(`${name}:video:${videoCheck.name}`, videoCheck.ok, videoCheck.message);
+        if (!baselineInfo && secondaryBaselines.length > 0) {
+          const representative =
+            secondaryBaselines.find(
+              (entry) => entry.baselineFile === null || entry.diffRatio === null || (entry.changedPixels ?? 0) > 0
+            ) ?? secondaryBaselines[0];
+          const { file: _secondaryFile, ...summary } = representative;
+          baselineInfo = summary;
         }
       }
 
@@ -271,6 +295,7 @@ export async function reviewRun({
         width: actual.width,
         height: actual.height,
         ...baselineInfo,
+        ...(secondaryBaselines.length > 0 ? { secondaryBaselines } : {}),
       };
     } catch (error) {
       if (error?.name === 'AbortError' || signal?.aborted) throw error;
@@ -280,6 +305,7 @@ export async function reviewRun({
         status: artifact.status,
         error: error.message,
         ...baselineInfo,
+        ...(secondaryBaselines.length > 0 ? { secondaryBaselines } : {}),
       };
     }
   }

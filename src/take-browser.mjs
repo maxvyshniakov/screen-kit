@@ -448,18 +448,6 @@ export async function startCdpScreencastCapture({
     pendingWrites.push(writeOp);
   };
 
-  cdp.on('Page.screencastFrame', onFrame);
-  await cdp.send('Page.startScreencast', {
-    format,
-    ...(format === 'jpeg' ? { quality } : {}),
-    maxWidth,
-    maxHeight,
-    everyNthFrame: 1,
-    maxFramesInFlight: 3,
-  });
-
-  startMs = performance.now();
-
   let listenerDetached = false;
   const detachListener = () => {
     if (listenerDetached) return;
@@ -474,6 +462,32 @@ export async function startCdpScreencastCapture({
       // Ignore listener detachment errors during teardown.
     }
   };
+
+  cdp.on('Page.screencastFrame', onFrame);
+  try {
+    await cdp.send('Page.startScreencast', {
+      format,
+      ...(format === 'jpeg' ? { quality } : {}),
+      maxWidth,
+      maxHeight,
+      everyNthFrame: 1,
+      maxFramesInFlight: 3,
+    });
+    if (signal?.aborted) {
+      active = false;
+      detachListener();
+      await cdp?.send('Page.stopScreencast').catch(() => {});
+      await Promise.allSettled(pendingWrites);
+      throwIfAborted(signal);
+    }
+  } catch (error) {
+    active = false;
+    detachListener();
+    await Promise.allSettled(pendingWrites);
+    throw error;
+  }
+
+  startMs = performance.now();
 
   return {
     initialFrameFile,
@@ -1291,6 +1305,12 @@ export async function createBrowserTakeCapture({
 
     if (name !== undefined && !/^[\w][\w.-]*$/.test(name)) {
       throw Error(`Invalid recipe name: ${name}`);
+    }
+    if (recipe?.driver === 'agent-browser') {
+      const prefix = name ? `${name}: ` : '';
+      throw Error(
+        `${prefix}driver "agent-browser" is no longer supported; built-in playwright-core browser capture replaced it (remove driver: "agent-browser")`
+      );
     }
     if (recipe.frame || recipe.clip || (recipe.themes?.length ?? 1) > 1) {
       throw Error('Browser video takes require a single uncropped viewport');

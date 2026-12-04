@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdir, mkdtemp, readdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { captureRun, runPipeline, selectedRecipes, statusRun, hash, VERSION } from '../src/run.mjs';
+import { captureRun, runPipeline, selectedRecipes, stableSerialize, statusRun, hash, VERSION } from '../src/run.mjs';
 import { reviewRun } from '../src/review.mjs';
 
 test('invalid sources fail before creating a misleading output directory', async () => {
@@ -269,35 +269,21 @@ test('capture --changed and run --changed enforce exact mode matching and run op
   );
   await assert.rejects(runPipeline(baseOptions), /SENTINEL_EXECUTED/);
 
-  // Seed matching runOptionsHash and verify changing profiles, colorSpace, narration, burnCaptions, captureOptions, or reuseTake forces re-run.
-  const matchingOptionsHash = hash(
-    JSON.stringify({
-      captureOptions: { captureMode: 'headless', playwright: '[Function]' },
-      colorSpace: 'srgb',
-      mode: 'full',
-      narration: null,
-      profiles: ['web-loop'],
-      renderOptions: {},
-      reuseTake: false,
-      reviewOptions: {},
-    })
-  );
-  // Note: sentinelPlaywright is { chromium: { launch: '[Function]' } } in stableSerialize
+  // Seed matching runOptionsHash and verify changing profiles, colorSpace, narration, burnCaptions, captureOptions, reviewOptions callbacks, or reuseTake forces re-run.
   const exactOptionsHash = hash(
-    JSON.stringify({
-      captureOptions: { captureMode: 'headless', playwright: { chromium: { launch: '[Function]' } } },
-      colorSpace: 'srgb',
+    stableSerialize({
       mode: 'full',
-      narration: null,
-      profiles: ['web-loop'],
-      renderOptions: {},
       reuseTake: false,
+      profiles: ['web-loop'],
+      colorSpace: 'srgb',
+      narration: null,
+      captureOptions: { playwright: sentinelPlaywright, captureMode: 'headless' },
+      renderOptions: {},
       reviewOptions: {},
     })
   );
-  assert.notEqual(matchingOptionsHash, exactOptionsHash);
 
-  const writeFullManifest = async () => {
+  const writeFullManifest = async (optionsHash = exactOptionsHash) => {
     await writeFile(
       join(out, 'run.json'),
       JSON.stringify({
@@ -309,7 +295,7 @@ test('capture --changed and run --changed enforce exact mode matching and run op
             status: 'complete',
             mode: 'full',
             recipeHash,
-            runOptionsHash: exactOptionsHash,
+            runOptionsHash: optionsHash,
             file: 'demo.mp4',
             sha256: hash(artifactBytes),
           },
@@ -323,19 +309,116 @@ test('capture --changed and run --changed enforce exact mode matching and run op
   assert.equal(skippedRun.ok, true);
   assert.equal(skippedRun.skipped, true);
 
-  for (const [label, override] of [
-    ['profiles', { profiles: ['shorts'] }],
-    ['colorSpace', { colorSpace: 'p3' }],
-    ['narration', { narration: 'en' }],
-    ['burnCaptions', { narration: 'en', burnCaptions: true }],
-    ['captureOptions', { captureOptions: { playwright: sentinelPlaywright, captureMode: 'quality' } }],
-    ['reuseTake', { reuseTake: true }],
+  const sentinelPlaywrightB = {
+    chromium: {
+      async launch() {
+        throw Error('SENTINEL_EXECUTED_B');
+      },
+    },
+  };
+
+  for (const [label, override, expectedErr] of [
+    ['profiles', { profiles: ['shorts'] }, /SENTINEL_EXECUTED/],
+    ['colorSpace', { colorSpace: 'p3' }, /SENTINEL_EXECUTED/],
+    ['narration', { narration: 'en' }, /SENTINEL_EXECUTED/],
+    ['captureOptions', { captureOptions: { playwright: sentinelPlaywright, captureMode: 'quality' } }, /SENTINEL_EXECUTED/],
+    ['captureOptions callback', { captureOptions: { playwright: sentinelPlaywrightB, captureMode: 'headless' } }, /SENTINEL_EXECUTED_B/],
+    ['reviewOptions callback', { reviewOptions: { cursorDetection: { locateFn: () => ({ x: 1, y: 2 }) } } }, /SENTINEL_EXECUTED/],
+    ['reuseTake', { reuseTake: true }, /SENTINEL_EXECUTED/],
   ]) {
     await writeFullManifest();
     await assert.rejects(
       runPipeline({ ...baseOptions, ...override }),
-      /SENTINEL_EXECUTED/,
+      expectedErr,
       `runPipeline --changed must not skip when ${label} changes`
     );
   }
+
+  // Verify changing a reviewOptions callback from fnA to fnB invalidates cache.
+  const reviewFnA = () => ({ x: 10, y: 20 });
+  const reviewFnB = () => ({ x: 99, y: 42 });
+  const reviewFnAHash = hash(
+    stableSerialize({
+      mode: 'full',
+      reuseTake: false,
+      profiles: ['web-loop'],
+      colorSpace: 'srgb',
+      narration: null,
+      captureOptions: { playwright: sentinelPlaywright, captureMode: 'headless' },
+      renderOptions: {},
+      reviewOptions: { cursorDetection: { locateFn: reviewFnA } },
+    })
+  );
+  await writeFullManifest(reviewFnAHash);
+  const skippedReviewFnA = await runPipeline({
+    ...baseOptions,
+    reviewOptions: { cursorDetection: { locateFn: reviewFnA } },
+  });
+  assert.equal(skippedReviewFnA.skipped, true);
+  await assert.rejects(
+    runPipeline({
+      ...baseOptions,
+      reviewOptions: { cursorDetection: { locateFn: reviewFnB } },
+    }),
+    /SENTINEL_EXECUTED/,
+    'runPipeline --changed must not skip when reviewOptions callback changes'
+  );
+
+  // Verify burnCaptions independently with narration: "en" held constant.
+  const narrationNoBurnHash = hash(
+    stableSerialize({
+      mode: 'full',
+      reuseTake: false,
+      profiles: ['web-loop'],
+      colorSpace: 'srgb',
+      narration: { language: 'en', burnInCaptions: false },
+      captureOptions: { playwright: sentinelPlaywright, captureMode: 'headless' },
+      renderOptions: {},
+      reviewOptions: {},
+    })
+  );
+  await writeFullManifest(narrationNoBurnHash);
+  const skippedNarration = await runPipeline({
+    ...baseOptions,
+    narration: 'en',
+    burnCaptions: false,
+  });
+  assert.equal(skippedNarration.skipped, true);
+  await assert.rejects(
+    runPipeline({
+      ...baseOptions,
+      narration: 'en',
+      burnCaptions: true,
+    }),
+    /SENTINEL_EXECUTED/,
+    'runPipeline --changed must not skip when burnCaptions changes while narration stays constant'
+  );
+});
+
+test('stableSerialize distinguishes functions, URL, Date, RegExp, Set, and Map values', () => {
+  assert.notEqual(
+    stableSerialize(() => 1),
+    stableSerialize(() => 2)
+  );
+  assert.notEqual(
+    stableSerialize(new URL('https://example.test/a')),
+    stableSerialize(new URL('https://example.test/b'))
+  );
+  assert.notEqual(
+    stableSerialize(new Date('2026-01-01T00:00:00.000Z')),
+    stableSerialize(new Date('2026-01-02T00:00:00.000Z'))
+  );
+  assert.equal(stableSerialize(new Date(NaN)), '"[Date:Invalid Date]"');
+  assert.notEqual(stableSerialize(/foo/i), stableSerialize(/bar/i));
+  assert.notEqual(stableSerialize(/foo/i), stableSerialize('/foo/i'));
+  assert.notEqual(stableSerialize(new Set(['a', 'b'])), stableSerialize(new Set(['a', 'c'])));
+  assert.equal(stableSerialize(new Set(['b', 'a'])), stableSerialize(new Set(['a', 'b'])));
+  assert.notEqual(
+    stableSerialize(new Map([['k', 1]])),
+    stableSerialize(new Map([['k', 2]]))
+  );
+  assert.equal(
+    stableSerialize(new Map([['b', 2], ['a', 1]])),
+    stableSerialize(new Map([['a', 1], ['b', 2]]))
+  );
 });

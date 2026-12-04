@@ -247,6 +247,7 @@ export async function createBrowserCapture({
   scale = 3,
   executablePath,
   playwright,
+  writeFrame,
   headless = true,
   signal,
   supervisor,
@@ -648,12 +649,14 @@ export async function createBrowserCapture({
         maxHeight: Math.round(viewport[1] * effectiveScale),
         format: 'jpeg',
         quality: 92,
+        ...(writeFrame ? { writeFrame } : {}),
         ...(signal ? { signal } : {}),
       });
 
       const start = screencast.startMs;
       const file = join(out, `${name}.${format}`);
       const events = [];
+      let settledWrites = [];
       try {
         let previous = 0;
         for (const action of recipe.steps ?? []) {
@@ -672,10 +675,12 @@ export async function createBrowserCapture({
         await sleep(Math.max(0, duration * 1000 - (performance.now() - start)), signal);
         await sleep(40, signal);
       } finally {
-        await screencast.stop();
+        settledWrites = await screencast.stop();
       }
 
       if (signal?.aborted) throw toAbortError(signal);
+      const rejectedWrite = settledWrites.find((result) => result.status === 'rejected');
+      if (rejectedWrite) throw rejectedWrite.reason;
       const encoded = await encodeScreencastFrames({
         initialFrameFile: screencast.initialFrameFile,
         rawFrames: screencast.rawFrames,
