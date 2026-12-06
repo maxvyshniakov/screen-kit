@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `screen-kit run` now accepts `review: { gaps: { maxDroppedFrames, maxGapMs, maxRawGaps } }` in config `defaults` and per recipe (recipe overrides `defaults` over built-in defaults), merges it into `reviewVideo`, validates bounds, and includes it in `recipeHash` so `--changed` and `status` detect review-threshold changes.
+- Process-tree inspection (`readProcessTable`) now uses a 15 s timeout and retries once on timeout so `ps` does not fail teardown on a loaded machine, and signal teardown (`reapProcessTree` / CLI) reports when the process table could not be read instead of failing silently.
 
 ## 0.3.1 - 2026-12-05
 

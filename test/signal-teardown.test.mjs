@@ -976,3 +976,126 @@ export default { recipes: {} };
 test('CLI SIGHUP mid-capture tears down Chromium and exits 129 (F8)', async (t) => {
   await runCaptureSignalScenario(t, 'SIGHUP', 129);
 });
+
+test('readProcessTable uses a loaded-machine timeout and retries once on timeout (#31)', async () => {
+  // 1. Slow ps that times out once (killed: true) is retried and succeeds on attempt 2.
+  const calls = [];
+  const rows = await readProcessTable({
+    runExec: async (file, args, options) => {
+      calls.push({ file, args, options });
+      if (calls.length === 1) {
+        throw Object.assign(Error('Command failed: ps -axww -o ...'), {
+          killed: true,
+          signal: 'SIGTERM',
+        });
+      }
+      return {
+        pid: 999,
+        stdout: '  201   200   201 S    Thu Dec  3 10:00:03 2026 /usr/bin/node worker.mjs\n',
+      };
+    },
+  });
+  assert.equal(calls.length, 2, 'should retry once after a ps timeout');
+  assert.ok(
+    calls[0].options.timeout >= 15000,
+    `ps timeout should tolerate a loaded machine (>= 15000ms), got ${calls[0].options.timeout}`
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].pid, 201);
+
+  // 2. Repeated timeouts fail after the single retry (2 attempts total).
+  let timeoutAttempts = 0;
+  await assert.rejects(
+    () =>
+      readProcessTable({
+        runExec: async () => {
+          timeoutAttempts += 1;
+          throw Object.assign(Error('Command failed: ps timed out'), {
+            killed: true,
+            signal: 'SIGTERM',
+          });
+        },
+      }),
+    /ps timed out/
+  );
+  assert.equal(timeoutAttempts, 2);
+
+  // 3. Non-timeout errors are not retried.
+  let enoentAttempts = 0;
+  await assert.rejects(
+    () =>
+      readProcessTable({
+        runExec: async () => {
+          enoentAttempts += 1;
+          throw Object.assign(Error('spawn ps ENOENT'), { code: 'ENOENT' });
+        },
+      }),
+    /ENOENT/
+  );
+  assert.equal(enoentAttempts, 1);
+});
+
+test('reapProcessTree reports tableReadError instead of failing silently when ps cannot be read (#31)', async () => {
+  // 1. Initial read failure reports tableReadError and calls onReadError.
+  const reportedErrors = [];
+  const initialFail = await reapProcessTree({
+    rootPid: 200,
+    readTable: async () => {
+      throw Object.assign(Error('Command failed: ps timed out'), { killed: true, signal: 'SIGTERM' });
+    },
+    onReadError: (err) => reportedErrors.push(err.message),
+    killFn: () => {},
+  });
+  assert.match(initialFail.tableReadError ?? '', /ps timed out/);
+  assert.equal(reportedErrors.length, 1);
+
+  // 2. Transient read failure during grace poll does not falsely exit early; SIGKILL still runs.
+  const aliveTable = [
+    parsePsLine('  200   100   100 S    Thu Dec  3 10:00:02 2026 screen-kit-root'),
+    parsePsLine('  201   200   201 S    Thu Dec  3 10:00:03 2026 stubborn-child'),
+  ];
+  const emptyTable = [
+    parsePsLine('  200   100   100 S    Thu Dec  3 10:00:02 2026 screen-kit-root'),
+  ];
+  const signalsSent = [];
+  let readCount = 0;
+  const transientResult = await reapProcessTree({
+    rootPid: 200,
+    graceMs: 40,
+    killWaitMs: 60,
+    pollMs: 10,
+    readTable: async () => {
+      readCount += 1;
+      if (readCount === 1) return aliveTable; // initial snapshot -> SIGTERM
+      if (readCount === 2) throw Object.assign(Error('transient ps timeout'), { killed: true });
+      if (signalsSent.some((s) => s.sig === 'SIGKILL')) return emptyTable;
+      return aliveTable;
+    },
+    killFn: (pid, sig) => {
+      signalsSent.push({ pid, sig });
+    },
+  });
+  assert.ok(
+    signalsSent.some((s) => s.pid === 201 && s.sig === 'SIGKILL'),
+    `transient ps failure during grace poll must not skip SIGKILL: ${JSON.stringify(signalsSent)}`
+  );
+  assert.deepEqual(transientResult.remaining, []);
+  assert.equal(transientResult.tableReadError, undefined);
+
+  // 3. Final verification read failure reports tableReadError.
+  let finalReadCount = 0;
+  const finalFail = await reapProcessTree({
+    rootPid: 200,
+    forceKillOnly: true,
+    killWaitMs: 20,
+    pollMs: 10,
+    readTable: async () => {
+      finalReadCount += 1;
+      if (finalReadCount === 1) return aliveTable;
+      throw Object.assign(Error('final ps timeout'), { killed: true });
+    },
+    killFn: () => {},
+  });
+  assert.equal(finalFail.killed, 1);
+  assert.match(finalFail.tableReadError ?? '', /final ps timeout/);
+});

@@ -191,6 +191,11 @@ const onSignal = (sig) => {
     cancelSettleWait?.();
     void supervisor
       .reap({ forceKillOnly: true, killWaitMs: 300 })
+      .then((reapResult) => {
+        if (reapResult?.tableReadError) {
+          console.error(`screen-kit: teardown could not read process table: ${reapResult.tableReadError}`);
+        }
+      })
       .catch(() => {})
       .finally(() => {
         process.exit(exitCode);
@@ -217,7 +222,10 @@ const onSignal = (sig) => {
         }
       }
       if (!forceKillRequested) {
-        await supervisor.reap({ graceMs: 500, killWaitMs: 500 });
+        const reapResult = await supervisor.reap({ graceMs: 500, killWaitMs: 500 });
+        if (reapResult?.tableReadError) {
+          console.error(`screen-kit: teardown could not read process table: ${reapResult.tableReadError}`);
+        }
       }
     } catch {
       // Best-effort teardown before exiting with the signal code.

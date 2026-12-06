@@ -7,6 +7,12 @@ const PS_LINE_RE =
   /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s*(.*)$/;
 
 export const HANDLED_SIGNALS = Object.freeze(['SIGTERM', 'SIGINT', 'SIGHUP']);
+export const DEFAULT_PS_TIMEOUT_MS = 15000;
+const DEFAULT_PS_TIMEOUT_RETRIES = 1;
+
+function isPsTimeoutError(error) {
+  return Boolean(error && typeof error === 'object' && (error.killed === true || error.code === 'ETIMEDOUT'));
+}
 
 /** Return POSIX `128 + signalNumber` exit code (`SIGHUP` -> 129, `SIGINT` -> 130, `SIGTERM` -> 143). */
 export function signalExitCode(sig) {
@@ -61,20 +67,35 @@ function defaultExec(file, args, options = {}) {
 
 /**
  * Read the OS process table via `ps`, excluding the `ps` helper itself and zombie (`Z*`) entries.
+ * Retries once on timeout so transient spikes on a loaded machine do not break teardown or polls.
  */
-export async function readProcessTable({ runExec = defaultExec } = {}) {
+export async function readProcessTable({
+  runExec = defaultExec,
+  timeoutMs = DEFAULT_PS_TIMEOUT_MS,
+  retries = DEFAULT_PS_TIMEOUT_RETRIES,
+} = {}) {
   const psEnv = { ...process.env, LC_ALL: 'C', TZ: 'UTC' };
   delete psEnv.COLUMNS;
-  const result = await runExec(
-    'ps',
-    ['-axww', '-o', 'pid=,ppid=,pgid=,stat=,lstart=,command='],
-    {
-      encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: 5000,
-      env: psEnv,
+  const maxAttempts = Math.max(1, 1 + Math.max(0, retries));
+  let result;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      result = await runExec(
+        'ps',
+        ['-axww', '-o', 'pid=,ppid=,pgid=,stat=,lstart=,command='],
+        {
+          encoding: 'utf8',
+          maxBuffer: 16 * 1024 * 1024,
+          timeout: timeoutMs,
+          env: psEnv,
+        }
+      );
+      break;
+    } catch (error) {
+      if (attempt < maxAttempts && isPsTimeoutError(error)) continue;
+      throw error;
     }
-  );
+  }
   const stdout = typeof result === 'string' ? result : result?.stdout ?? '';
   const psPid = typeof result === 'object' && Number.isInteger(result?.pid) ? result.pid : null;
   const rows = [];
@@ -226,6 +247,7 @@ export async function reapProcessTree({
   forceKillOnly = false,
   readTable = readProcessTable,
   killFn = process.kill,
+  onReadError,
 } = {}) {
   const known = new Map();
   if (tracked instanceof Map) {
@@ -246,16 +268,28 @@ export async function reapProcessTree({
     }
   };
 
+  const formatReadError = (error) =>
+    error instanceof Error ? error.message : String(error ?? 'unknown error');
+
   const readSafe = async () => {
     try {
-      return await readTable();
-    } catch {
-      return [];
+      return { ok: true, table: await readTable() };
+    } catch (error) {
+      onReadError?.(error);
+      return { ok: false, error };
     }
   };
 
-  let table = await readSafe();
-  let owned = collectOwnedTargets(table, rootPid, known);
+  const initialRead = await readSafe();
+  if (!initialRead.ok) {
+    return {
+      signaled: 0,
+      killed: 0,
+      remaining: [],
+      tableReadError: formatReadError(initialRead.error),
+    };
+  }
+  let owned = collectOwnedTargets(initialRead.table, rootPid, known);
   for (const row of owned.targets) {
     recordKnown(row, owned.rootPgid);
   }
@@ -290,8 +324,9 @@ export async function reapProcessTree({
     const termDeadline = Date.now() + Math.max(0, graceMs);
     while (Date.now() < termDeadline) {
       await sleep(Math.min(pollMs, Math.max(1, termDeadline - Date.now())));
-      table = await readSafe();
-      owned = collectOwnedTargets(table, rootPid, known);
+      const next = await readSafe();
+      if (!next.ok) continue;
+      owned = collectOwnedTargets(next.table, rootPid, known);
       if (owned.targets.length === 0) {
         return { signaled: signaledPids.size, killed: 0, remaining: [] };
       }
@@ -301,13 +336,15 @@ export async function reapProcessTree({
       signalOwned(owned, 'SIGTERM', true);
     }
 
-    table = await readSafe();
-    owned = collectOwnedTargets(table, rootPid, known);
-    for (const row of owned.targets) {
-      recordKnown(row, owned.rootPgid);
-    }
-    if (owned.targets.length === 0) {
-      return { signaled: signaledPids.size, killed: 0, remaining: [] };
+    const preKill = await readSafe();
+    if (preKill.ok) {
+      owned = collectOwnedTargets(preKill.table, rootPid, known);
+      for (const row of owned.targets) {
+        recordKnown(row, owned.rootPgid);
+      }
+      if (owned.targets.length === 0) {
+        return { signaled: signaledPids.size, killed: 0, remaining: [] };
+      }
     }
   }
 
@@ -316,8 +353,9 @@ export async function reapProcessTree({
   const killDeadline = Date.now() + Math.max(0, killWaitMs);
   while (Date.now() < killDeadline) {
     await sleep(Math.min(pollMs, Math.max(1, killDeadline - Date.now())));
-    table = await readSafe();
-    owned = collectOwnedTargets(table, rootPid, known);
+    const next = await readSafe();
+    if (!next.ok) continue;
+    owned = collectOwnedTargets(next.table, rootPid, known);
     if (owned.targets.length === 0) {
       return { signaled: signaledPids.size, killed: killedPids.size, remaining: [] };
     }
@@ -327,8 +365,16 @@ export async function reapProcessTree({
     signalOwned(owned, 'SIGKILL', false);
   }
 
-  table = await readSafe();
-  owned = collectOwnedTargets(table, rootPid, known);
+  const finalRead = await readSafe();
+  if (!finalRead.ok) {
+    return {
+      signaled: signaledPids.size,
+      killed: killedPids.size,
+      remaining: owned.targets.map((row) => row.pid),
+      tableReadError: formatReadError(finalRead.error),
+    };
+  }
+  owned = collectOwnedTargets(finalRead.table, rootPid, known);
   return {
     signaled: signaledPids.size,
     killed: killedPids.size,
