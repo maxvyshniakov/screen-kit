@@ -102,6 +102,9 @@ Edited product videos ship in explicit increments behind a replaceable renderer 
   freeze/black detection, cursor within 2 px of event track, camera inside stage, per-step
   stills, contact sheet and diff against last approved render), plus optional multimodal
   agent review (Gemini inspecting rendered video and contact sheets for visual/semantic defects).
+  Config `defaults` and individual recipes may set `review: { gaps: { maxDroppedFrames, maxGapMs, maxRawGaps } }`
+  (recipe overrides `defaults`, which overrides the built-in default of `0` dropped frames); changes
+  invalidate the recipe hash for `--changed` and `status`.
 - **Benchmarks:** Data Grid (Storybook horizontal rubber-band) as the fast smoke benchmark,
   followed by Straylight Desktop's scenario editor (palette drag, pan/pinch-zoom, marquee and
   Shift/⌘ selection, shortcuts, macOS window on stage) as final acceptance.

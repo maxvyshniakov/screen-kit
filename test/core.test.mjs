@@ -422,3 +422,112 @@ test('stableSerialize distinguishes functions, URL, Date, RegExp, Set, and Map v
     stableSerialize(new Map([['a', 1], ['b', 2]]))
   );
 });
+
+test('selectedRecipes merges review.gaps from config defaults and recipe, validates bounds, and updates recipeHash', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'screen-kit-review-gaps-cfg-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const config = {
+    defaults: {
+      source: 'browser',
+      url: 'http://127.0.0.1:9999',
+      review: {
+        gaps: { maxDroppedFrames: 2, maxGapMs: 80 },
+      },
+    },
+    recipes: {
+      inherited: {},
+      overridden: {
+        review: {
+          gaps: { maxDroppedFrames: 3, maxRawGaps: 1 },
+        },
+      },
+      undefKey: {
+        review: {
+          gaps: { maxDroppedFrames: undefined },
+        },
+      },
+    },
+  };
+
+  const entries = Object.fromEntries(selectedRecipes(config));
+  assert.deepEqual(entries.inherited.review, { gaps: { maxDroppedFrames: 2, maxGapMs: 80 } });
+  assert.deepEqual(entries.overridden.review, { gaps: { maxDroppedFrames: 3, maxGapMs: 80, maxRawGaps: 1 } });
+  assert.deepEqual(entries.undefKey.review, { gaps: { maxDroppedFrames: 2, maxGapMs: 80 } });
+
+  // Changing defaults.review.gaps or recipe.review.gaps changes recipeHash so --changed and statusRun notice it.
+  const out = join(cwd, 'out');
+  await mkdir(out, { recursive: true });
+  const artifactBytes = Buffer.from('fake-video-bytes');
+  await writeFile(join(out, 'inherited.mp4'), artifactBytes);
+  const initialHash = hash(JSON.stringify(entries.inherited));
+  const manifestPath = join(out, 'run.json');
+  await writeFile(
+    manifestPath,
+    JSON.stringify({
+      version: 1,
+      status: 'complete',
+      source: { revision: null, dirty: null },
+      recipes: {
+        inherited: {
+          status: 'complete',
+          mode: 'full',
+          recipeHash: initialHash,
+          runOptionsHash: hash(
+            stableSerialize({
+              mode: 'full',
+              reuseTake: false,
+              profiles: null,
+              colorSpace: null,
+              narration: null,
+              captureOptions: {},
+              renderOptions: {},
+              reviewOptions: {},
+            })
+          ),
+          file: 'inherited.mp4',
+          sha256: hash(artifactBytes),
+        },
+      },
+    })
+  );
+
+  const unchangedStatus = await statusRun({ config, cwd, manifest: manifestPath, only: 'inherited' });
+  assert.equal(unchangedStatus.recipes.inherited.recipeChanged, false);
+
+  const bumpedConfig = {
+    ...config,
+    defaults: {
+      ...config.defaults,
+      review: { gaps: { maxDroppedFrames: 4, maxGapMs: 80 } },
+    },
+  };
+  const changedStatus = await statusRun({ config: bumpedConfig, cwd, manifest: manifestPath, only: 'inherited' });
+  assert.equal(changedStatus.recipes.inherited.recipeChanged, true);
+
+  // Invalid review / review.gaps shapes and bounds are rejected up front.
+  assert.throws(
+    () => selectedRecipes({ defaults: { source: 'browser', review: 'bad' }, recipes: { a: {} } }),
+    /defaults\.review must be an object/
+  );
+  assert.throws(
+    () => selectedRecipes({ recipes: { a: { source: 'browser', review: [] } } }),
+    /a: review must be an object/
+  );
+  assert.throws(
+    () => selectedRecipes({ recipes: { a: { source: 'browser', review: { gaps: null } } } }),
+    /a: review\.gaps must be an object/
+  );
+  assert.throws(
+    () => selectedRecipes({ recipes: { a: { source: 'browser', review: { gaps: { maxDroppedFrames: -1 } } } } }),
+    /maxDroppedFrames/
+  );
+  assert.throws(
+    () => selectedRecipes({ recipes: { a: { source: 'browser', review: { gaps: { maxGapMs: 0 } } } } }),
+    /maxGapMs/
+  );
+  assert.throws(
+    () => selectedRecipes({ recipes: { a: { source: 'browser', review: { gaps: { maxRawGaps: -2 } } } } }),
+    /maxRawGaps/
+  );
+});

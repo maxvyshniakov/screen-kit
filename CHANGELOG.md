@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `screen-kit run` now accepts `review: { gaps: { maxDroppedFrames, maxGapMs, maxRawGaps } }` in config `defaults` and per recipe (recipe overrides `defaults` over built-in defaults), merges it into `reviewVideo`, validates bounds, and includes it in `recipeHash` so `--changed` and `status` detect review-threshold changes.
+
 ## 0.3.1 - 2026-12-05
 
 - Browser takes record phones: `input: 'touch'` creates the context with `hasTouch` and `isMobile` and starts Chromium with `--touch-events=enabled`, so `(pointer: coarse)` and `(hover: none)` match (the take fails if they do not) and the mouse never moves. New touch steps drive one finger through real touch events: `tap` (`hold`, `count`), `swipe` (`from`, `to` or `deltaX`/`deltaY`, `duration`, `easing`), `longPress` (`hold`, then a `to` or a `path` of points and `{ to, duration, hold, easing }` legs resolved as the finger reaches them) and the `touchdown` / `touchmove` / `touchup` primitives, sampled per frame and labelled like mouse steps. Mouse steps are refused in a touch recipe and touch steps in a mouse recipe. The event track records `input: 'touch'` and `pointerType: 'touch'`, and the timeline draws a `finger` cursor (a translucent circle while touching, trailing while it moves, fading after lift; touch takes only) with tap ripples, a `Swipe` pill, and a touch `Drag` pill behind `gestures.includeDrag`. Narration holds keep a lifted finger hidden. `minimumJerkTrajectory` takes an `easing` (`PATH_EASINGS`).

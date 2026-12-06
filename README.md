@@ -157,6 +157,7 @@ export default {
     viewport: [1440, 810],
     fps: 60,
     themes: ['dark'],
+    review: { gaps: { maxDroppedFrames: 0 } }, // optional: allow encoder drops on busy machines (maxDroppedFrames, maxGapMs, maxRawGaps)
   },
   recipes: {
     showcase: {

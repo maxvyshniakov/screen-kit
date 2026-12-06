@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import sharp from 'sharp';
@@ -18,7 +18,7 @@ import {
 import { computeFrameScene, screenToRender } from '../src/remotion/layout.mjs';
 import { reviewRun, reviewVideo as reviewVideoFromReview } from '../src/review.mjs';
 import * as rootApi from '../src/index.mjs';
-import { hash } from '../src/run.mjs';
+import { hash, runPipeline } from '../src/run.mjs';
 
 const exec = promisify(execFile);
 const CLI_PATH = resolve(import.meta.dirname, '../src/cli.mjs');
@@ -1296,6 +1296,139 @@ test('automated pixel-level cursor verification (--verify-cursor & verifyRendere
     assert.equal(driftedReport.metrics.cursor.checked, true);
     assert.equal(driftedReport.metrics.cursor.mode, 'pixel-marker');
     assert.ok(driftedReport.metrics.cursor.maxErrorPx > 8);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('runPipeline applies config defaults and per-recipe review.gaps.maxDroppedFrames (#29)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-run-review-gaps-'));
+  try {
+    const outDir = join(dir, 'out');
+    const takeDir = join(outDir, 'takes', 'demo');
+    await mkdir(takeDir, { recursive: true });
+
+    const takeVideo = join(takeDir, 'take.mp4');
+    for (let i = 0; i < 4; i += 1) {
+      await sharp({
+        create: { width: 320, height: 180, channels: 3, background: { r: 20 + i * 30, g: 50 + i * 20, b: 120 } },
+      })
+        .png()
+        .toFile(join(dir, `gap-frame-${String(i).padStart(2, '0')}.png`));
+    }
+    await runFfmpeg([
+      '-framerate', '10', '-i', join(dir, 'gap-frame-%02d.png'),
+      '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-g', '1', '-bf', '0',
+      takeVideo,
+    ]);
+
+    const writeTrack = async (droppedFrames) => {
+      const track = {
+        version: 1,
+        captureMode: 'quality',
+        captureBackend: 'tab-capture',
+        viewport: { width: 320, height: 180, deviceScaleFactor: 1 },
+        video: {
+          file: 'take.mp4',
+          width: 320,
+          height: 180,
+          fps: 10,
+          duration: 0.4,
+          frames: 4,
+          capture: {
+            backend: 'tab-capture',
+            rawFrames: 4,
+            rawFps: 10,
+            maxGapMs: 100,
+            gapsOver2Frames: 0,
+            truncated: false,
+            sourceFrames: 4 + droppedFrames,
+            discardedFrames: 0,
+            deliveredFrames: 4 + droppedFrames,
+            encodedFrames: 4,
+            droppedFrames,
+          },
+        },
+        startedAt: new Date().toISOString(),
+        events: [{ t: 0, type: 'step', index: 0, label: 'Start' }],
+      };
+      await writeFile(join(takeDir, 'event-track.json'), JSON.stringify(track, null, 2) + '\n');
+    };
+
+    const baseRecipe = {
+      source: 'browser',
+      url: 'http://127.0.0.1:1/',
+      captureMode: 'quality',
+      viewport: [320, 180],
+      fps: 10,
+      presentation: {
+        stage: { width: 320, height: 180, padding: 0 },
+        window: { frame: 'none', width: 320, height: 180 },
+        camera: { outputWidth: 320, outputHeight: 180 },
+        outputs: [{ id: 'web-loop', format: 'mp4', codec: 'h264', width: 320, height: 180, fps: 10 }],
+      },
+    };
+
+    // 1. Recipe review.gaps.maxDroppedFrames: 3 passes a take with 3 dropped frames
+    //    even when config.defaults sets a stricter maxDroppedFrames: 1,
+    //    and non-gap reviewOptions (freeze/black) merge without clobbering recipe.review.gaps.
+    const nonGapReviewOptions = { freeze: { enabled: false }, black: { enabled: false } };
+    await writeTrack(3);
+    const passAtThree = await runPipeline({
+      config: {
+        defaults: { review: { gaps: { maxDroppedFrames: 1 } } },
+        recipes: {
+          demo: {
+            ...baseRecipe,
+            review: { gaps: { maxDroppedFrames: 3 } },
+          },
+        },
+      },
+      cwd: dir,
+      out: outDir,
+      reuseTake: true,
+      profiles: ['web-loop'],
+      reviewOptions: nonGapReviewOptions,
+    });
+    assert.equal(passAtThree.ok, true, JSON.stringify(passAtThree.review?.findings, null, 2));
+    assert.equal(passAtThree.review.checks.find((c) => c.name === 'capture-gaps')?.ok, true);
+
+    // 2. Same recipe fails a take with 4 dropped frames.
+    await writeTrack(4);
+    const failAtFour = await runPipeline({
+      config: {
+        defaults: { review: { gaps: { maxDroppedFrames: 1 } } },
+        recipes: {
+          demo: {
+            ...baseRecipe,
+            review: { gaps: { maxDroppedFrames: 3 } },
+          },
+        },
+      },
+      cwd: dir,
+      out: outDir,
+      reuseTake: true,
+      profiles: ['web-loop'],
+      reviewOptions: nonGapReviewOptions,
+    });
+    assert.equal(failAtFour.ok, false);
+    assert.equal(failAtFour.review.checks.find((c) => c.name === 'capture-gaps')?.ok, false);
+
+    // 3. Config defaults.review.gaps applies when the recipe omits review.
+    await writeTrack(2);
+    const passFromDefaults = await runPipeline({
+      config: {
+        defaults: { review: { gaps: { maxDroppedFrames: 2 } } },
+        recipes: { demo: baseRecipe },
+      },
+      cwd: dir,
+      out: outDir,
+      reuseTake: true,
+      profiles: ['web-loop'],
+      reviewOptions: nonGapReviewOptions,
+    });
+    assert.equal(passFromDefaults.ok, true, JSON.stringify(passFromDefaults.review?.findings, null, 2));
+    assert.equal(passFromDefaults.review.checks.find((c) => c.name === 'capture-gaps')?.ok, true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

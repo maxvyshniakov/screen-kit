@@ -104,6 +104,56 @@ export async function loadConfiguration(file, cwd = process.cwd()) {
   return { config, cwd: resolve(dirname(path), config.cwd ?? '.'), path };
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function stripUndefined(obj) {
+  if (!isPlainObject(obj)) return {};
+  const result = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
+function validateReviewGaps(gaps, scope) {
+  if (gaps === undefined) return;
+  if (!isPlainObject(gaps)) throw Error(`${scope}: review.gaps must be an object`);
+  if (gaps.maxDroppedFrames !== undefined && (!Number.isFinite(gaps.maxDroppedFrames) || gaps.maxDroppedFrames < 0)) {
+    throw Error(`${scope}: review.gaps.maxDroppedFrames must be a non-negative finite number`);
+  }
+  if (gaps.maxGapMs !== undefined && (!Number.isFinite(gaps.maxGapMs) || gaps.maxGapMs <= 0)) {
+    throw Error(`${scope}: review.gaps.maxGapMs must be a positive finite number`);
+  }
+  if (gaps.maxRawGaps !== undefined && (!Number.isFinite(gaps.maxRawGaps) || gaps.maxRawGaps < 0)) {
+    throw Error(`${scope}: review.gaps.maxRawGaps must be a non-negative finite number`);
+  }
+}
+
+function mergeRecipeReview(defaultsReview, recipeReview, recipeName) {
+  if (defaultsReview !== undefined) {
+    if (!isPlainObject(defaultsReview)) throw Error('defaults.review must be an object');
+    validateReviewGaps(defaultsReview.gaps, 'defaults');
+  }
+  if (recipeReview !== undefined) {
+    if (!isPlainObject(recipeReview)) throw Error(`${recipeName}: review must be an object`);
+    validateReviewGaps(recipeReview.gaps, recipeName);
+  }
+  if (defaultsReview === undefined && recipeReview === undefined) return undefined;
+  const merged = {
+    ...stripUndefined(defaultsReview),
+    ...stripUndefined(recipeReview),
+  };
+  if (defaultsReview?.gaps !== undefined || recipeReview?.gaps !== undefined) {
+    merged.gaps = {
+      ...stripUndefined(defaultsReview?.gaps),
+      ...stripUndefined(recipeReview?.gaps),
+    };
+  }
+  return merged;
+}
+
 export function selectedRecipes(config, only) {
   if (!config?.recipes || typeof config.recipes !== 'object' || Array.isArray(config.recipes))
     throw Error('configuration needs a recipes object');
@@ -113,6 +163,9 @@ export function selectedRecipes(config, only) {
     if (!/^[\w][\w.-]*$/.test(name)) throw Error(`invalid recipe name: ${name}`);
     if (!Object.hasOwn(config.recipes, name)) throw Error(`unknown recipe: ${name}`);
     const recipe = { ...config.defaults, ...config.recipes[name] };
+    const mergedReview = mergeRecipeReview(config.defaults?.review, config.recipes[name]?.review, name);
+    if (mergedReview !== undefined) recipe.review = mergedReview;
+    else delete recipe.review;
     if (!recipe.format && recipe.output?.format) recipe.format = recipe.output.format;
     if (recipe.source === 'browser' && (recipe.captureMode !== undefined || recipe.presentation !== undefined) && !recipe.format) {
       recipe.format = 'mp4';
@@ -1011,6 +1064,19 @@ export async function runPipeline({
               profileTargets.length === 1 || pIdx === 0
                 ? join(recipeDir, 'review')
                 : join(recipeDir, 'review', profileId);
+            const recipeReview = isPlainObject(recipe.review) ? recipe.review : null;
+            const mergedGaps =
+              recipeReview?.gaps || reviewOptions?.gaps
+                ? {
+                    ...stripUndefined(recipeReview?.gaps),
+                    ...stripUndefined(reviewOptions?.gaps),
+                  }
+                : undefined;
+            const effectiveReviewOptions = {
+              ...recipeReview,
+              ...reviewOptions,
+              ...(mergedGaps ? { gaps: mergedGaps } : {}),
+            };
             const fullReview = await reviewVideo({
               video: videoOutput.file,
               timeline: timelinePath,
@@ -1019,7 +1085,7 @@ export async function runPipeline({
               ...(videoOutput.id ? { outputId: videoOutput.id } : {}),
               ...(signal ? { signal } : {}),
               ...(supervisor ? { supervisor } : {}),
-              ...reviewOptions,
+              ...effectiveReviewOptions,
             });
             if (!fullReview.ok) recipeOk = false;
             const summaryItem = {
