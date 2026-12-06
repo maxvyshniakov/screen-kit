@@ -1411,7 +1411,178 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
     const uintEl = (id, val) => ebmlEl(id, encodeUint(val));
     const strEl = (id, val) => ebmlEl(id, asciiBytes(val));
 
-    const buildMkvHeader = ({ codecId, pixelWidth, pixelHeight, codecPrivate }) => {
+    const isRgbFormat = (fmt) =>
+      fmt === 'RGBA' || fmt === 'RGBX' || fmt === 'BGRA' || fmt === 'BGRX';
+
+    const MATRIX_CODES = {
+      rgb: 0,
+      bt709: 1,
+      bt470bg: 5,
+      smpte170m: 6,
+      'bt2020-ncl': 9,
+    };
+    const TRANSFER_CODES = {
+      bt709: 1,
+      smpte170m: 6,
+      linear: 8,
+      'iec61966-2-1': 13,
+      pq: 16,
+      hlg: 18,
+    };
+    const PRIMARIES_CODES = {
+      bt709: 1,
+      bt470bg: 5,
+      smpte170m: 6,
+      bt2020: 9,
+      smpte432: 12,
+    };
+
+    const buildColourEl = (cs) => {
+      if (!cs) return null;
+      const parts = [];
+      const matrixCode = cs.matrix && cs.matrix !== 'rgb' ? MATRIX_CODES[cs.matrix] : 1;
+      if (matrixCode !== undefined) parts.push(uintEl([0x55, 0xb1], matrixCode));
+      if (typeof cs.fullRange === 'boolean') {
+        // Matroska v4 Colour.Range: 1 = broadcast/TV (limited), 2 = full (PC).
+        parts.push(uintEl([0x55, 0xb9], cs.fullRange ? 2 : 1));
+      }
+      const transferCode = cs.transfer ? TRANSFER_CODES[cs.transfer] : undefined;
+      if (transferCode !== undefined) parts.push(uintEl([0x55, 0xba], transferCode));
+      const primariesCode = cs.primaries ? PRIMARIES_CODES[cs.primaries] : undefined;
+      if (primariesCode !== undefined) parts.push(uintEl([0x55, 0xbb], primariesCode));
+      return parts.length > 0 ? ebmlEl([0x55, 0xb0], concatBytes(...parts)) : null;
+    };
+
+    // Convert packed 8-bit RGBA/RGBX/BGRA/BGRX pixels to planar I420 matching the stream's
+    // target matrix & range so spilled frames never trigger a mid-stream avcC/Colour mismatch.
+    const rgbToI420 = (src, widthPx, heightPx, stride, offset, isBgr, matrix, fullRange) => {
+      const cw = (widthPx + 1) >> 1;
+      const ch = (heightPx + 1) >> 1;
+      const ySize = widthPx * heightPx;
+      const uvSize = cw * ch;
+      const dst = new Uint8Array(ySize + uvSize * 2);
+      const is601 = matrix === 'smpte170m' || matrix === 'bt470bg';
+      const kr = is601 ? 0.299 : 0.2126;
+      const kb = is601 ? 0.114 : 0.0722;
+      const kg = 1 - kr - kb;
+      const yScale = fullRange ? 1 : 219 / 255;
+      const cScale = fullRange ? 1 : 224 / 255;
+      const yOff = fullRange ? 0 : 16;
+      const yMax = fullRange ? 255 : 235;
+      const cMin = fullRange ? 0 : 16;
+      const cMax = fullRange ? 255 : 240;
+
+      const yr = Math.round(kr * yScale * 65536);
+      const yg = Math.round(kg * yScale * 65536);
+      const yb = Math.round(kb * yScale * 65536);
+      // Force exact zero sum on chroma rows so neutral grays (R===G===B) map to exact U=128, V=128.
+      const ur = Math.round((-0.5 * kr / (1 - kb)) * cScale * 65536);
+      const ub = Math.round(0.5 * cScale * 65536);
+      const ug = -(ur + ub);
+      const vr = Math.round(0.5 * cScale * 65536);
+      const vb = Math.round((-0.5 * kb / (1 - kr)) * cScale * 65536);
+      const vg = -(vr + vb);
+
+      const yBaseOff = (yOff << 16) + 32768;
+      const uvBaseOff = (128 << 16) + 32768;
+      const uBase = ySize;
+      const vBase = ySize + uvSize;
+      const rOff = isBgr ? 2 : 0;
+      const bOff = isBgr ? 0 : 2;
+      const evenW = widthPx & ~1;
+      const evenH = heightPx & ~1;
+      const clamp = (val, lo, hi) => (val < lo ? lo : val > hi ? hi : val);
+
+      for (let y = 0; y < evenH; y += 2) {
+        let p0 = offset + y * stride;
+        let p1 = p0 + stride;
+        let yd0 = y * widthPx;
+        let yd1 = yd0 + widthPx;
+        let ui = uBase + (y >> 1) * cw;
+        let vi = vBase + (y >> 1) * cw;
+        for (let x = 0; x < evenW; x += 2) {
+          const r00 = src[p0 + rOff];
+          const g00 = src[p0 + 1];
+          const b00 = src[p0 + bOff];
+          const r01 = src[p0 + 4 + rOff];
+          const g01 = src[p0 + 5];
+          const b01 = src[p0 + 4 + bOff];
+          const r10 = src[p1 + rOff];
+          const g10 = src[p1 + 1];
+          const b10 = src[p1 + bOff];
+          const r11 = src[p1 + 4 + rOff];
+          const g11 = src[p1 + 5];
+          const b11 = src[p1 + 4 + bOff];
+          p0 += 8;
+          p1 += 8;
+          dst[yd0++] = clamp((yr * r00 + yg * g00 + yb * b00 + yBaseOff) >> 16, yOff, yMax);
+          dst[yd0++] = clamp((yr * r01 + yg * g01 + yb * b01 + yBaseOff) >> 16, yOff, yMax);
+          dst[yd1++] = clamp((yr * r10 + yg * g10 + yb * b10 + yBaseOff) >> 16, yOff, yMax);
+          dst[yd1++] = clamp((yr * r11 + yg * g11 + yb * b11 + yBaseOff) >> 16, yOff, yMax);
+          const ra = (r00 + r01 + r10 + r11 + 2) >> 2;
+          const ga = (g00 + g01 + g10 + g11 + 2) >> 2;
+          const ba = (b00 + b01 + b10 + b11 + 2) >> 2;
+          dst[ui++] = clamp((ur * ra + ug * ga + ub * ba + uvBaseOff) >> 16, cMin, cMax);
+          dst[vi++] = clamp((vr * ra + vg * ga + vb * ba + uvBaseOff) >> 16, cMin, cMax);
+        }
+        if (widthPx & 1) {
+          const r0 = src[p0 + rOff];
+          const g0 = src[p0 + 1];
+          const b0 = src[p0 + bOff];
+          const r1 = src[p1 + rOff];
+          const g1 = src[p1 + 1];
+          const b1 = src[p1 + bOff];
+          dst[yd0] = clamp((yr * r0 + yg * g0 + yb * b0 + yBaseOff) >> 16, yOff, yMax);
+          dst[yd1] = clamp((yr * r1 + yg * g1 + yb * b1 + yBaseOff) >> 16, yOff, yMax);
+          const ra = (r0 + r1 + 1) >> 1;
+          const ga = (g0 + g1 + 1) >> 1;
+          const ba = (b0 + b1 + 1) >> 1;
+          dst[ui] = clamp((ur * ra + ug * ga + ub * ba + uvBaseOff) >> 16, cMin, cMax);
+          dst[vi] = clamp((vr * ra + vg * ga + vb * ba + uvBaseOff) >> 16, cMin, cMax);
+        }
+      }
+      if (heightPx & 1) {
+        const y = heightPx - 1;
+        let p0 = offset + y * stride;
+        let yd0 = y * widthPx;
+        let ui = uBase + (y >> 1) * cw;
+        let vi = vBase + (y >> 1) * cw;
+        for (let x = 0; x < evenW; x += 2) {
+          const r0 = src[p0 + rOff];
+          const g0 = src[p0 + 1];
+          const b0 = src[p0 + bOff];
+          const r1 = src[p0 + 4 + rOff];
+          const g1 = src[p0 + 5];
+          const b1 = src[p0 + 4 + bOff];
+          p0 += 8;
+          dst[yd0++] = clamp((yr * r0 + yg * g0 + yb * b0 + yBaseOff) >> 16, yOff, yMax);
+          dst[yd0++] = clamp((yr * r1 + yg * g1 + yb * b1 + yBaseOff) >> 16, yOff, yMax);
+          const ra = (r0 + r1 + 1) >> 1;
+          const ga = (g0 + g1 + 1) >> 1;
+          const ba = (b0 + b1 + 1) >> 1;
+          dst[ui++] = clamp((ur * ra + ug * ga + ub * ba + uvBaseOff) >> 16, cMin, cMax);
+          dst[vi++] = clamp((vr * ra + vg * ga + vb * ba + uvBaseOff) >> 16, cMin, cMax);
+        }
+        if (widthPx & 1) {
+          const r0 = src[p0 + rOff];
+          const g0 = src[p0 + 1];
+          const b0 = src[p0 + bOff];
+          dst[yd0] = clamp((yr * r0 + yg * g0 + yb * b0 + yBaseOff) >> 16, yOff, yMax);
+          dst[ui] = clamp((ur * r0 + ug * g0 + ub * b0 + uvBaseOff) >> 16, cMin, cMax);
+          dst[vi] = clamp((vr * r0 + vg * g0 + vb * b0 + uvBaseOff) >> 16, cMin, cMax);
+        }
+      }
+      return {
+        buf: dst,
+        layout: [
+          { offset: 0, stride: widthPx },
+          { offset: uBase, stride: cw },
+          { offset: vBase, stride: cw },
+        ],
+      };
+    };
+
+    const buildMkvHeader = ({ codecId, pixelWidth, pixelHeight, codecPrivate, videoColorSpace }) => {
       const ebmlHeader = ebmlEl(
         [0x1a, 0x45, 0xdf, 0xa3],
         concatBytes(
@@ -1436,10 +1607,10 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
           strEl([0x57, 0x41], 'screen-kit'),
         ),
       );
-      const videoEl = ebmlEl(
-        [0xe0],
-        concatBytes(uintEl([0xb0], pixelWidth), uintEl([0xba], pixelHeight)),
-      );
+      const videoParts = [uintEl([0xb0], pixelWidth), uintEl([0xba], pixelHeight)];
+      const colourEl = buildColourEl(videoColorSpace);
+      if (colourEl) videoParts.push(colourEl);
+      const videoEl = ebmlEl([0xe0], concatBytes(...videoParts));
       const trackParts = [
         uintEl([0xd7], 1),
         uintEl([0x73, 0xc5], 1),
@@ -1516,19 +1687,36 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
     let chosenCodecId = null;
     let encodedWidth = width;
     let encodedHeight = height;
+    let streamColorSpace = null;
     let headerWritten = false;
     let muxedFrames = 0;
     let lastMuxedPtsUs = 0;
     let pipelineError = null;
     let aborted = false;
     let activeCopyPromise = null;
+    let pumpState = 'reading';
+    let readEpoch = 0;
     const dequeueWaiters = [];
+    const pumpIdleWaiters = [];
 
     const wakeDequeueWaiters = () => {
       while (dequeueWaiters.length > 0) {
         dequeueWaiters.shift()();
       }
     };
+
+    const wakePumpIdleWaiters = () => {
+      while (pumpIdleWaiters.length > 0) {
+        pumpIdleWaiters.shift()();
+      }
+    };
+
+    const waitForPumpIdle = () =>
+      pumpState !== 'processing'
+        ? Promise.resolve()
+        : new Promise((done) => {
+            pumpIdleWaiters.push(done);
+          });
 
     const waitForDequeue = (timeoutMs) =>
       new Promise((done) => {
@@ -1550,15 +1738,55 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
 
     const drainSpill = () => {
       if (!encoder || encoder.state !== 'configured' || pipelineError || aborted) return;
-      while (spill.length > 0 && encoder.encodeQueueSize < MAX_IN_FLIGHT_ENCODE) {
-        const item = spill.shift();
-        spillBytes -= item.buf.byteLength;
-        const vf = new g.VideoFrame(item.buf, item.init);
-        try {
-          encoder.encode(vf, { keyFrame: item.index % KEYFRAME_INTERVAL === 0 });
-        } finally {
-          vf.close();
+      try {
+        while (spill.length > 0 && encoder.encodeQueueSize < MAX_IN_FLIGHT_ENCODE) {
+          const item = spill.shift();
+          spillBytes -= item.buf.byteLength;
+          let vfBuf = item.buf;
+          let vfInit = item.init;
+          if (isRgbFormat(item.init.format)) {
+            const targetCs = streamColorSpace || {
+              primaries: colorSpace === 'p3' ? 'smpte432' : 'bt709',
+              transfer: 'iec61966-2-1',
+              matrix: 'bt709',
+              fullRange: false,
+            };
+            const srcStride = item.init.layout?.[0]?.stride ?? item.init.codedWidth * 4;
+            const srcOffset = item.init.layout?.[0]?.offset ?? 0;
+            const isBgr = item.init.format === 'BGRA' || item.init.format === 'BGRX';
+            const converted = rgbToI420(
+              item.buf,
+              item.init.codedWidth,
+              item.init.codedHeight,
+              srcStride,
+              srcOffset,
+              isBgr,
+              targetCs.matrix,
+              targetCs.fullRange,
+            );
+            vfBuf = converted.buf;
+            vfInit = {
+              format: 'I420',
+              codedWidth: item.init.codedWidth,
+              codedHeight: item.init.codedHeight,
+              displayWidth: item.init.displayWidth,
+              displayHeight: item.init.displayHeight,
+              timestamp: item.init.timestamp,
+              layout: converted.layout,
+              colorSpace: { ...targetCs },
+            };
+          }
+          const vf = new g.VideoFrame(vfBuf, vfInit);
+          try {
+            encoder.encode(vf, { keyFrame: item.index % KEYFRAME_INTERVAL === 0 });
+          } finally {
+            vf.close();
+          }
         }
+      } catch (err) {
+        if (!pipelineError) pipelineError = err instanceof Error ? err : Error(String(err));
+        abortResources();
+        rejectFirstFrame(pipelineError);
       }
     };
 
@@ -1591,6 +1819,7 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
       spill.length = 0;
       spillBytes = 0;
       wakeDequeueWaiters();
+      wakePumpIdleWaiters();
       try { reader.cancel().catch(() => {}); } catch {}
       if (encoder && encoder.state !== 'closed') {
         try { encoder.close(); } catch {}
@@ -1656,14 +1885,55 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
                 ? new Uint8Array(desc)
                 : new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength);
             }
+            const metaCs = metadata?.decoderConfig?.colorSpace;
+            const resolvedColorSpace = {
+              primaries: metaCs?.primaries || streamColorSpace?.primaries || (colorSpace === 'p3' ? 'smpte432' : 'bt709'),
+              transfer: metaCs?.transfer || streamColorSpace?.transfer || 'iec61966-2-1',
+              matrix:
+                (metaCs?.matrix && metaCs.matrix !== 'rgb' ? metaCs.matrix : null) ||
+                streamColorSpace?.matrix ||
+                'bt709',
+              fullRange:
+                typeof metaCs?.fullRange === 'boolean'
+                  ? metaCs.fullRange
+                  : typeof streamColorSpace?.fullRange === 'boolean'
+                    ? streamColorSpace.fullRange
+                    : false,
+            };
+            streamColorSpace = resolvedColorSpace;
             pushMuxBytes(
               buildMkvHeader({
                 codecId: chosenCodecId,
                 pixelWidth: metadata?.decoderConfig?.codedWidth || encodedWidth,
                 pixelHeight: metadata?.decoderConfig?.codedHeight || encodedHeight,
                 codecPrivate,
+                videoColorSpace: resolvedColorSpace,
               }),
             );
+          }
+          // Chromium's VpxVideoEncoder leaves VP9 profile-0 keyframe color_space = 0 (CS_UNKNOWN),
+          // which causes FFmpeg's VP9 decoder to overwrite Matroska Colour MatrixCoefficients with
+          // unspecified and fall back to BT.601. Patch the 3 uncompressed color_space bits (never
+          // CS_RGB=7, so bit layout is unchanged) when Chromium left them at CS_UNKNOWN.
+          if (
+            chosenCodecId === 'V_VP9' &&
+            chunk.type === 'key' &&
+            payload.length >= 5 &&
+            (payload[0] & 0xfc) === 0x80 &&
+            payload[1] === 0x49 &&
+            payload[2] === 0x83 &&
+            payload[3] === 0x42 &&
+            ((payload[4] >> 5) & 0x07) === 0
+          ) {
+            const vp9Cs =
+              streamColorSpace?.matrix === 'bt2020-ncl'
+                ? 5
+                : streamColorSpace?.matrix === 'smpte170m'
+                  ? 3
+                  : streamColorSpace?.matrix === 'bt470bg'
+                    ? 1
+                    : 2; // CS_BT_709
+            payload[4] = (payload[4] & 0x1f) | (vp9Cs << 5);
           }
           const rawChunkTs = Number.isFinite(chunk.timestamp) ? Math.round(chunk.timestamp) : 0;
           const ptsUs = muxedFrames === 0 ? 0 : Math.max(lastMuxedPtsUs + 1, Math.max(0, rawChunkTs));
@@ -1685,11 +1955,35 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
     let baseUs = 0;
     let prevPtsUs = 0;
 
+    const resolveInitialColorSpace = (frame) => {
+      const cs = frame?.colorSpace;
+      const rawMatrix = cs?.matrix;
+      if (chosenCodecId === 'V_VP8' && (isRgbFormat(frame?.format) || !frame?.format)) {
+        // RFC 6386 VP8 bitstreams are always decoded by FFmpeg as TV-range BT.601 (`bt470bg`, `tv`).
+        return {
+          primaries: cs?.primaries || (colorSpace === 'p3' ? 'smpte432' : 'bt709'),
+          transfer: cs?.transfer || 'iec61966-2-1',
+          matrix: 'bt470bg',
+          fullRange: false,
+        };
+      }
+      return {
+        primaries: cs?.primaries || (colorSpace === 'p3' ? 'smpte432' : 'bt709'),
+        transfer: cs?.transfer || 'iec61966-2-1',
+        matrix: rawMatrix && rawMatrix !== 'rgb' ? rawMatrix : 'bt709',
+        fullRange: typeof cs?.fullRange === 'boolean' ? cs.fullRange : isRgbFormat(frame?.format),
+      };
+    };
+
     const pump = (async () => {
       try {
         while (!aborted && !pipelineError) {
+          pumpState = 'reading';
+          readEpoch += 1;
+          wakePumpIdleWaiters();
           const { value: frame, done } = await reader.read();
           if (done || !frame) break;
+          pumpState = 'processing';
           let frameClosed = false;
           const closeFrame = () => {
             if (!frameClosed) {
@@ -1708,6 +2002,9 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
                 closeFrame();
                 break;
               }
+              if (!streamColorSpace) {
+                streamColorSpace = resolveInitialColorSpace(frame);
+              }
             }
             const rawTs = Number.isFinite(frame.timestamp) ? Math.round(frame.timestamp) : 0;
             if (frameIndex === 0) {
@@ -1720,7 +2017,19 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
               notifyStart();
             }
 
-            if (spill.length === 0 && encoder.encodeQueueSize < MAX_IN_FLIGHT_ENCODE) {
+            const directFormatMismatch =
+              isRgbFormat(frame.format) &&
+              streamColorSpace &&
+              (chosenCodecId === 'V_VP8' ||
+                (idx > 0 &&
+                  (streamColorSpace.fullRange === false ||
+                    (frame.colorSpace &&
+                      typeof frame.colorSpace.fullRange === 'boolean' &&
+                      frame.colorSpace.fullRange !== streamColorSpace.fullRange) ||
+                    (frame.colorSpace?.primaries && frame.colorSpace.primaries !== streamColorSpace.primaries) ||
+                    (frame.colorSpace?.transfer && frame.colorSpace.transfer !== streamColorSpace.transfer))));
+
+            if (!directFormatMismatch && spill.length === 0 && encoder.encodeQueueSize < MAX_IN_FLIGHT_ENCODE) {
               const vf = new g.VideoFrame(frame, { timestamp: ptsUs });
               closeFrame();
               try {
@@ -1761,10 +2070,10 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
                     }
                   : undefined
                 : {
-                    primaries: colorSpace === 'p3' ? 'smpte432' : 'bt709',
-                    transfer: 'iec61966-2-1',
+                    primaries: streamColorSpace?.primaries || (colorSpace === 'p3' ? 'smpte432' : 'bt709'),
+                    transfer: streamColorSpace?.transfer || 'iec61966-2-1',
                     matrix: 'rgb',
-                    fullRange: true,
+                    fullRange: typeof streamColorSpace?.fullRange === 'boolean' ? streamColorSpace.fullRange : false,
                   };
 
               const buf = new Uint8Array(neededBytes);
@@ -1805,6 +2114,9 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
           abortResources();
           rejectFirstFrame(pipelineError);
         }
+      } finally {
+        pumpState = 'done';
+        wakePumpIdleWaiters();
       }
     })();
 
@@ -1819,9 +2131,12 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
       readStats,
       drainSpill,
       waitForDequeue,
+      waitForPumpIdle,
       flushPendingChunks,
       abortResources,
       getActiveCopy: () => activeCopyPromise,
+      getPumpState: () => pumpState,
+      getReadEpoch: () => readEpoch,
       getEncoder: () => encoder,
       getError: () => pipelineError,
       clearSpill: () => {
@@ -1874,25 +2189,19 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
     recorder,
     chunks,
     mimeType,
+    statsAtStart: null,
     readStats,
   };
   await new Promise((resolveStart, rejectStart) => {
-    recorder.addEventListener(
-      'start',
-      () => {
-        const stats = readStats();
-        if (stats) {
-          window.__screenKitTabCapture.statsAtStart = stats;
-        }
-        resolveStart();
-      },
-      { once: true },
-    );
+    recorder.addEventListener('start', () => resolveStart(), { once: true });
     recorder.addEventListener(
       'error',
       (err) => rejectStart(err?.error ?? Error('MediaRecorder failed to start')),
       { once: true },
     );
+    // Snapshot track.stats synchronously before recorder.start() so Frame 0 delivered before
+    // the asynchronous 'start' event is still counted (matching the WebCodecs path).
+    window.__screenKitTabCapture.statsAtStart = readStats();
     recorder.start(250);
     window.__screenKitTabCaptureStart(mimeType);
   });
@@ -1930,18 +2239,30 @@ async function stopTabCaptureInPage() {
   if (state.mode === 'webcodecs') {
     let frameStats = null;
     let readerReleased = false;
+    let stopError = null;
     try {
-      // (a) Let any active single-frame copyTo finish (<= 50 ms) so pump is parked on reader.read()
-      // with an empty processor.readable before track.stop() freezes track.stats.
-      const copyDeadline = Date.now() + 50;
-      while (state.getActiveCopy() && Date.now() < copyDeadline) {
-        const remaining = Math.max(1, copyDeadline - Date.now());
-        await Promise.race([
-          state.getActiveCopy().catch(() => {}),
-          new Promise((done) => setTimeout(done, remaining)),
-        ]);
-        await Promise.resolve();
-        await Promise.resolve();
+      // (a) Await any in-flight initEncoder / waitForDequeue / copyTo AND drain already-queued
+      // frames in processor.readable until pump is parked on an empty reader.read() before
+      // track.stop() freezes track.stats and purges Chromium's FrameQueue (#28/#30).
+      const drainDeadline = Date.now() + 2000;
+      while (Date.now() < drainDeadline && !state.getError()) {
+        const pState = state.getPumpState?.();
+        if (pState === 'done') break;
+        if (pState === 'processing') {
+          state.drainSpill();
+          const remaining = Math.max(1, drainDeadline - Date.now());
+          await Promise.race([
+            state.waitForPumpIdle(),
+            new Promise((done) => setTimeout(done, remaining)),
+          ]);
+          continue;
+        }
+        const epochBefore = state.getReadEpoch?.() ?? 0;
+        await new Promise((done) => setTimeout(done, 4));
+        if (state.getPumpState?.() === 'done') break;
+        if (state.getPumpState?.() === 'reading' && (state.getReadEpoch?.() ?? 0) === epochBefore) {
+          break;
+        }
       }
 
       // (b) Stop tracks (freezes track.stats and closes processor.readable), await pump, release reader lock.
@@ -1983,6 +2304,11 @@ async function stopTabCaptureInPage() {
 
       // (e) Flush remaining muxed Matroska chunks.
       await state.flushPendingChunks();
+    } catch (err) {
+      stopError = err;
+      if (!frameStats) {
+        try { frameStats = computeFrameStats(readStats()); } catch {}
+      }
     } finally {
       state.clearSpill();
       const enc = state.getEncoder();
@@ -1996,7 +2322,7 @@ async function stopTabCaptureInPage() {
         try { track.stop(); } catch {}
       }
     }
-    const err = state.getError();
+    const err = state.getError() || stopError;
     return err ? { frameStats, error: err.message || String(err) } : { frameStats };
   }
 
@@ -2230,8 +2556,15 @@ export async function createBrowserTakeCapture({
       let stopResult = null;
       try {
         stopResult = await pageRef.evaluate(stopTabCaptureInPage);
-      } catch {
-        // Ignore teardown errors if page/context already closed.
+      } catch (err) {
+        if (checkErrors) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw Error(
+            msg.startsWith('Tab capture encoder failed') ? msg : `Tab capture encoder failed: ${msg}`,
+            { cause: err },
+          );
+        }
+        // Ignore teardown errors when called from error-path cleanup (checkErrors: false).
         return;
       }
       if (stopResult && typeof stopResult === 'object' && 'frameStats' in stopResult) {

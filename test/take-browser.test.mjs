@@ -1778,7 +1778,7 @@ test('tab-capture WebCodecs pipeline handles fast producer / slow encoder with s
             this.visibleRect = init.visibleRect ?? { x: 0, y: 0, width: init.codedWidth, height: init.codedHeight };
             this.colorSpace = init.colorSpace ?? null;
             this.timestamp = init.timestamp ?? 0;
-            if (init.format === 'RGBA') {
+            if (init.format === 'I420') {
               seenSpillColorSpaces.push(init.colorSpace);
             }
           } else {
@@ -2072,19 +2072,19 @@ test('tab-capture WebCodecs pipeline handles fast producer / slow encoder with s
   assert.equal(configuredEncoder.width, 32);
   assert.equal(configuredEncoder.height, 32);
 
-  // 2. Two-tier backpressure engaged spill queue (including GPU format === null RGBA P3 fallback) while capping Viz frames <= 4
+  // 2. Two-tier backpressure engaged spill queue (converting GPU format === null RGBA copies to uniform I420 matching Frame 0) while capping Viz frames <= 4
   assert.ok(copyToCount >= 14, `expected spill copyTo to handle backpressure, got ${copyToCount}`);
   assert.equal(rgbaCopyCount, 14, 'all 14 GPU format===null frames must copy as RGBA');
   assert.ok(maxEncodeQueueSize <= 3, `expected encoder in-flight queue <= 3, got ${maxEncodeQueueSize}`);
   assert.ok(maxLiveCapturerFrames <= 4, `expected <= 4 live Viz capturer frames, got ${maxLiveCapturerFrames}`);
   assert.equal(liveCapturerFrames, 0, 'all Viz capturer frames must be closed after teardown');
   assert.equal(encodedTimestampsUs.length, TOTAL_FRAMES);
-  assert.equal(seenSpillColorSpaces.length, 14);
-  assert.deepEqual({ ...seenSpillColorSpaces[0] }, {
-    primaries: 'smpte432',
-    transfer: 'iec61966-2-1',
-    matrix: 'rgb',
-    fullRange: true,
+  assert.ok(seenSpillColorSpaces.length >= 14, `expected >= 14 spilled I420 frames, got ${seenSpillColorSpaces.length}`);
+  assert.deepEqual({ ...seenSpillColorSpaces.at(-1) }, {
+    primaries: 'bt709',
+    transfer: 'bt709',
+    matrix: 'bt709',
+    fullRange: false,
   });
 
   // 3. Zero drops: every delivered frame was encoded and probed from real Matroska packets
@@ -2534,4 +2534,737 @@ test('tab-capture WebCodecs falls back to VP9 for odd dimensions and cleans up e
   assert.equal(abortedEncoderClosed, true);
   assert.equal(abortedTrackStopped, true);
   assert.equal(abortedReaderCancelled, true);
+});
+
+test('tab-capture WebCodecs Matroska Colour and uniform spill color space keep AVC, VP9 P3, and VP8 pixels accurate in live Chromium (#30)', async (t) => {
+  const { chromium } = await import('playwright-core');
+  const { existsSync } = await import('node:fs');
+  const execPath = chromium.executablePath();
+  if (!execPath || !existsSync(execPath)) {
+    t.skip('Chromium binary not installed');
+    return;
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'sk-tabcap-live-color-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close().catch(() => {}));
+
+  const runLiveScenario = async ({ scenarioName, colorSpace = 'srgb', setupPage }) => {
+    const context = await browser.newContext({ viewport: { width: 64, height: 64 }, deviceScaleFactor: 1 });
+    try {
+      const page = await context.newPage();
+      await page.route('https://localhost/**', (route) =>
+        route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>live-color</title>' }),
+      );
+      await page.goto('https://localhost/live-color');
+      await page.evaluate(setupPage);
+
+      let savedMkv = null;
+      const wrappedPlaywright = {
+        chromium: {
+          async launch() {
+            return {
+              async newContext() {
+                return {
+                  async newPage() {
+                    return {
+                      goto: async () => {},
+                      exposeFunction: (name, fn) => page.exposeFunction(name, fn),
+                      evaluate: (fn, arg) => {
+                        if (arg && typeof arg === 'object' && 'sel' in arg && 'limit' in arg) return true;
+                        return page.evaluate(fn, arg);
+                      },
+                      mouse: { async move() {}, async down() {}, async up() {}, async wheel() {} },
+                      keyboard: { async press() {}, async down() {}, async up() {}, async type() {} },
+                    };
+                  },
+                  async newCDPSession() {
+                    return { on() {}, off() {}, async send() { return {}; }, async detach() {} };
+                  },
+                  async close() {},
+                };
+              },
+              async close() {},
+            };
+          },
+        },
+      };
+
+      await captureBrowserTake({
+        out: join(dir, scenarioName),
+        captureMode: 'quality',
+        playwright: wrappedPlaywright,
+        focusController: { async captureFrontmost() { return null; }, async restoreFrontmost() { return false; } },
+        transcodeStream: async ({ inputFile, outputFile }) => {
+          savedMkv = join(dir, `${scenarioName}.mkv`);
+          await writeFile(savedMkv, await readFile(inputFile));
+          await writeFile(outputFile, Buffer.from('mock-mp4'));
+          return { width: 64, height: 64, fps: 60, duration: 0.1, frames: 2, codec: 'h264', audio: false, truncated: false };
+        },
+        recipe: {
+          url: 'https://localhost/live-color',
+          viewport: [64, 64],
+          deviceScaleFactor: 1,
+          colorSpace,
+          duration: 0.08,
+          steps: [{ type: 'pause', duration: 0.04 }],
+        },
+      });
+      return savedMkv;
+    } finally {
+      await context.close();
+    }
+  };
+
+  // F1: Live Chromium avc1.420034 mixing TV-range I420 #121212 Frame 0 with spilled GPU/RGBA #121212 frames.
+  const avcMkv = await runLiveScenario({
+    scenarioName: 'f1-avc-mixed',
+    colorSpace: 'srgb',
+    setupPage: () => {
+      const w = 64;
+      const h = 64;
+      const NativeVideoEncoder = window.VideoEncoder;
+      const NativeVideoFrame = window.VideoFrame;
+
+      // Wrap encode() to report encodeQueueSize === 3 briefly after Frame 0 so Frame 1 & Frame 2 take the spill path.
+      let encodeCalls = 0;
+      let forceBusyReads = 2;
+      window.VideoEncoder = class ForceSpillVideoEncoder extends NativeVideoEncoder {
+        get encodeQueueSize() {
+          if (encodeCalls >= 1 && forceBusyReads > 0) {
+            forceBusyReads -= 1;
+            return 3;
+          }
+          return super.encodeQueueSize;
+        }
+        encode(vf, opts) {
+          encodeCalls += 1;
+          return super.encode(vf, opts);
+        }
+      };
+
+      const makeI420 = (ts) => {
+        const buf = new Uint8Array(w * h * 1.5);
+        buf.fill(31, 0, w * h); // TV-range Y for #121212 (16 + 18 * 219/255 = 31.46)
+        buf.fill(128, w * h);
+        return new NativeVideoFrame(buf, {
+          format: 'I420',
+          codedWidth: w,
+          codedHeight: h,
+          timestamp: ts,
+          colorSpace: { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false },
+        });
+      };
+      const makeRgbaBuf = () => {
+        const buf = new Uint8Array(w * h * 4);
+        for (let i = 0; i < w * h; i += 1) {
+          buf[i * 4] = 18;
+          buf[i * 4 + 1] = 18;
+          buf[i * 4 + 2] = 18;
+          buf[i * 4 + 3] = 255;
+        }
+        return buf;
+      };
+      const makeGpuNullFrame = (ts) => {
+        const inner = new NativeVideoFrame(makeRgbaBuf(), {
+          format: 'RGBA',
+          codedWidth: w,
+          codedHeight: h,
+          timestamp: ts,
+          colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true },
+        });
+        return {
+          format: null,
+          codedWidth: w,
+          codedHeight: h,
+          displayWidth: w,
+          displayHeight: h,
+          visibleRect: { x: 0, y: 0, width: w, height: h },
+          colorSpace: null,
+          timestamp: ts,
+          allocationSize: (opts) => inner.allocationSize(opts),
+          copyTo: (dest, opts) => inner.copyTo(dest, opts),
+          close: () => inner.close(),
+        };
+      };
+      const makeRgbaFrame = (ts) =>
+        new NativeVideoFrame(makeRgbaBuf(), {
+          format: 'RGBA',
+          codedWidth: w,
+          codedHeight: h,
+          timestamp: ts,
+          colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true },
+        });
+
+      let controllerRef = null;
+      const stats = { totalFrames: 0, discardedFrames: 0, deliveredFrames: 0 };
+      const track = {
+        stats,
+        stop() { try { controllerRef?.close(); } catch {} },
+      };
+      window.MediaStreamTrackProcessor = class MockProcessor {
+        constructor() {
+          this.readable = new ReadableStream({
+            start(controller) {
+              controllerRef = controller;
+              const frames = [makeI420(0), makeGpuNullFrame(16_667), makeRgbaFrame(33_333)];
+              for (const f of frames) {
+                stats.totalFrames += 1;
+                stats.deliveredFrames += 1;
+                controller.enqueue(f);
+              }
+            },
+          });
+        }
+      };
+      navigator.mediaDevices.getDisplayMedia = async () => ({
+        getVideoTracks: () => [track],
+        getTracks: () => [track],
+      });
+    },
+  });
+
+  const avcProbe = await probeVideo(avcMkv);
+  assert.equal(avcProbe.codec, 'h264');
+  assert.equal(avcProbe.frames, 3);
+  assert.equal(avcProbe.colorRange, 'tv');
+  assert.equal(avcProbe.colorSpace, 'bt709');
+  execFileSync('ffmpeg', ['-y', '-v', 'error', '-i', avcMkv, '-fps_mode', 'passthrough', '-c:v', 'png', join(dir, 'avc-%d.png')]);
+  for (let i = 1; i <= 3; i += 1) {
+    const px = await sharp(join(dir, `avc-${i}.png`)).raw().toBuffer();
+    const [r, g, b] = [px[0], px[1], px[2]];
+    assert.ok(
+      Math.abs(r - 18) <= 1 && Math.abs(g - 18) <= 1 && Math.abs(b - 18) <= 1,
+      `F1 frame ${i} expected RGB within +-1 of [18,18,18], got [${r},${g},${b}]`,
+    );
+  }
+
+  // F2a: Live Chromium V_VP9 Display P3 red [255, 0, 0] must write Matroska Colour (0x55B0) so ffmpeg does not decode as BT.601 [232,0,2].
+  const vp9Mkv = await runLiveScenario({
+    scenarioName: 'f2-vp9-p3',
+    colorSpace: 'p3',
+    setupPage: () => {
+      const w = 64;
+      const h = 64;
+      const origSupported = VideoEncoder.isConfigSupported.bind(VideoEncoder);
+      VideoEncoder.isConfigSupported = async (cfg) => {
+        if (!String(cfg.codec).startsWith('vp09')) return { supported: false, config: cfg };
+        return origSupported(cfg);
+      };
+      const rgbaRed = new Uint8Array(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) {
+        rgbaRed[i * 4] = 255;
+        rgbaRed[i * 4 + 1] = 0;
+        rgbaRed[i * 4 + 2] = 0;
+        rgbaRed[i * 4 + 3] = 255;
+      }
+      let controllerRef = null;
+      const stats = { totalFrames: 0, discardedFrames: 0, deliveredFrames: 0 };
+      const track = { stats, stop() { try { controllerRef?.close(); } catch {} } };
+      window.MediaStreamTrackProcessor = class MockProcessor {
+        constructor() {
+          this.readable = new ReadableStream({
+            start(controller) {
+              controllerRef = controller;
+              stats.totalFrames += 1;
+              stats.deliveredFrames += 1;
+              controller.enqueue(new VideoFrame(rgbaRed, {
+                format: 'RGBA',
+                codedWidth: w,
+                codedHeight: h,
+                timestamp: 0,
+                colorSpace: { primaries: 'smpte432', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true },
+              }));
+            },
+          });
+        }
+      };
+      navigator.mediaDevices.getDisplayMedia = async () => ({
+        getVideoTracks: () => [track],
+        getTracks: () => [track],
+      });
+    },
+  });
+
+  const vp9Probe = await probeVideo(vp9Mkv);
+  assert.equal(vp9Probe.codec, 'vp9');
+  assert.equal(vp9Probe.colorPrimaries, 'smpte432');
+  assert.equal(vp9Probe.colorTransfer, 'iec61966-2-1');
+  assert.equal(vp9Probe.colorSpace, 'bt709');
+  assert.ok(vp9Probe.colorRange === 'pc' || vp9Probe.colorRange === 'tv', `expected explicit range, got ${vp9Probe.colorRange}`);
+  execFileSync('ffmpeg', ['-y', '-v', 'error', '-i', vp9Mkv, '-frames:v', '1', '-c:v', 'png', join(dir, 'vp9-1.png')]);
+  const vp9Px = await sharp(join(dir, 'vp9-1.png')).raw().toBuffer();
+  assert.ok(
+    Math.abs(vp9Px[0] - 255) <= 3 && Math.abs(vp9Px[1] - 0) <= 3 && Math.abs(vp9Px[2] - 0) <= 3,
+    `F2a VP9 P3 red expected within +-3 of [255,0,0], got [${vp9Px[0]},${vp9Px[1]},${vp9Px[2]}]`,
+  );
+
+  // F2b: Live Chromium V_VP8 #121212 must write Matroska Colour (0x55B0) so full-range VP8 does not crush to [2,2,2].
+  const vp8Mkv = await runLiveScenario({
+    scenarioName: 'f2-vp8-dark',
+    colorSpace: 'srgb',
+    setupPage: () => {
+      const w = 64;
+      const h = 64;
+      const origSupported = VideoEncoder.isConfigSupported.bind(VideoEncoder);
+      VideoEncoder.isConfigSupported = async (cfg) => {
+        if (cfg.codec !== 'vp8') return { supported: false, config: cfg };
+        return origSupported(cfg);
+      };
+      const rgba18 = new Uint8Array(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) {
+        rgba18[i * 4] = 18;
+        rgba18[i * 4 + 1] = 18;
+        rgba18[i * 4 + 2] = 18;
+        rgba18[i * 4 + 3] = 255;
+      }
+      let controllerRef = null;
+      const stats = { totalFrames: 0, discardedFrames: 0, deliveredFrames: 0 };
+      const track = { stats, stop() { try { controllerRef?.close(); } catch {} } };
+      window.MediaStreamTrackProcessor = class MockProcessor {
+        constructor() {
+          this.readable = new ReadableStream({
+            start(controller) {
+              controllerRef = controller;
+              stats.totalFrames += 1;
+              stats.deliveredFrames += 1;
+              controller.enqueue(new VideoFrame(rgba18, {
+                format: 'RGBA',
+                codedWidth: w,
+                codedHeight: h,
+                timestamp: 0,
+                colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true },
+              }));
+            },
+          });
+        }
+      };
+      navigator.mediaDevices.getDisplayMedia = async () => ({
+        getVideoTracks: () => [track],
+        getTracks: () => [track],
+      });
+    },
+  });
+
+  const vp8Probe = await probeVideo(vp8Mkv);
+  assert.equal(vp8Probe.codec, 'vp8');
+  assert.equal(vp8Probe.colorPrimaries, 'bt709');
+  assert.equal(vp8Probe.colorTransfer, 'iec61966-2-1');
+  assert.equal(vp8Probe.colorSpace, 'bt470bg');
+  assert.equal(vp8Probe.colorRange, 'tv');
+  execFileSync('ffmpeg', ['-y', '-v', 'error', '-i', vp8Mkv, '-frames:v', '1', '-c:v', 'png', join(dir, 'vp8-1.png')]);
+  const vp8Px = await sharp(join(dir, 'vp8-1.png')).raw().toBuffer();
+  assert.ok(
+    Math.abs(vp8Px[0] - 18) <= 3 && Math.abs(vp8Px[1] - 18) <= 3 && Math.abs(vp8Px[2] - 18) <= 3,
+    `F2b VP8 #121212 expected within +-3 of [18,18,18], got [${vp8Px[0]},${vp8Px[1]},${vp8Px[2]}]`,
+  );
+});
+
+test('tab-capture WebCodecs drains queued processor frames with slow copyTo before track.stop so deliveredFrames equals encodedFrames (#28/#30)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'sk-tabcap-f3-drain-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const stats = { totalFrames: 0, discardedFrames: 0, deliveredFrames: 0 };
+  const frameQueue = [];
+  let streamController = null;
+  let trackStopped = false;
+  let encodedCount = 0;
+
+  const { playwright: mockPlaywright } = createTabCaptureVmPlaywright({
+    setupSandbox(sb) {
+      class SlowCopyFrame {
+        constructor(src, init = {}) {
+          this.format = src.format ?? init.format ?? 'I420';
+          this.codedWidth = 32;
+          this.codedHeight = 32;
+          this.displayWidth = 32;
+          this.displayHeight = 32;
+          this.visibleRect = { x: 0, y: 0, width: 32, height: 32 };
+          this.colorSpace = { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false };
+          this.timestamp = init.timestamp ?? src.timestamp ?? 0;
+        }
+        allocationSize() { return 32 * 32 * 1.5; }
+        async copyTo() {
+          await new Promise((r) => setTimeout(r, 15));
+          return [
+            { offset: 0, stride: 32 },
+            { offset: 32 * 32, stride: 16 },
+            { offset: 32 * 32 + 16 * 16, stride: 16 },
+          ];
+        }
+        close() {}
+      }
+
+      class BusyThenDrainEncoder {
+        constructor({ output }) {
+          this._output = output;
+          this.state = 'unconfigured';
+          this.encodeQueueSize = 0;
+          this.ondequeue = null;
+          this._first = true;
+          this._queued = [];
+        }
+        static async isConfigSupported(cfg) {
+          await new Promise((r) => setTimeout(r, 15));
+          return { supported: cfg.codec === 'avc1.420034', config: cfg };
+        }
+        configure() { this.state = 'configured'; }
+        encode(vf) {
+          this.encodeQueueSize += 1;
+          this._queued.push(vf.timestamp);
+          setTimeout(() => {
+            if (this.state === 'closed') return;
+            const ts = this._queued.shift();
+            if (ts === undefined) return;
+            this.encodeQueueSize = Math.max(0, this.encodeQueueSize - 1);
+            encodedCount += 1;
+            const payload = new Uint8Array(SAMPLE_H264_IDR);
+            const isFirst = this._first;
+            this._first = false;
+            this._output(
+              {
+                type: 'key',
+                timestamp: ts,
+                byteLength: payload.byteLength,
+                copyTo(dest) { new Uint8Array(dest.buffer, dest.byteOffset, dest.byteLength).set(payload); },
+              },
+              isFirst ? { decoderConfig: { codec: 'avc1.420034', codedWidth: 32, codedHeight: 32, description: new Uint8Array(SAMPLE_H264_AVCC) } } : undefined,
+            );
+            this.ondequeue?.();
+          }, 55);
+        }
+        async flush() {
+          while (this._queued.length > 0 && this.state !== 'closed') {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+        }
+        close() { this.state = 'closed'; }
+      }
+
+      class FrameQueueProcessor {
+        constructor() {
+          const enqueueBatch = (count, baseTs) => {
+            for (let i = 0; i < count; i += 1) {
+              stats.totalFrames += 1;
+              stats.deliveredFrames += 1;
+              frameQueue.push(new SlowCopyFrame({ timestamp: baseTs + i * 16_000 }));
+            }
+          };
+          // Frame 0 arrives immediately so start completes.
+          enqueueBatch(1, 0);
+          // Right before stopTabCaptureInPage begins (~75ms), 3 direct frames + 6 spill frames (6 * 15ms = 90ms copyTo)
+          // are queued in Chromium's FrameQueue. Unpatched stopTabCaptureInPage's 50ms cap calls track.stop() early
+          // and purges unread frames from frameQueue.
+          setTimeout(() => {
+            if (trackStopped) return;
+            enqueueBatch(9, 16_000);
+            if (pendingPullResolve) {
+              const fn = pendingPullResolve;
+              pendingPullResolve = null;
+              fn();
+            }
+          }, 75);
+
+          let pendingPullResolve = null;
+          this.readable = new ReadableStream({
+            start(controller) {
+              streamController = controller;
+            },
+            async pull(controller) {
+              if (frameQueue.length === 0) {
+                if (trackStopped) {
+                  try { controller.close(); } catch {}
+                  return;
+                }
+                await new Promise((r) => { pendingPullResolve = r; });
+              }
+              if (frameQueue.length > 0) {
+                controller.enqueue(frameQueue.shift());
+              } else if (trackStopped) {
+                try { controller.close(); } catch {}
+              }
+            },
+          }, { highWaterMark: 0 });
+          this._wakePull = () => {
+            if (pendingPullResolve) {
+              const fn = pendingPullResolve;
+              pendingPullResolve = null;
+              fn();
+            }
+          };
+        }
+      }
+
+      let procRef = null;
+      const origProc = FrameQueueProcessor;
+      sb.MediaStreamTrackProcessor = class extends origProc {
+        constructor(args) {
+          super(args);
+          procRef = this;
+        }
+      };
+
+      const track = {
+        stats,
+        stop() {
+          trackStopped = true;
+          // Simulate Chromium MediaStreamTrackProcessor C++ FrameQueue purge on track.stop()!
+          frameQueue.length = 0;
+          procRef?._wakePull();
+          try { streamController?.close(); } catch {}
+        },
+      };
+      sb.VideoFrame = SlowCopyFrame;
+      sb.VideoEncoder = BusyThenDrainEncoder;
+      sb.navigator = {
+        mediaDevices: {
+          async getDisplayMedia() {
+            return { getVideoTracks: () => [track], getTracks: () => [track] };
+          },
+        },
+      };
+    },
+  });
+
+  const result = await captureBrowserTake({
+    out: join(dir, 'f3-take'),
+    captureMode: 'quality',
+    playwright: mockPlaywright,
+    focusController: { async captureFrontmost() { return null; }, async restoreFrontmost() { return false; } },
+    transcodeStream: async ({ outputFile }) => {
+      await writeFile(outputFile, Buffer.from('mp4'));
+      return { width: 32, height: 32, fps: 60, duration: 0.2, frames: encodedCount, codec: 'h264', audio: false, truncated: false };
+    },
+    recipe: { url: 'http://127.0.0.1:6021/', viewport: [16, 16], duration: 0.04, steps: [{ type: 'pause', duration: 0.01 }] },
+  });
+
+  assert.equal(result.rawCapture.deliveredFrames, 10);
+  assert.equal(result.rawCapture.encodedFrames, 10);
+  assert.equal(result.rawCapture.droppedFrames, 0);
+});
+
+test('tab-capture WebCodecs propagates encoder flush rejections instead of silently succeeding with null frameStats (#30)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'sk-tabcap-f4-flush-err-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  let streamController = null;
+  const stats = { totalFrames: 0, discardedFrames: 0, deliveredFrames: 0 };
+
+  const { playwright: mockPlaywright } = createTabCaptureVmPlaywright({
+    setupSandbox(sb) {
+      class SimpleFrame {
+        constructor(src, init = {}) {
+          this.format = 'I420';
+          this.codedWidth = 32;
+          this.codedHeight = 32;
+          this.displayWidth = 32;
+          this.displayHeight = 32;
+          this.visibleRect = { x: 0, y: 0, width: 32, height: 32 };
+          this.colorSpace = { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false };
+          this.timestamp = init.timestamp ?? src.timestamp ?? 0;
+        }
+        allocationSize() { return 32 * 32 * 1.5; }
+        async copyTo() { return [{ offset: 0, stride: 32 }]; }
+        close() {}
+      }
+      class FailingFlushEncoder {
+        constructor({ output }) {
+          this._output = output;
+          this.state = 'unconfigured';
+          this.encodeQueueSize = 0;
+          this.ondequeue = null;
+          this._first = true;
+        }
+        static async isConfigSupported(cfg) { return { supported: cfg.codec === 'avc1.420034', config: cfg }; }
+        configure() { this.state = 'configured'; }
+        encode(vf) {
+          const payload = new Uint8Array(SAMPLE_H264_IDR);
+          const isFirst = this._first;
+          this._first = false;
+          this._output(
+            {
+              type: 'key',
+              timestamp: vf.timestamp,
+              byteLength: payload.byteLength,
+              copyTo(dest) { new Uint8Array(dest.buffer, dest.byteOffset, dest.byteLength).set(payload); },
+            },
+            isFirst ? { decoderConfig: { codec: 'avc1.420034', codedWidth: 32, codedHeight: 32, description: new Uint8Array(SAMPLE_H264_AVCC) } } : undefined,
+          );
+        }
+        async flush() {
+          throw new Error('simulated flush encoding error');
+        }
+        close() { this.state = 'closed'; }
+      }
+      class SimpleProcessor {
+        constructor() {
+          this.readable = new ReadableStream({
+            start(controller) {
+              streamController = controller;
+              for (let i = 0; i < 3; i += 1) {
+                stats.totalFrames += 1;
+                stats.deliveredFrames += 1;
+                controller.enqueue(new SimpleFrame({ timestamp: i * 16_000 }));
+              }
+            },
+          });
+        }
+      }
+      const track = { stats, stop() { try { streamController?.close(); } catch {} } };
+      sb.VideoFrame = SimpleFrame;
+      sb.VideoEncoder = FailingFlushEncoder;
+      sb.MediaStreamTrackProcessor = SimpleProcessor;
+      sb.navigator = {
+        mediaDevices: {
+          async getDisplayMedia() { return { getVideoTracks: () => [track], getTracks: () => [track] }; },
+        },
+      };
+    },
+  });
+
+  await assert.rejects(
+    captureBrowserTake({
+      out: join(dir, 'f4-take'),
+      captureMode: 'quality',
+      playwright: mockPlaywright,
+      focusController: { async captureFrontmost() { return null; }, async restoreFrontmost() { return false; } },
+      transcodeStream: async ({ outputFile }) => {
+        await writeFile(outputFile, Buffer.from('mp4'));
+        return { width: 32, height: 32, fps: 60, duration: 0.1, frames: 3, codec: 'h264', audio: false, truncated: false };
+      },
+      recipe: { url: 'http://127.0.0.1:6021/', viewport: [16, 16], duration: 0.04, steps: [{ type: 'pause', duration: 0.01 }] },
+    }),
+    /Tab capture encoder failed.*simulated flush encoding error/,
+  );
+
+  // Subcase B: page.evaluate(stopTabCaptureInPage) itself rejecting must also propagate when checkErrors is true.
+  const exposed = new Map();
+  const crashingStopPlaywright = {
+    chromium: {
+      async launch() {
+        return {
+          async newContext() {
+            return {
+              async newPage() {
+                return {
+                  async goto() {},
+                  async exposeFunction(name, fn) { exposed.set(name, fn); },
+                  async evaluate(fn, arg) {
+                    if (arg && typeof arg === 'object' && typeof arg.token === 'string' && arg.bps) {
+                      exposed.get('__screenKitTabCaptureStart')?.('video/x-matroska');
+                      exposed.get('__screenKitTabCaptureChunk')?.(Buffer.from('partial-mkv').toString('base64'));
+                      return;
+                    }
+                    if (typeof fn === 'function' && String(fn).includes('__screenKitTabCapture')) {
+                      throw new Error('renderer detached during stop');
+                    }
+                    return null;
+                  },
+                  mouse: { async move() {}, async down() {}, async up() {}, async wheel() {} },
+                  keyboard: { async press() {}, async down() {}, async up() {}, async type() {} },
+                };
+              },
+              async newCDPSession() { return { on() {}, off() {}, async send() { return {}; }, async detach() {} }; },
+              async close() {},
+            };
+          },
+          async close() {},
+        };
+      },
+    },
+  };
+  await assert.rejects(
+    captureBrowserTake({
+      out: join(dir, 'f4-eval-reject'),
+      captureMode: 'quality',
+      playwright: crashingStopPlaywright,
+      focusController: { async captureFrontmost() { return null; }, async restoreFrontmost() { return false; } },
+      transcodeStream: async ({ outputFile }) => {
+        await writeFile(outputFile, Buffer.from('mp4'));
+        return { width: 32, height: 32, fps: 60, duration: 0.1, frames: 1, codec: 'h264', audio: false, truncated: false };
+      },
+      recipe: { url: 'http://127.0.0.1:6021/', viewport: [16, 16], duration: 0.02, steps: [] },
+    }),
+    /Tab capture encoder failed.*renderer detached during stop/,
+  );
+});
+
+test('tab-capture MediaRecorder fallback snapshots statsAtStart synchronously before recorder.start so Frame 0 before start event is counted (#28)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'sk-tabcap-f5-mr-start-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const mrStats = { totalFrames: 5, discardedFrames: 0, deliveredFrames: 5 };
+  const { playwright: mrPlaywright } = createTabCaptureVmPlaywright({
+    setupSandbox(sb) {
+      class MockBlob {
+        constructor(buf) { this._buf = buf; this.size = buf.byteLength; }
+        async arrayBuffer() { return this._buf.buffer.slice(this._buf.byteOffset, this._buf.byteOffset + this._buf.byteLength); }
+      }
+      class EarlyFrameMediaRecorder {
+        constructor(stream) {
+          this.stream = stream;
+          this.state = 'inactive';
+          this._listeners = new Map();
+          this.ondataavailable = null;
+        }
+        static isTypeSupported(mime) { return mime === 'video/webm'; }
+        addEventListener(ev, fn) {
+          const list = this._listeners.get(ev) ?? [];
+          list.push(fn);
+          this._listeners.set(ev, list);
+        }
+        _emit(ev, payload) {
+          for (const fn of this._listeners.get(ev) ?? []) fn(payload);
+        }
+        start() {
+          this.state = 'recording';
+          // Frame 0 arrives after recorder.start() begins consuming the track, BEFORE async 'start' fires.
+          mrStats.totalFrames += 1;
+          mrStats.deliveredFrames += 1;
+          setTimeout(() => {
+            this._emit('start');
+            // 9 more frames delivered during recording (10 total delivered, 1 dropped -> 9 encoded).
+            mrStats.totalFrames += 9;
+            mrStats.deliveredFrames += 9;
+            this.ondataavailable?.({ data: new MockBlob(Buffer.from('chunk-early')) });
+          }, 5);
+        }
+        stop() {
+          this.state = 'inactive';
+          setTimeout(() => {
+            this._emit('stop');
+          }, 5);
+        }
+      }
+      const track = { stats: mrStats, stop() {} };
+      sb.MediaRecorder = EarlyFrameMediaRecorder;
+      sb.navigator = {
+        mediaDevices: {
+          async getDisplayMedia() {
+            return { getVideoTracks: () => [track], getTracks: () => [track] };
+          },
+        },
+      };
+    },
+  });
+
+  const mrResult = await captureBrowserTake({
+    out: join(dir, 'f5-mr-take'),
+    captureMode: 'quality',
+    playwright: mrPlaywright,
+    focusController: { async captureFrontmost() { return null; }, async restoreFrontmost() { return false; } },
+    probePacketTimes: async () => Array.from({ length: 9 }, (_, i) => Number((i * 0.016).toFixed(4))),
+    transcodeStream: async ({ outputFile }) => {
+      await writeFile(outputFile, Buffer.from('mp4'));
+      return { width: 640, height: 360, fps: 60, duration: 0.2, frames: 9, codec: 'h264', audio: false, truncated: false };
+    },
+    recipe: { url: 'http://127.0.0.1:6021/', duration: 0.04, steps: [{ type: 'pause', duration: 0.02 }] },
+  });
+
+  assert.equal(mrResult.rawCapture.sourceFrames, 10);
+  assert.equal(mrResult.rawCapture.deliveredFrames, 10);
+  assert.equal(mrResult.rawCapture.encodedFrames, 9);
+  assert.equal(mrResult.rawCapture.droppedFrames, 1);
 });
