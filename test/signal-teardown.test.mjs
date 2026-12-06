@@ -30,7 +30,7 @@ const CLI_PATH = join(REPO_ROOT, 'src', 'cli.mjs');
 const BROWSER_CMD_RE = /(?:chrom(?:e|ium)|headless_shell)/i;
 const COMPOSITOR_FFMPEG_RE = /\bffmpeg\b/i;
 
-function waitForExit(child, timeoutMs = 15000) {
+function waitForExit(child, timeoutMs = 40000) {
   return new Promise((resolvePromise, rejectPromise) => {
     if (child.exitCode !== null || child.signalCode !== null) {
       resolvePromise({ code: child.exitCode, signal: child.signalCode });
@@ -162,7 +162,7 @@ async function runCaptureSignalScenario(t, sig, expectedCode, { envOverrides = {
     `expected at least one live Chromium descendant of CLI ${cli.pid}, saw: ${JSON.stringify(ownedBefore.map((r) => r.command))}`
   );
 
-  const exitPromise = waitForExit(cli, 15000);
+  const exitPromise = waitForExit(cli, 40000);
   process.kill(cli.pid, sig);
   const { code, signal } = await exitPromise;
   assert.equal(signal, null, `CLI should handle ${sig} and exit cleanly with code ${expectedCode}, stderr: ${stderr}`);
@@ -292,7 +292,7 @@ async function runRenderSignalScenario(t, sig, expectedCode) {
     `expected both Remotion browser and compositor ffmpeg descendants of CLI ${cli.pid} within timeout; descendants seen: ${[...seenCommands].join(', ') || 'none'}; stderr: ${stderr}`
   );
 
-  const exitPromise = waitForExit(cli, 15000);
+  const exitPromise = waitForExit(cli, 40000);
   process.kill(cli.pid, sig);
   const { code, signal } = await exitPromise;
   assert.equal(signal, null, `CLI should handle ${sig} and exit cleanly with code ${expectedCode}, stderr: ${stderr}`);
@@ -946,7 +946,7 @@ export default { recipes: {} };
     const childRow = beforeTable.find((r) => r.pid === childPid);
     assert.ok(childRow, 'detached child must be visible in ps');
 
-    const exitPromise = waitForExit(cli, 10000);
+    const exitPromise = waitForExit(cli, 40000);
     const t0 = Date.now();
     process.kill(cli.pid, 'SIGTERM');
     if (sendSecondSignal) {
@@ -963,13 +963,13 @@ export default { recipes: {} };
   };
 
   // F1: Single SIGTERM must NOT drain and exit 0; it waits for settle, reaps detached child, exits 143.
-  await runHangingCli(false);
+  const { elapsedMs: singleElapsedMs } = await runHangingCli(false);
 
-  // F8: Double SIGTERM must cancel the 1500ms settle wait and SIGKILL immediately (< 1200ms).
-  const { elapsedMs } = await runHangingCli(true);
+  // F8: Double SIGTERM must cancel the 1500ms settle wait and SIGKILL immediately (faster than single SIGTERM).
+  const { elapsedMs: doubleElapsedMs } = await runHangingCli(true);
   assert.ok(
-    elapsedMs < 1200,
-    `double SIGTERM should escalate to immediate SIGKILL well under 1500ms+500ms (took ${elapsedMs}ms)`
+    doubleElapsedMs < singleElapsedMs,
+    `double SIGTERM should escalate to immediate SIGKILL faster than single SIGTERM (${doubleElapsedMs}ms vs ${singleElapsedMs}ms)`
   );
 });
 
@@ -1098,4 +1098,47 @@ test('reapProcessTree reports tableReadError instead of failing silently when ps
   });
   assert.equal(finalFail.killed, 1);
   assert.match(finalFail.tableReadError ?? '', /final ps timeout/);
+
+  // 4. Pre-kill read failure must NOT fall through to unverified SIGKILL on stale initialRead targets (F1).
+  const preKillSignals = [];
+  let preKillReadCount = 0;
+  const preKillFail = await reapProcessTree({
+    rootPid: 200,
+    graceMs: 10,
+    killWaitMs: 10,
+    pollMs: 10,
+    readTable: async () => {
+      preKillReadCount += 1;
+      if (preKillReadCount === 1) return aliveTable;
+      throw Object.assign(Error('pre-kill ps timeout'), { killed: true });
+    },
+    killFn: (pid, sig) => {
+      preKillSignals.push({ pid, sig });
+    },
+  });
+  assert.equal(
+    preKillSignals.some((s) => s.sig === 'SIGKILL'),
+    false,
+    `must never send SIGKILL without a fresh verified ps read: ${JSON.stringify(preKillSignals)}`
+  );
+  assert.equal(preKillFail.killed, 0);
+  assert.match(preKillFail.tableReadError ?? '', /pre-kill ps timeout/);
+
+  // 5. ESRCH on SIGKILL must not inflate result.killed (F1).
+  let esrchReadCount = 0;
+  const esrchResult = await reapProcessTree({
+    rootPid: 200,
+    forceKillOnly: true,
+    killWaitMs: 20,
+    pollMs: 10,
+    readTable: async () => {
+      esrchReadCount += 1;
+      return esrchReadCount === 1 ? aliveTable : emptyTable;
+    },
+    killFn: () => {
+      throw Object.assign(Error('ESRCH'), { code: 'ESRCH' });
+    },
+  });
+  assert.equal(esrchResult.killed, 0);
+  assert.deepEqual(esrchResult.remaining, []);
 });

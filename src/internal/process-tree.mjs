@@ -303,16 +303,20 @@ export async function reapProcessTree({
   const killedPids = new Set();
 
   const signalOwned = (snapshot, sig, onlyNew = false) => {
+    const deliveredGroups = new Set();
     for (const leader of snapshot.groupLeaders) {
       if (known.get(leader.pid)?.lstart !== leader.lstart) continue;
       if (onlyNew && signaledGroups.has(leader.pgid)) continue;
-      safeKill(killFn, -leader.pgid, sig);
-      if (sig === 'SIGTERM') signaledGroups.add(leader.pgid);
+      if (safeKill(killFn, -leader.pgid, sig)) {
+        deliveredGroups.add(leader.pgid);
+        if (sig === 'SIGTERM') signaledGroups.add(leader.pgid);
+      }
     }
     for (const target of snapshot.targets) {
       if (known.get(target.pid)?.lstart !== target.lstart) continue;
       if (onlyNew && signaledPids.has(target.pid)) continue;
-      safeKill(killFn, target.pid, sig);
+      const delivered = safeKill(killFn, target.pid, sig) || deliveredGroups.has(target.pgid);
+      if (!delivered) continue;
       if (sig === 'SIGTERM') signaledPids.add(target.pid);
       if (sig === 'SIGKILL') killedPids.add(target.pid);
     }
@@ -337,14 +341,20 @@ export async function reapProcessTree({
     }
 
     const preKill = await readSafe();
-    if (preKill.ok) {
-      owned = collectOwnedTargets(preKill.table, rootPid, known);
-      for (const row of owned.targets) {
-        recordKnown(row, owned.rootPgid);
-      }
-      if (owned.targets.length === 0) {
-        return { signaled: signaledPids.size, killed: 0, remaining: [] };
-      }
+    if (!preKill.ok) {
+      return {
+        signaled: signaledPids.size,
+        killed: 0,
+        remaining: owned.targets.map((row) => row.pid),
+        tableReadError: formatReadError(preKill.error),
+      };
+    }
+    owned = collectOwnedTargets(preKill.table, rootPid, known);
+    for (const row of owned.targets) {
+      recordKnown(row, owned.rootPgid);
+    }
+    if (owned.targets.length === 0) {
+      return { signaled: signaledPids.size, killed: 0, remaining: [] };
     }
   }
 

@@ -530,4 +530,30 @@ test('selectedRecipes merges review.gaps from config defaults and recipe, valida
     () => selectedRecipes({ recipes: { a: { source: 'browser', review: { gaps: { maxRawGaps: -2 } } } } }),
     /maxRawGaps/
   );
+
+  // Unknown keys on review or review.gaps are rejected instead of silently ignored (F3).
+  assert.throws(
+    () => selectedRecipes({ recipes: { a: { source: 'browser', review: { maxDroppedFrames: 3 } } } }),
+    /a: unknown review option "maxDroppedFrames"/
+  );
+  assert.throws(
+    () => selectedRecipes({ defaults: { source: 'browser', review: { extra: true } }, recipes: { a: {} } }),
+    /defaults: unknown review option "extra"/
+  );
+  assert.throws(
+    () => selectedRecipes({ recipes: { a: { source: 'browser', review: { gaps: { maxDroppedFrame: 3 } } } } }),
+    /a: unknown review\.gaps option "maxDroppedFrame"/
+  );
+
+  // Non-plain built-in objects (Date, RegExp, Map, Set) are rejected instead of collapsed to {} (F4).
+  for (const nonPlain of [new Date(), /abc/, new Map(), new Set()]) {
+    assert.throws(
+      () => selectedRecipes({ recipes: { a: { source: 'browser', review: nonPlain } } }),
+      /a: review must be an object/
+    );
+    assert.throws(
+      () => selectedRecipes({ recipes: { a: { source: 'browser', review: { gaps: nonPlain } } } }),
+      /a: review\.gaps must be an object/
+    );
+  }
 });

@@ -2,6 +2,12 @@ export function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+export function isPlainObject(value) {
+  if (!isObject(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 export function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }

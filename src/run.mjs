@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { resolve, relative, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fileExists, sha256 } from './internal/fs-paths.mjs';
+import { isPlainObject } from './internal/values.mjs';
 
 const require = createRequire(import.meta.url);
 export const VERSION = require('../package.json').version;
@@ -104,9 +105,8 @@ export async function loadConfiguration(file, cwd = process.cwd()) {
   return { config, cwd: resolve(dirname(path), config.cwd ?? '.'), path };
 }
 
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
+const ALLOWED_REVIEW_KEYS = new Set(['gaps']);
+const ALLOWED_REVIEW_GAP_KEYS = new Set(['maxDroppedFrames', 'maxGapMs', 'maxRawGaps']);
 
 function stripUndefined(obj) {
   if (!isPlainObject(obj)) return {};
@@ -120,6 +120,13 @@ function stripUndefined(obj) {
 function validateReviewGaps(gaps, scope) {
   if (gaps === undefined) return;
   if (!isPlainObject(gaps)) throw Error(`${scope}: review.gaps must be an object`);
+  for (const key of Object.keys(gaps)) {
+    if (!ALLOWED_REVIEW_GAP_KEYS.has(key)) {
+      throw Error(
+        `${scope}: unknown review.gaps option "${key}" (expected ${[...ALLOWED_REVIEW_GAP_KEYS].join(', ')})`
+      );
+    }
+  }
   if (gaps.maxDroppedFrames !== undefined && (!Number.isFinite(gaps.maxDroppedFrames) || gaps.maxDroppedFrames < 0)) {
     throw Error(`${scope}: review.gaps.maxDroppedFrames must be a non-negative finite number`);
   }
@@ -131,20 +138,29 @@ function validateReviewGaps(gaps, scope) {
   }
 }
 
+function validateReviewConfig(review, scope) {
+  if (!isPlainObject(review)) {
+    throw Error(scope === 'defaults' ? 'defaults.review must be an object' : `${scope}: review must be an object`);
+  }
+  for (const key of Object.keys(review)) {
+    if (!ALLOWED_REVIEW_KEYS.has(key)) {
+      throw Error(
+        `${scope}: unknown review option "${key}" (expected ${[...ALLOWED_REVIEW_KEYS].join(', ')})`
+      );
+    }
+  }
+  validateReviewGaps(review.gaps, scope);
+}
+
 function mergeRecipeReview(defaultsReview, recipeReview, recipeName) {
   if (defaultsReview !== undefined) {
-    if (!isPlainObject(defaultsReview)) throw Error('defaults.review must be an object');
-    validateReviewGaps(defaultsReview.gaps, 'defaults');
+    validateReviewConfig(defaultsReview, 'defaults');
   }
   if (recipeReview !== undefined) {
-    if (!isPlainObject(recipeReview)) throw Error(`${recipeName}: review must be an object`);
-    validateReviewGaps(recipeReview.gaps, recipeName);
+    validateReviewConfig(recipeReview, recipeName);
   }
   if (defaultsReview === undefined && recipeReview === undefined) return undefined;
-  const merged = {
-    ...stripUndefined(defaultsReview),
-    ...stripUndefined(recipeReview),
-  };
+  const merged = {};
   if (defaultsReview?.gaps !== undefined || recipeReview?.gaps !== undefined) {
     merged.gaps = {
       ...stripUndefined(defaultsReview?.gaps),
@@ -1072,11 +1088,6 @@ export async function runPipeline({
                     ...stripUndefined(reviewOptions?.gaps),
                   }
                 : undefined;
-            const effectiveReviewOptions = {
-              ...recipeReview,
-              ...reviewOptions,
-              ...(mergedGaps ? { gaps: mergedGaps } : {}),
-            };
             const fullReview = await reviewVideo({
               video: videoOutput.file,
               timeline: timelinePath,
@@ -1085,7 +1096,8 @@ export async function runPipeline({
               ...(videoOutput.id ? { outputId: videoOutput.id } : {}),
               ...(signal ? { signal } : {}),
               ...(supervisor ? { supervisor } : {}),
-              ...effectiveReviewOptions,
+              ...reviewOptions,
+              ...(mergedGaps ? { gaps: mergedGaps } : {}),
             });
             if (!fullReview.ok) recipeOk = false;
             const summaryItem = {
