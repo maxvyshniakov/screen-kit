@@ -29,3 +29,6 @@ integrated_label = true
 land_comment = true
 fixes_trailer = true
 release_comment = true
+
+[lane]
+specifier = "required"
