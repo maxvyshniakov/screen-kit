@@ -1304,6 +1304,1093 @@ export async function transcodeCapturedStream({
   return { ...info, truncated: false };
 }
 
+/**
+ * Self-contained page-side tab-capture starter passed to `page.evaluate`.
+ * Uses WebCodecs `VideoEncoder` (`latencyMode: 'quality'`) + `MediaStreamTrackProcessor` + a RAM spill queue
+ * and streaming Matroska muxer whenever available to avoid `MediaRecorder` real-time encoder drops (#30),
+ * falling back to `MediaRecorder` when WebCodecs is unavailable.
+ */
+async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpace }) {
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+    throw Error('navigator.mediaDevices.getDisplayMedia is unavailable in this browsing context');
+  }
+  const prevTitle = document.title;
+  document.title = token;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        width: { ideal: width },
+        height: { ideal: height },
+        frameRate: { ideal: fps, max: fps },
+      },
+      audio: false,
+      preferCurrentTab: true,
+    });
+  } finally {
+    document.title = prevTitle;
+  }
+
+  const readStats = () => {
+    const stats = stream.getVideoTracks()[0]?.stats;
+    if (!stats || !Number.isFinite(stats.totalFrames)) return null;
+    return {
+      total: stats.totalFrames,
+      discarded: stats.discardedFrames,
+      delivered: stats.deliveredFrames,
+    };
+  };
+
+  const g = globalThis;
+  const useWebCodecs =
+    typeof g.VideoEncoder === 'function' &&
+    typeof g.VideoFrame === 'function' &&
+    typeof g.MediaStreamTrackProcessor === 'function';
+
+  if (useWebCodecs) {
+    const track = stream.getVideoTracks()[0];
+    if (!track) {
+      for (const t of stream.getTracks()) {
+        try { t.stop(); } catch {}
+      }
+      throw Error('Tab capture stream has no video track');
+    }
+
+    // Read stats before creating MediaStreamTrackProcessor so every delivered frame is counted.
+    const statsAtStart = readStats();
+
+    // Cap encoder in-flight queue at 3 so in-flight encoder frames + 1 active copyTo frame stay <= 4 Viz buffers.
+    const MAX_IN_FLIGHT_ENCODE = 3;
+    const MAX_SPILL_BYTES = 512 * 1024 * 1024;
+    const KEYFRAME_INTERVAL = 60;
+    const HIGH_WATER_BYTES = 64 * 1024 * 1024;
+    const SLICE_BYTES = 256 * 1024;
+
+    const concatBytes = (...parts) => {
+      let total = 0;
+      for (const p of parts) total += p.length;
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const p of parts) {
+        out.set(p, offset);
+        offset += p.length;
+      }
+      return out;
+    };
+    const asciiBytes = (str) => {
+      const out = new Uint8Array(str.length);
+      for (let i = 0; i < str.length; i += 1) out[i] = str.charCodeAt(i) & 0x7f;
+      return out;
+    };
+    const encodeUint = (n) => {
+      let v = BigInt(Math.max(0, Math.round(n)));
+      const bytes = [];
+      do {
+        bytes.unshift(Number(v & 0xffn));
+        v >>= 8n;
+      } while (v > 0n);
+      return new Uint8Array(bytes);
+    };
+    const encodeSize = (len) => {
+      if (len < 0x7f) return new Uint8Array([0x80 | len]);
+      if (len < 0x3fff) return new Uint8Array([0x40 | (len >> 8), len & 0xff]);
+      if (len < 0x1fffff) return new Uint8Array([0x20 | (len >> 16), (len >> 8) & 0xff, len & 0xff]);
+      if (len < 0x0fffffff) {
+        return new Uint8Array([0x10 | ((len >>> 24) & 0x0f), (len >>> 16) & 0xff, (len >>> 8) & 0xff, len & 0xff]);
+      }
+      let v = BigInt(len);
+      const out = new Uint8Array(8);
+      out[0] = 0x01;
+      for (let i = 7; i >= 1; i -= 1) {
+        out[i] = Number(v & 0xffn);
+        v >>= 8n;
+      }
+      return out;
+    };
+    const ebmlEl = (id, body) => concatBytes(new Uint8Array(id), encodeSize(body.length), body);
+    const uintEl = (id, val) => ebmlEl(id, encodeUint(val));
+    const strEl = (id, val) => ebmlEl(id, asciiBytes(val));
+
+    const isRgbFormat = (fmt) =>
+      fmt === 'RGBA' || fmt === 'RGBX' || fmt === 'BGRA' || fmt === 'BGRX';
+
+    const MATRIX_CODES = {
+      rgb: 0,
+      bt709: 1,
+      bt470bg: 5,
+      smpte170m: 6,
+      'bt2020-ncl': 9,
+    };
+    const TRANSFER_CODES = {
+      bt709: 1,
+      smpte170m: 6,
+      linear: 8,
+      'iec61966-2-1': 13,
+      pq: 16,
+      hlg: 18,
+    };
+    const PRIMARIES_CODES = {
+      bt709: 1,
+      bt470bg: 5,
+      smpte170m: 6,
+      bt2020: 9,
+      smpte432: 12,
+    };
+
+    const buildColourEl = (cs) => {
+      if (!cs) return null;
+      const parts = [];
+      const matrixCode = cs.matrix && cs.matrix !== 'rgb' ? MATRIX_CODES[cs.matrix] : 1;
+      if (matrixCode !== undefined) parts.push(uintEl([0x55, 0xb1], matrixCode));
+      if (typeof cs.fullRange === 'boolean') {
+        // Matroska v4 Colour.Range: 1 = broadcast/TV (limited), 2 = full (PC).
+        parts.push(uintEl([0x55, 0xb9], cs.fullRange ? 2 : 1));
+      }
+      const transferCode = cs.transfer ? TRANSFER_CODES[cs.transfer] : undefined;
+      if (transferCode !== undefined) parts.push(uintEl([0x55, 0xba], transferCode));
+      const primariesCode = cs.primaries ? PRIMARIES_CODES[cs.primaries] : undefined;
+      if (primariesCode !== undefined) parts.push(uintEl([0x55, 0xbb], primariesCode));
+      return parts.length > 0 ? ebmlEl([0x55, 0xb0], concatBytes(...parts)) : null;
+    };
+
+    // Convert packed 8-bit RGBA/RGBX/BGRA/BGRX pixels to planar I420 matching the stream's
+    // target matrix & range so spilled frames never trigger a mid-stream avcC/Colour mismatch.
+    const rgbToI420 = (src, widthPx, heightPx, stride, offset, isBgr, matrix, fullRange) => {
+      const cw = (widthPx + 1) >> 1;
+      const ch = (heightPx + 1) >> 1;
+      const ySize = widthPx * heightPx;
+      const uvSize = cw * ch;
+      const dst = new Uint8Array(ySize + uvSize * 2);
+      const is601 = matrix === 'smpte170m' || matrix === 'bt470bg';
+      const kr = is601 ? 0.299 : 0.2126;
+      const kb = is601 ? 0.114 : 0.0722;
+      const kg = 1 - kr - kb;
+      const yScale = fullRange ? 1 : 219 / 255;
+      const cScale = fullRange ? 1 : 224 / 255;
+      const yOff = fullRange ? 0 : 16;
+      const yMax = fullRange ? 255 : 235;
+      const cMin = fullRange ? 0 : 16;
+      const cMax = fullRange ? 255 : 240;
+
+      const yr = Math.round(kr * yScale * 65536);
+      const yg = Math.round(kg * yScale * 65536);
+      const yb = Math.round(kb * yScale * 65536);
+      // Force exact zero sum on chroma rows so neutral grays (R===G===B) map to exact U=128, V=128.
+      const ur = Math.round((-0.5 * kr / (1 - kb)) * cScale * 65536);
+      const ub = Math.round(0.5 * cScale * 65536);
+      const ug = -(ur + ub);
+      const vr = Math.round(0.5 * cScale * 65536);
+      const vb = Math.round((-0.5 * kb / (1 - kr)) * cScale * 65536);
+      const vg = -(vr + vb);
+
+      const yBaseOff = (yOff << 16) + 32768;
+      const uvBaseOff = (128 << 16) + 32768;
+      const uBase = ySize;
+      const vBase = ySize + uvSize;
+      const rOff = isBgr ? 2 : 0;
+      const bOff = isBgr ? 0 : 2;
+      const evenW = widthPx & ~1;
+      const evenH = heightPx & ~1;
+      const clamp = (val, lo, hi) => (val < lo ? lo : val > hi ? hi : val);
+
+      for (let y = 0; y < evenH; y += 2) {
+        let p0 = offset + y * stride;
+        let p1 = p0 + stride;
+        let yd0 = y * widthPx;
+        let yd1 = yd0 + widthPx;
+        let ui = uBase + (y >> 1) * cw;
+        let vi = vBase + (y >> 1) * cw;
+        for (let x = 0; x < evenW; x += 2) {
+          const r00 = src[p0 + rOff];
+          const g00 = src[p0 + 1];
+          const b00 = src[p0 + bOff];
+          const r01 = src[p0 + 4 + rOff];
+          const g01 = src[p0 + 5];
+          const b01 = src[p0 + 4 + bOff];
+          const r10 = src[p1 + rOff];
+          const g10 = src[p1 + 1];
+          const b10 = src[p1 + bOff];
+          const r11 = src[p1 + 4 + rOff];
+          const g11 = src[p1 + 5];
+          const b11 = src[p1 + 4 + bOff];
+          p0 += 8;
+          p1 += 8;
+          dst[yd0++] = clamp((yr * r00 + yg * g00 + yb * b00 + yBaseOff) >> 16, yOff, yMax);
+          dst[yd0++] = clamp((yr * r01 + yg * g01 + yb * b01 + yBaseOff) >> 16, yOff, yMax);
+          dst[yd1++] = clamp((yr * r10 + yg * g10 + yb * b10 + yBaseOff) >> 16, yOff, yMax);
+          dst[yd1++] = clamp((yr * r11 + yg * g11 + yb * b11 + yBaseOff) >> 16, yOff, yMax);
+          const ra = (r00 + r01 + r10 + r11 + 2) >> 2;
+          const ga = (g00 + g01 + g10 + g11 + 2) >> 2;
+          const ba = (b00 + b01 + b10 + b11 + 2) >> 2;
+          dst[ui++] = clamp((ur * ra + ug * ga + ub * ba + uvBaseOff) >> 16, cMin, cMax);
+          dst[vi++] = clamp((vr * ra + vg * ga + vb * ba + uvBaseOff) >> 16, cMin, cMax);
+        }
+        if (widthPx & 1) {
+          const r0 = src[p0 + rOff];
+          const g0 = src[p0 + 1];
+          const b0 = src[p0 + bOff];
+          const r1 = src[p1 + rOff];
+          const g1 = src[p1 + 1];
+          const b1 = src[p1 + bOff];
+          dst[yd0] = clamp((yr * r0 + yg * g0 + yb * b0 + yBaseOff) >> 16, yOff, yMax);
+          dst[yd1] = clamp((yr * r1 + yg * g1 + yb * b1 + yBaseOff) >> 16, yOff, yMax);
+          const ra = (r0 + r1 + 1) >> 1;
+          const ga = (g0 + g1 + 1) >> 1;
+          const ba = (b0 + b1 + 1) >> 1;
+          dst[ui] = clamp((ur * ra + ug * ga + ub * ba + uvBaseOff) >> 16, cMin, cMax);
+          dst[vi] = clamp((vr * ra + vg * ga + vb * ba + uvBaseOff) >> 16, cMin, cMax);
+        }
+      }
+      if (heightPx & 1) {
+        const y = heightPx - 1;
+        let p0 = offset + y * stride;
+        let yd0 = y * widthPx;
+        let ui = uBase + (y >> 1) * cw;
+        let vi = vBase + (y >> 1) * cw;
+        for (let x = 0; x < evenW; x += 2) {
+          const r0 = src[p0 + rOff];
+          const g0 = src[p0 + 1];
+          const b0 = src[p0 + bOff];
+          const r1 = src[p0 + 4 + rOff];
+          const g1 = src[p0 + 5];
+          const b1 = src[p0 + 4 + bOff];
+          p0 += 8;
+          dst[yd0++] = clamp((yr * r0 + yg * g0 + yb * b0 + yBaseOff) >> 16, yOff, yMax);
+          dst[yd0++] = clamp((yr * r1 + yg * g1 + yb * b1 + yBaseOff) >> 16, yOff, yMax);
+          const ra = (r0 + r1 + 1) >> 1;
+          const ga = (g0 + g1 + 1) >> 1;
+          const ba = (b0 + b1 + 1) >> 1;
+          dst[ui++] = clamp((ur * ra + ug * ga + ub * ba + uvBaseOff) >> 16, cMin, cMax);
+          dst[vi++] = clamp((vr * ra + vg * ga + vb * ba + uvBaseOff) >> 16, cMin, cMax);
+        }
+        if (widthPx & 1) {
+          const r0 = src[p0 + rOff];
+          const g0 = src[p0 + 1];
+          const b0 = src[p0 + bOff];
+          dst[yd0] = clamp((yr * r0 + yg * g0 + yb * b0 + yBaseOff) >> 16, yOff, yMax);
+          dst[ui] = clamp((ur * r0 + ug * g0 + ub * b0 + uvBaseOff) >> 16, cMin, cMax);
+          dst[vi] = clamp((vr * r0 + vg * g0 + vb * b0 + uvBaseOff) >> 16, cMin, cMax);
+        }
+      }
+      return {
+        buf: dst,
+        layout: [
+          { offset: 0, stride: widthPx },
+          { offset: uBase, stride: cw },
+          { offset: vBase, stride: cw },
+        ],
+      };
+    };
+
+    const buildMkvHeader = ({ codecId, pixelWidth, pixelHeight, codecPrivate, videoColorSpace }) => {
+      const ebmlHeader = ebmlEl(
+        [0x1a, 0x45, 0xdf, 0xa3],
+        concatBytes(
+          uintEl([0x42, 0x86], 1),
+          uintEl([0x42, 0xf7], 1),
+          uintEl([0x42, 0xf2], 4),
+          uintEl([0x42, 0xf3], 8),
+          strEl([0x42, 0x82], 'matroska'),
+          uintEl([0x42, 0x87], 4),
+          uintEl([0x42, 0x85], 2),
+        ),
+      );
+      const segmentUnknown = new Uint8Array([
+        0x18, 0x53, 0x80, 0x67,
+        0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      ]);
+      const info = ebmlEl(
+        [0x15, 0x49, 0xa9, 0x66],
+        concatBytes(
+          uintEl([0x2a, 0xd7, 0xb1], 1000),
+          strEl([0x4d, 0x80], 'screen-kit'),
+          strEl([0x57, 0x41], 'screen-kit'),
+        ),
+      );
+      const videoParts = [uintEl([0xb0], pixelWidth), uintEl([0xba], pixelHeight)];
+      const colourEl = buildColourEl(videoColorSpace);
+      if (colourEl) videoParts.push(colourEl);
+      const videoEl = ebmlEl([0xe0], concatBytes(...videoParts));
+      const trackParts = [
+        uintEl([0xd7], 1),
+        uintEl([0x73, 0xc5], 1),
+        uintEl([0x83], 1),
+        uintEl([0x9c], 0),
+        strEl([0x86], codecId),
+      ];
+      if (codecPrivate && codecPrivate.byteLength > 0) {
+        trackParts.push(ebmlEl([0x63, 0xa2], codecPrivate));
+      }
+      trackParts.push(videoEl);
+      const tracks = ebmlEl([0x16, 0x54, 0xae, 0x6b], ebmlEl([0xae], concatBytes(...trackParts)));
+      return concatBytes(ebmlHeader, segmentUnknown, info, tracks);
+    };
+
+    const buildMkvCluster = (ptsUs, payload, isKey) => {
+      const blockHeader = new Uint8Array([0x81, 0x00, 0x00, isKey ? 0x80 : 0x00]);
+      const simpleBlock = ebmlEl([0xa3], concatBytes(blockHeader, payload));
+      return ebmlEl([0x1f, 0x43, 0xb6, 0x75], concatBytes(uintEl([0xe7], ptsUs), simpleBlock));
+    };
+
+    const pendingChunks = [];
+    let pendingBytes = 0;
+    let flushPromise = Promise.resolve();
+
+    const flushPendingChunks = () => {
+      if (pendingChunks.length === 0) return flushPromise;
+      const batch = pendingChunks.splice(0, pendingChunks.length);
+      pendingBytes = 0;
+      flushPromise = flushPromise.then(async () => {
+        const buf = new Uint8Array(SLICE_BYTES);
+        let filled = 0;
+        const emitSlice = async (view) => {
+          let binary = '';
+          for (let i = 0; i < view.length; i += 8192) {
+            binary += String.fromCharCode(...view.subarray(i, i + 8192));
+          }
+          await window.__screenKitTabCaptureChunk(btoa(binary));
+        };
+        for (const part of batch) {
+          let offset = 0;
+          while (offset < part.length) {
+            const take = Math.min(SLICE_BYTES - filled, part.length - offset);
+            buf.set(part.subarray(offset, offset + take), filled);
+            filled += take;
+            offset += take;
+            if (filled === SLICE_BYTES) {
+              await emitSlice(buf);
+              filled = 0;
+            }
+          }
+        }
+        if (filled > 0) {
+          await emitSlice(buf.subarray(0, filled));
+        }
+      });
+      return flushPromise;
+    };
+
+    const pushMuxBytes = (bytes) => {
+      if (!bytes || bytes.byteLength === 0) return;
+      pendingChunks.push(bytes);
+      pendingBytes += bytes.byteLength;
+      if (pendingBytes >= HIGH_WATER_BYTES) {
+        flushPendingChunks().catch((err) => {
+          if (!pipelineError) pipelineError = err;
+        });
+      }
+    };
+
+    const spill = [];
+    let spillBytes = 0;
+    let encoder = null;
+    let chosenCodecId = null;
+    let encodedWidth = width;
+    let encodedHeight = height;
+    let streamColorSpace = null;
+    let headerWritten = false;
+    let muxedFrames = 0;
+    let lastMuxedPtsUs = 0;
+    let pipelineError = null;
+    let aborted = false;
+    let activeCopyPromise = null;
+    let pumpState = 'reading';
+    let readEpoch = 0;
+    const dequeueWaiters = [];
+    const pumpIdleWaiters = [];
+
+    const wakeDequeueWaiters = () => {
+      while (dequeueWaiters.length > 0) {
+        dequeueWaiters.shift()();
+      }
+    };
+
+    const wakePumpIdleWaiters = () => {
+      while (pumpIdleWaiters.length > 0) {
+        pumpIdleWaiters.shift()();
+      }
+    };
+
+    const waitForPumpIdle = () =>
+      pumpState !== 'processing'
+        ? Promise.resolve()
+        : new Promise((done) => {
+            pumpIdleWaiters.push(done);
+          });
+
+    const waitForDequeue = (timeoutMs) =>
+      new Promise((done) => {
+        let settled = false;
+        let timer = null;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) clearTimeout(timer);
+          const idx = dequeueWaiters.indexOf(finish);
+          if (idx >= 0) dequeueWaiters.splice(idx, 1);
+          done();
+        };
+        dequeueWaiters.push(finish);
+        if (timeoutMs !== undefined) {
+          timer = setTimeout(finish, timeoutMs);
+        }
+      });
+
+    const drainSpill = () => {
+      if (!encoder || encoder.state !== 'configured' || pipelineError || aborted) return;
+      try {
+        while (spill.length > 0 && encoder.encodeQueueSize < MAX_IN_FLIGHT_ENCODE) {
+          const item = spill.shift();
+          spillBytes -= item.buf.byteLength;
+          let vfBuf = item.buf;
+          let vfInit = item.init;
+          if (isRgbFormat(item.init.format)) {
+            const targetCs = streamColorSpace || {
+              primaries: colorSpace === 'p3' ? 'smpte432' : 'bt709',
+              transfer: 'iec61966-2-1',
+              matrix: 'bt709',
+              fullRange: false,
+            };
+            const srcStride = item.init.layout?.[0]?.stride ?? item.init.codedWidth * 4;
+            const srcOffset = item.init.layout?.[0]?.offset ?? 0;
+            const isBgr = item.init.format === 'BGRA' || item.init.format === 'BGRX';
+            const converted = rgbToI420(
+              item.buf,
+              item.init.codedWidth,
+              item.init.codedHeight,
+              srcStride,
+              srcOffset,
+              isBgr,
+              targetCs.matrix,
+              targetCs.fullRange,
+            );
+            vfBuf = converted.buf;
+            vfInit = {
+              format: 'I420',
+              codedWidth: item.init.codedWidth,
+              codedHeight: item.init.codedHeight,
+              displayWidth: item.init.displayWidth,
+              displayHeight: item.init.displayHeight,
+              timestamp: item.init.timestamp,
+              layout: converted.layout,
+              colorSpace: { ...targetCs },
+            };
+          }
+          const vf = new g.VideoFrame(vfBuf, vfInit);
+          try {
+            encoder.encode(vf, { keyFrame: item.index % KEYFRAME_INTERVAL === 0 });
+          } finally {
+            vf.close();
+          }
+        }
+      } catch (err) {
+        if (!pipelineError) pipelineError = err instanceof Error ? err : Error(String(err));
+        abortResources();
+        rejectFirstFrame(pipelineError);
+      }
+    };
+
+    const onDequeue = () => {
+      drainSpill();
+      wakeDequeueWaiters();
+    };
+
+    let startNotified = false;
+    let resolveFirstFrame;
+    let rejectFirstFrame;
+    const firstFrameReady = new Promise((res, rej) => {
+      resolveFirstFrame = res;
+      rejectFirstFrame = rej;
+    });
+    firstFrameReady.catch(() => {});
+
+    const notifyStart = () => {
+      if (startNotified) return;
+      startNotified = true;
+      window.__screenKitTabCaptureStart('video/x-matroska');
+      resolveFirstFrame();
+    };
+
+    const processor = new g.MediaStreamTrackProcessor({ track, maxBufferSize: 8 });
+    const reader = processor.readable.getReader();
+
+    const abortResources = () => {
+      aborted = true;
+      spill.length = 0;
+      spillBytes = 0;
+      wakeDequeueWaiters();
+      wakePumpIdleWaiters();
+      try { reader.cancel().catch(() => {}); } catch {}
+      if (encoder && encoder.state !== 'closed') {
+        try { encoder.close(); } catch {}
+      }
+      for (const t of stream.getTracks()) {
+        try { t.stop(); } catch {}
+      }
+    };
+
+    const initEncoder = async (firstFrame) => {
+      const w = Math.max(1, Math.round(firstFrame.visibleRect?.width || firstFrame.codedWidth || width));
+      const h = Math.max(1, Math.round(firstFrame.visibleRect?.height || firstFrame.codedHeight || height));
+      encodedWidth = w;
+      encodedHeight = h;
+      const baseCfg = {
+        width: w,
+        height: h,
+        bitrate: bps,
+        framerate: fps,
+        latencyMode: 'quality',
+        hardwareAcceleration: 'no-preference',
+      };
+      const candidates = [];
+      if (w % 2 === 0 && h % 2 === 0 && w <= 4096 && h <= 4096 && w * h <= 9_437_184) {
+        candidates.push({
+          codecId: 'V_MPEG4/ISO/AVC',
+          config: { ...baseCfg, codec: 'avc1.420034', avc: { format: 'avc' } },
+        });
+      }
+      candidates.push(
+        { codecId: 'V_VP9', config: { ...baseCfg, codec: 'vp09.00.10.08' } },
+        { codecId: 'V_VP8', config: { ...baseCfg, codec: 'vp8' } },
+      );
+
+      let chosen = null;
+      for (const cand of candidates) {
+        try {
+          const support = await g.VideoEncoder.isConfigSupported(cand.config);
+          if (support?.supported) {
+            chosen = cand;
+            break;
+          }
+        } catch {
+          // Try next codec candidate.
+        }
+      }
+      if (!chosen) {
+        throw Error(`No supported WebCodecs VideoEncoder configuration for ${w}x${h}`);
+      }
+      chosenCodecId = chosen.codecId;
+
+      encoder = new g.VideoEncoder({
+        output: (chunk, metadata) => {
+          if (aborted || pipelineError) return;
+          const payload = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(payload);
+          if (!headerWritten) {
+            headerWritten = true;
+            const desc = metadata?.decoderConfig?.description;
+            let codecPrivate = null;
+            if (desc) {
+              codecPrivate = desc instanceof ArrayBuffer
+                ? new Uint8Array(desc)
+                : new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength);
+            }
+            const metaCs = metadata?.decoderConfig?.colorSpace;
+            const resolvedColorSpace = {
+              primaries: metaCs?.primaries || streamColorSpace?.primaries || (colorSpace === 'p3' ? 'smpte432' : 'bt709'),
+              transfer: metaCs?.transfer || streamColorSpace?.transfer || 'iec61966-2-1',
+              matrix:
+                (metaCs?.matrix && metaCs.matrix !== 'rgb' ? metaCs.matrix : null) ||
+                streamColorSpace?.matrix ||
+                'bt709',
+              fullRange:
+                typeof metaCs?.fullRange === 'boolean'
+                  ? metaCs.fullRange
+                  : typeof streamColorSpace?.fullRange === 'boolean'
+                    ? streamColorSpace.fullRange
+                    : false,
+            };
+            streamColorSpace = resolvedColorSpace;
+            pushMuxBytes(
+              buildMkvHeader({
+                codecId: chosenCodecId,
+                pixelWidth: metadata?.decoderConfig?.codedWidth || encodedWidth,
+                pixelHeight: metadata?.decoderConfig?.codedHeight || encodedHeight,
+                codecPrivate,
+                videoColorSpace: resolvedColorSpace,
+              }),
+            );
+          }
+          // Chromium's VpxVideoEncoder leaves VP9 profile-0 keyframe color_space = 0 (CS_UNKNOWN),
+          // which causes FFmpeg's VP9 decoder to overwrite Matroska Colour MatrixCoefficients with
+          // unspecified and fall back to BT.601. Patch the 3 uncompressed color_space bits (never
+          // CS_RGB=7, so bit layout is unchanged) when Chromium left them at CS_UNKNOWN.
+          if (
+            chosenCodecId === 'V_VP9' &&
+            chunk.type === 'key' &&
+            payload.length >= 5 &&
+            (payload[0] & 0xfc) === 0x80 &&
+            payload[1] === 0x49 &&
+            payload[2] === 0x83 &&
+            payload[3] === 0x42 &&
+            ((payload[4] >> 5) & 0x07) === 0
+          ) {
+            const vp9Cs =
+              streamColorSpace?.matrix === 'bt2020-ncl'
+                ? 5
+                : streamColorSpace?.matrix === 'smpte170m'
+                  ? 3
+                  : streamColorSpace?.matrix === 'bt470bg'
+                    ? 1
+                    : 2; // CS_BT_709
+            payload[4] = (payload[4] & 0x1f) | (vp9Cs << 5);
+          }
+          const rawChunkTs = Number.isFinite(chunk.timestamp) ? Math.round(chunk.timestamp) : 0;
+          const ptsUs = muxedFrames === 0 ? 0 : Math.max(lastMuxedPtsUs + 1, Math.max(0, rawChunkTs));
+          lastMuxedPtsUs = ptsUs;
+          muxedFrames += 1;
+          pushMuxBytes(buildMkvCluster(ptsUs, payload, chunk.type === 'key'));
+        },
+        error: (err) => {
+          if (!pipelineError) pipelineError = err instanceof Error ? err : Error(String(err || 'VideoEncoder error'));
+          abortResources();
+          rejectFirstFrame(pipelineError);
+        },
+      });
+      encoder.ondequeue = onDequeue;
+      encoder.configure(chosen.config);
+    };
+
+    let frameIndex = 0;
+    let baseUs = 0;
+    let prevPtsUs = 0;
+
+    const resolveInitialColorSpace = (frame) => {
+      const cs = frame?.colorSpace;
+      const rawMatrix = cs?.matrix;
+      if (chosenCodecId === 'V_VP8' && (isRgbFormat(frame?.format) || !frame?.format)) {
+        // RFC 6386 VP8 bitstreams are always decoded by FFmpeg as TV-range BT.601 (`bt470bg`, `tv`).
+        return {
+          primaries: cs?.primaries || (colorSpace === 'p3' ? 'smpte432' : 'bt709'),
+          transfer: cs?.transfer || 'iec61966-2-1',
+          matrix: 'bt470bg',
+          fullRange: false,
+        };
+      }
+      return {
+        primaries: cs?.primaries || (colorSpace === 'p3' ? 'smpte432' : 'bt709'),
+        transfer: cs?.transfer || 'iec61966-2-1',
+        matrix: rawMatrix && rawMatrix !== 'rgb' ? rawMatrix : 'bt709',
+        fullRange: typeof cs?.fullRange === 'boolean' ? cs.fullRange : isRgbFormat(frame?.format),
+      };
+    };
+
+    const pump = (async () => {
+      try {
+        while (!aborted && !pipelineError) {
+          pumpState = 'reading';
+          readEpoch += 1;
+          wakePumpIdleWaiters();
+          const { value: frame, done } = await reader.read();
+          if (done || !frame) break;
+          pumpState = 'processing';
+          let frameClosed = false;
+          const closeFrame = () => {
+            if (!frameClosed) {
+              frameClosed = true;
+              frame.close();
+            }
+          };
+          try {
+            if (aborted || pipelineError) {
+              closeFrame();
+              break;
+            }
+            if (!encoder) {
+              await initEncoder(frame);
+              if (aborted || pipelineError) {
+                closeFrame();
+                break;
+              }
+              if (!streamColorSpace) {
+                streamColorSpace = resolveInitialColorSpace(frame);
+              }
+            }
+            const rawTs = Number.isFinite(frame.timestamp) ? Math.round(frame.timestamp) : 0;
+            if (frameIndex === 0) {
+              baseUs = rawTs;
+            }
+            const ptsUs = frameIndex === 0 ? 0 : Math.max(prevPtsUs + 1, rawTs - baseUs);
+            prevPtsUs = ptsUs;
+            const idx = frameIndex++;
+            if (idx === 0) {
+              notifyStart();
+            }
+
+            const directFormatMismatch =
+              isRgbFormat(frame.format) &&
+              streamColorSpace &&
+              (chosenCodecId === 'V_VP8' ||
+                (idx > 0 &&
+                  (streamColorSpace.fullRange === false ||
+                    (frame.colorSpace &&
+                      typeof frame.colorSpace.fullRange === 'boolean' &&
+                      frame.colorSpace.fullRange !== streamColorSpace.fullRange) ||
+                    (frame.colorSpace?.primaries && frame.colorSpace.primaries !== streamColorSpace.primaries) ||
+                    (frame.colorSpace?.transfer && frame.colorSpace.transfer !== streamColorSpace.transfer))));
+
+            if (!directFormatMismatch && spill.length === 0 && encoder.encodeQueueSize < MAX_IN_FLIGHT_ENCODE) {
+              const vf = new g.VideoFrame(frame, { timestamp: ptsUs });
+              closeFrame();
+              try {
+                encoder.encode(vf, { keyFrame: idx % KEYFRAME_INTERVAL === 0 });
+              } finally {
+                vf.close();
+              }
+            } else {
+              const rawFormat = frame.format;
+              const copyOpts = rawFormat ? undefined : { format: 'RGBA' };
+              const neededBytes = frame.allocationSize(copyOpts);
+              if (spillBytes + neededBytes > MAX_SPILL_BYTES) {
+                const deadline = Date.now() + 100;
+                while (spillBytes + neededBytes > MAX_SPILL_BYTES && !aborted && !pipelineError) {
+                  drainSpill();
+                  if (spillBytes + neededBytes <= MAX_SPILL_BYTES) break;
+                  const remaining = deadline - Date.now();
+                  if (remaining <= 0) break;
+                  await waitForDequeue(remaining);
+                }
+                if (spillBytes + neededBytes > MAX_SPILL_BYTES || aborted || pipelineError) {
+                  closeFrame();
+                  continue;
+                }
+              }
+              const copyW = Math.max(1, Math.round(frame.visibleRect?.width || frame.codedWidth || encodedWidth));
+              const copyH = Math.max(1, Math.round(frame.visibleRect?.height || frame.codedHeight || encodedHeight));
+              const displayWidth = frame.displayWidth || copyW;
+              const displayHeight = frame.displayHeight || copyH;
+              const frameCs = frame.colorSpace;
+              const copiedColorSpace = rawFormat
+                ? frameCs
+                  ? {
+                      ...(frameCs.primaries ? { primaries: frameCs.primaries } : {}),
+                      ...(frameCs.transfer ? { transfer: frameCs.transfer } : {}),
+                      ...(frameCs.matrix ? { matrix: frameCs.matrix } : {}),
+                      ...(typeof frameCs.fullRange === 'boolean' ? { fullRange: frameCs.fullRange } : {}),
+                    }
+                  : undefined
+                : {
+                    primaries: streamColorSpace?.primaries || (colorSpace === 'p3' ? 'smpte432' : 'bt709'),
+                    transfer: streamColorSpace?.transfer || 'iec61966-2-1',
+                    matrix: 'rgb',
+                    fullRange: typeof streamColorSpace?.fullRange === 'boolean' ? streamColorSpace.fullRange : false,
+                  };
+
+              const buf = new Uint8Array(neededBytes);
+              let layout;
+              const copyOp = frame.copyTo(buf, copyOpts);
+              activeCopyPromise = copyOp;
+              try {
+                layout = await copyOp;
+              } finally {
+                if (activeCopyPromise === copyOp) activeCopyPromise = null;
+                closeFrame();
+              }
+              if (aborted || pipelineError) break;
+
+              const init = {
+                format: rawFormat || 'RGBA',
+                codedWidth: copyW,
+                codedHeight: copyH,
+                displayWidth,
+                displayHeight,
+                timestamp: ptsUs,
+                ...(layout ? { layout } : {}),
+                ...(copiedColorSpace && Object.keys(copiedColorSpace).length > 0
+                  ? { colorSpace: copiedColorSpace }
+                  : {}),
+              };
+              spill.push({ buf, init, index: idx });
+              spillBytes += buf.byteLength;
+              drainSpill();
+            }
+          } finally {
+            closeFrame();
+          }
+        }
+      } catch (err) {
+        if (!aborted) {
+          if (!pipelineError) pipelineError = err instanceof Error ? err : Error(String(err));
+          abortResources();
+          rejectFirstFrame(pipelineError);
+        }
+      } finally {
+        pumpState = 'done';
+        wakePumpIdleWaiters();
+      }
+    })();
+
+    window.__screenKitTabCapture = {
+      mode: 'webcodecs',
+      stream,
+      track,
+      reader,
+      pump,
+      spill,
+      statsAtStart,
+      readStats,
+      drainSpill,
+      waitForDequeue,
+      waitForPumpIdle,
+      flushPendingChunks,
+      abortResources,
+      getActiveCopy: () => activeCopyPromise,
+      getPumpState: () => pumpState,
+      getReadEpoch: () => readEpoch,
+      getEncoder: () => encoder,
+      getError: () => pipelineError,
+      clearSpill: () => {
+        spill.length = 0;
+        spillBytes = 0;
+      },
+    };
+
+    // Wait briefly for frame 0 so takeStartMs aligns with pts = 0; never hang if the page is paused.
+    let fallbackTimer = null;
+    try {
+      await Promise.race([
+        firstFrameReady,
+        new Promise((done) => {
+          fallbackTimer = setTimeout(() => {
+            notifyStart();
+            done();
+          }, 250);
+        }),
+      ]);
+    } finally {
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+    }
+    return;
+  }
+
+  // Fallback when WebCodecs VideoEncoder or MediaStreamTrackProcessor is unavailable.
+  const candidates = [
+    'video/mp4;codecs=avc1.640034',
+    'video/webm;codecs=h264',
+    'video/webm;codecs=avc1',
+    'video/webm;codecs=vp8',
+    'video/webm;codecs=vp9',
+    'video/webm',
+  ];
+  const mimeType = candidates.find((candidate) => g.MediaRecorder.isTypeSupported(candidate)) ?? '';
+  const recorder = new g.MediaRecorder(stream, {
+    ...(mimeType ? { mimeType } : {}),
+    videoBitsPerSecond: bps,
+  });
+  const chunks = [];
+  recorder.ondataavailable = (event) => {
+    if (event.data && event.data.size > 0) {
+      chunks.push(event.data);
+    }
+  };
+  window.__screenKitTabCapture = {
+    mode: 'mediarecorder',
+    stream,
+    recorder,
+    chunks,
+    mimeType,
+    statsAtStart: null,
+    readStats,
+  };
+  await new Promise((resolveStart, rejectStart) => {
+    recorder.addEventListener('start', () => resolveStart(), { once: true });
+    recorder.addEventListener(
+      'error',
+      (err) => rejectStart(err?.error ?? Error('MediaRecorder failed to start')),
+      { once: true },
+    );
+    // Snapshot track.stats synchronously before recorder.start() so Frame 0 delivered before
+    // the asynchronous 'start' event is still counted (matching the WebCodecs path).
+    window.__screenKitTabCapture.statsAtStart = readStats();
+    recorder.start(250);
+    window.__screenKitTabCaptureStart(mimeType);
+  });
+}
+
+/**
+ * Self-contained page-side tab-capture stopper passed to `page.evaluate`.
+ * Flushes every queued frame and reads `MediaStreamTrack.stats` AFTER stop/flush (#28)
+ * so `deliveredFrames` and `encodedFrames` cover the exact same span.
+ */
+async function stopTabCaptureInPage() {
+  const state = window.__screenKitTabCapture;
+  if (!state) return null;
+  delete window.__screenKitTabCapture;
+
+  const readStats = state.readStats ?? (() => {
+    const stats = state.stream?.getVideoTracks?.()[0]?.stats;
+    if (!stats || !Number.isFinite(stats.totalFrames)) return null;
+    return {
+      total: stats.totalFrames,
+      discarded: stats.discardedFrames,
+      delivered: stats.deliveredFrames,
+    };
+  });
+
+  const computeFrameStats = (atStop) =>
+    atStop && state.statsAtStart
+      ? {
+          sourceFrames: Math.max(0, atStop.total - state.statsAtStart.total),
+          discardedFrames: Math.max(0, atStop.discarded - state.statsAtStart.discarded),
+          deliveredFrames: Math.max(0, atStop.delivered - state.statsAtStart.delivered),
+        }
+      : null;
+
+  if (state.mode === 'webcodecs') {
+    let frameStats = null;
+    let readerReleased = false;
+    let stopError = null;
+    try {
+      // (a) Await any in-flight initEncoder / waitForDequeue / copyTo AND drain already-queued
+      // frames in processor.readable until pump is parked on an empty reader.read() before
+      // track.stop() freezes track.stats and purges Chromium's FrameQueue (#28/#30).
+      const drainDeadline = Date.now() + 2000;
+      while (Date.now() < drainDeadline && !state.getError()) {
+        const pState = state.getPumpState?.();
+        if (pState === 'done') break;
+        if (pState === 'processing') {
+          state.drainSpill();
+          const remaining = Math.max(1, drainDeadline - Date.now());
+          await Promise.race([
+            state.waitForPumpIdle(),
+            new Promise((done) => setTimeout(done, remaining)),
+          ]);
+          continue;
+        }
+        const epochBefore = state.getReadEpoch?.() ?? 0;
+        await new Promise((done) => setTimeout(done, 4));
+        if (state.getPumpState?.() === 'done') break;
+        if (state.getPumpState?.() === 'reading' && (state.getReadEpoch?.() ?? 0) === epochBefore) {
+          break;
+        }
+      }
+
+      // (b) Stop tracks (freezes track.stats and closes processor.readable), await pump, release reader lock.
+      for (const track of state.stream?.getTracks?.() ?? []) {
+        try { track.stop(); } catch {}
+      }
+      let pumpTimer = null;
+      await Promise.race([
+        state.pump.catch(() => {}),
+        new Promise((done) => {
+          pumpTimer = setTimeout(() => {
+            try { state.reader?.cancel?.().catch(() => {}); } catch {}
+            done();
+          }, 2000);
+        }),
+      ]);
+      if (pumpTimer !== null) clearTimeout(pumpTimer);
+      try {
+        state.reader?.releaseLock?.();
+        readerReleased = true;
+      } catch {}
+
+      // (c) Drain spill queue via ondequeue, then flush and close VideoEncoder.
+      while (state.spill.length > 0 && state.getEncoder()?.state === 'configured' && !state.getError()) {
+        state.drainSpill();
+        if (state.spill.length === 0) break;
+        await state.waitForDequeue(50);
+      }
+      const enc = state.getEncoder();
+      if (enc && enc.state === 'configured' && !state.getError()) {
+        await enc.flush();
+      }
+      if (enc && enc.state !== 'closed') {
+        try { enc.close(); } catch {}
+      }
+
+      // (d) Read track.stats AFTER encoder.flush() so deliveredFrames and encodedFrames cover the same span.
+      frameStats = computeFrameStats(readStats());
+
+      // (e) Flush remaining muxed Matroska chunks.
+      await state.flushPendingChunks();
+    } catch (err) {
+      stopError = err;
+      if (!frameStats) {
+        try { frameStats = computeFrameStats(readStats()); } catch {}
+      }
+    } finally {
+      state.clearSpill();
+      const enc = state.getEncoder();
+      if (enc && enc.state !== 'closed') {
+        try { enc.close(); } catch {}
+      }
+      if (!readerReleased) {
+        try { state.reader?.cancel?.().catch(() => {}); } catch {}
+      }
+      for (const track of state.stream?.getTracks?.() ?? []) {
+        try { track.stop(); } catch {}
+      }
+    }
+    const err = state.getError() || stopError;
+    return err ? { frameStats, error: err.message || String(err) } : { frameStats };
+  }
+
+  // MediaRecorder fallback: read track.stats inside the 'stop' handler AFTER final dataavailable flushes (#28).
+  let atStop = null;
+  try {
+    if (state.recorder && state.recorder.state !== 'inactive') {
+      await new Promise((done) => {
+        const finish = () => {
+          atStop = readStats();
+          done();
+        };
+        state.recorder.addEventListener('stop', finish, { once: true });
+        state.recorder.addEventListener('error', finish, { once: true });
+        try {
+          state.recorder.stop();
+        } catch {
+          atStop = readStats();
+          done();
+        }
+      });
+    } else {
+      atStop = readStats();
+    }
+  } finally {
+    for (const blob of state.chunks ?? []) {
+      const buf = await blob.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      const sliceSize = 256 * 1024;
+      for (let offset = 0; offset < bytes.length; offset += sliceSize) {
+        const slice = bytes.subarray(offset, Math.min(offset + sliceSize, bytes.length));
+        let binary = '';
+        for (let i = 0; i < slice.length; i += 8192) {
+          binary += String.fromCharCode(...slice.subarray(i, i + 8192));
+        }
+        await window.__screenKitTabCaptureChunk(btoa(binary));
+      }
+    }
+    if (state.stream) {
+      for (const track of state.stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop errors.
+        }
+      }
+    }
+  }
+  return { frameStats: computeFrameStats(atStop) };
+}
+
+/** Best-effort in-page abort cleanup: frees spill queue, cancels reader, closes encoder, stops tracks. */
+function abortTabCaptureInPage() {
+  const state = window.__screenKitTabCapture;
+  if (!state) return;
+  delete window.__screenKitTabCapture;
+  if (typeof state.abortResources === 'function') {
+    state.abortResources();
+    return;
+  }
+  if (state.recorder && state.recorder.state !== 'inactive') {
+    try { state.recorder.stop(); } catch {}
+  }
+  for (const track of state.stream?.getTracks?.() ?? []) {
+    try { track.stop(); } catch {}
+  }
+}
+
 export async function createBrowserTakeCapture({
   cwd = process.cwd(),
   out,
@@ -1435,82 +2522,58 @@ export async function createBrowserTakeCapture({
     const pendingWrites = [];
     let drained = false;
 
+    let abortTabCapturePromise = null;
+    const abortTabCapture = () => {
+      if (abortTabCapturePromise) return abortTabCapturePromise;
+      const pageRef = tabCapturePage;
+      tabCaptureActive = false;
+      tabCapturePage = null;
+      if (!pageRef || typeof pageRef.evaluate !== 'function') {
+        abortTabCapturePromise = Promise.resolve();
+        return abortTabCapturePromise;
+      }
+      abortTabCapturePromise = Promise.race([
+        pageRef.evaluate(abortTabCaptureInPage).catch(() => {}),
+        new Promise((done) => setTimeout(done, 50)),
+      ]);
+      return abortTabCapturePromise;
+    };
+
     const onCaptureAbort = () => {
       screencastSession?.deactivate();
-      tabCaptureActive = false;
-      void cleanupActive();
+      void abortTabCapture().finally(() => cleanupActive());
     };
     if (effectiveSignal) {
       effectiveSignal.addEventListener('abort', onCaptureAbort, { once: true });
     }
 
-    const stopTabCapture = async () => {
+    const stopTabCapture = async ({ checkErrors = false } = {}) => {
       if (!tabCaptureActive) return;
       tabCaptureActive = false;
       const pageRef = tabCapturePage;
       tabCapturePage = null;
       if (!pageRef || typeof pageRef.evaluate !== 'function') return;
+      let stopResult = null;
       try {
-        tabCaptureFrameStats = await pageRef.evaluate(async () => {
-          const state = window.__screenKitTabCapture;
-          if (!state) return null;
-          delete window.__screenKitTabCapture;
-          // Chrome's frame counters for the captured track, read as the recorder stops: what the capture produced
-          // since recording began, what it discarded and what it delivered to the encoder.
-          const readStats = () => {
-            const stats = state.stream?.getVideoTracks?.()[0]?.stats;
-            if (!stats || !Number.isFinite(stats.totalFrames)) return null;
-            return { total: stats.totalFrames, discarded: stats.discardedFrames, delivered: stats.deliveredFrames };
-          };
-          const atStop = readStats();
-          const frameStats = atStop && state.statsAtStart
-            ? {
-                sourceFrames: atStop.total - state.statsAtStart.total,
-                discardedFrames: atStop.discarded - state.statsAtStart.discarded,
-                deliveredFrames: atStop.delivered - state.statsAtStart.delivered,
-              }
-            : null;
-          try {
-            if (state.recorder && state.recorder.state !== 'inactive') {
-              await new Promise((done) => {
-                const finish = () => done();
-                state.recorder.addEventListener('stop', finish, { once: true });
-                state.recorder.addEventListener('error', finish, { once: true });
-                try {
-                  state.recorder.stop();
-                } catch {
-                  done();
-                }
-              });
-            }
-          } finally {
-            for (const blob of state.chunks ?? []) {
-              const buf = await blob.arrayBuffer();
-              const bytes = new Uint8Array(buf);
-              const sliceSize = 256 * 1024;
-              for (let offset = 0; offset < bytes.length; offset += sliceSize) {
-                const slice = bytes.subarray(offset, Math.min(offset + sliceSize, bytes.length));
-                let binary = '';
-                for (let i = 0; i < slice.length; i += 8192) {
-                  binary += String.fromCharCode(...slice.subarray(i, i + 8192));
-                }
-                await window.__screenKitTabCaptureChunk(btoa(binary));
-              }
-            }
-            if (state.stream) {
-              for (const track of state.stream.getTracks()) {
-                try {
-                  track.stop();
-                } catch {
-                  // Ignore track stop errors.
-                }
-              }
-            }
-          }
-          return frameStats;
-        });
-      } catch {
-        // Ignore teardown errors if page/context already closed.
+        stopResult = await pageRef.evaluate(stopTabCaptureInPage);
+      } catch (err) {
+        if (checkErrors) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw Error(
+            msg.startsWith('Tab capture encoder failed') ? msg : `Tab capture encoder failed: ${msg}`,
+            { cause: err },
+          );
+        }
+        // Ignore teardown errors when called from error-path cleanup (checkErrors: false).
+        return;
+      }
+      if (stopResult && typeof stopResult === 'object' && 'frameStats' in stopResult) {
+        tabCaptureFrameStats = stopResult.frameStats;
+        if (checkErrors && stopResult.error) {
+          throw Error(`Tab capture encoder failed: ${stopResult.error}`);
+        }
+      } else {
+        tabCaptureFrameStats = stopResult ?? null;
       }
     };
 
@@ -1523,7 +2586,7 @@ export async function createBrowserTakeCapture({
       const screencastWriteResults = screencastSession
         ? await screencastSession.stop({ stopCdp: false })
         : [];
-      await stopTabCapture();
+      await stopTabCapture({ checkErrors: checkWriteErrors });
       const writeResults = [...screencastWriteResults, ...(await Promise.allSettled(pendingWrites))];
       await cleanupActive();
       if (previousFrontmost) {
@@ -1640,16 +2703,21 @@ export async function createBrowserTakeCapture({
         await page.exposeFunction('__screenKitTabCaptureStart', (chosenMimeType) => {
           takeStartMs = performance.now();
           startedAt = new Date().toISOString();
-          if (typeof chosenMimeType === 'string' && chosenMimeType.includes('mp4')) {
-            rawStreamFile = join(framesDir, 'raw-capture.mp4');
+          if (typeof chosenMimeType === 'string') {
+            if (chosenMimeType.includes('matroska')) {
+              rawStreamFile = join(framesDir, 'raw-capture.mkv');
+            } else if (chosenMimeType.includes('mp4')) {
+              rawStreamFile = join(framesDir, 'raw-capture.mp4');
+            }
           }
         });
         await page.exposeFunction('__screenKitTabCaptureChunk', (base64Chunk) => {
           if (typeof base64Chunk !== 'string' || !base64Chunk.length) return;
           const bytes = Buffer.from(base64Chunk, 'base64');
+          const targetFile = rawStreamFile;
           rawStreamBytes += bytes.length;
           const writeOp = (chunkWriteChain = chunkWriteChain.then(() =>
-            appendFile(rawStreamFile, bytes)
+            appendFile(targetFile, bytes)
           ));
           writeOp.catch(() => {});
           pendingWrites.push(writeOp);
@@ -1660,81 +2728,14 @@ export async function createBrowserTakeCapture({
 
         tabCapturePage = page;
         tabCaptureActive = true;
-        await page.evaluate(
-          async ({ token, width, height, fps, bps }) => {
-            if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
-              throw Error('navigator.mediaDevices.getDisplayMedia is unavailable in this browsing context');
-            }
-            const prevTitle = document.title;
-            document.title = token;
-            let stream;
-            try {
-              stream = await navigator.mediaDevices.getDisplayMedia({
-                video: {
-                  width: { ideal: width },
-                  height: { ideal: height },
-                  frameRate: { ideal: fps, max: fps },
-                },
-                audio: false,
-                preferCurrentTab: true,
-              });
-            } finally {
-              document.title = prevTitle;
-            }
-
-            const candidates = [
-              'video/mp4;codecs=avc1.640034',
-              'video/webm;codecs=h264',
-              'video/webm;codecs=avc1',
-              'video/webm;codecs=vp8',
-              'video/webm;codecs=vp9',
-              'video/webm',
-            ];
-            const mimeType = candidates.find((candidate) => MediaRecorder.isTypeSupported(candidate)) ?? '';
-            const recorder = new MediaRecorder(stream, {
-              ...(mimeType ? { mimeType } : {}),
-              videoBitsPerSecond: bps,
-            });
-            const chunks = [];
-            recorder.ondataavailable = (event) => {
-              if (event.data && event.data.size > 0) {
-                chunks.push(event.data);
-              }
-            };
-            window.__screenKitTabCapture = { stream, recorder, chunks, mimeType };
-            await new Promise((resolveStart, rejectStart) => {
-              recorder.addEventListener(
-                'start',
-                () => {
-                  const stats = stream.getVideoTracks()[0]?.stats;
-                  if (stats && Number.isFinite(stats.totalFrames)) {
-                    window.__screenKitTabCapture.statsAtStart = {
-                      total: stats.totalFrames,
-                      discarded: stats.discardedFrames,
-                      delivered: stats.deliveredFrames,
-                    };
-                  }
-                  resolveStart();
-                },
-                { once: true },
-              );
-              recorder.addEventListener(
-                'error',
-                (err) => rejectStart(err?.error ?? Error('MediaRecorder failed to start')),
-                { once: true },
-              );
-              recorder.start(250);
-              window.__screenKitTabCaptureStart(mimeType);
-            });
-          },
-          {
-            token: titleToken,
-            width: targetWidth,
-            height: targetHeight,
-            fps: requestedFps,
-            bps: videoBitsPerSecond,
-          },
-        );
+        await page.evaluate(startTabCaptureInPage, {
+          token: titleToken,
+          width: targetWidth,
+          height: targetHeight,
+          fps: requestedFps,
+          bps: videoBitsPerSecond,
+          colorSpace,
+        });
         if (!startedAt) {
           startedAt = new Date().toISOString();
           takeStartMs = performance.now();
@@ -2787,7 +3788,7 @@ export async function createBrowserTakeCapture({
       if (!effectiveSignal?.aborted) {
         await stopTabCapture();
       } else {
-        tabCaptureActive = false;
+        await abortTabCapture();
       }
       await Promise.allSettled(pendingWrites);
       await cleanupActive();
