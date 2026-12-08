@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-08
+
 - `screen-kit run` now accepts `review: { gaps: { maxDroppedFrames, maxGapMs, maxRawGaps } }` in config `defaults` and per recipe (recipe overrides `defaults` over built-in defaults), merges it into `reviewVideo`, validates bounds, and includes it in `recipeHash` so `--changed` and `status` detect review-threshold changes.
 - Process-tree inspection (`readProcessTable`) now uses a 15 s timeout and retries once on timeout so `ps` does not fail teardown on a loaded machine, and signal teardown (`reapProcessTree` / CLI) reports when the process table could not be read instead of failing silently.
 - Tab-capture takes now record through WebCodecs `VideoEncoder` (`latencyMode: 'quality'`, `avc1.420034` / `vp09` / `vp8`) fed by `MediaStreamTrackProcessor` with a RAM spill queue and streaming Matroska muxer instead of `MediaRecorder`, avoiding real-time hardware encoder frame drops under load while keeping Viz's capture buffer pool at or below 4 in-flight frames (`MediaRecorder` remains the fallback when WebCodecs is unavailable). Frame counters (`sourceFrames`, `discardedFrames`, `deliveredFrames`) are now read after the encoder or recorder stops and flushes so `deliveredFrames` and `encodedFrames` cover the same span and mid-take drops are never hidden by post-stop packets.
