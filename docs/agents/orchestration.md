@@ -10,13 +10,16 @@ plugs into it in package-kit's README ("Working with Lanefather").
 - Installed `lanefather`, configured by [.lanefather.toml](../../.lanefather.toml). Store
   `~/.local/state/lanefather/lanes`, shared with the other package-kit repositories; the queue is named
   "screen-kit engineering queue".
-- Lane check: `.githooks/lane-check`, package-kit's adapter, written by `bunx package-kit hooks sync`. It runs the
-  verify steps whose inputs the lane's diff touches ([checks](checks.md#full-gate)); the render and pipeline steps
-  get a two-slot floor (`[checks.min_slots]`).
+- Lane check: declarative `[[checks.steps]]` in [.lanefather.toml](../../.lanefather.toml), run by
+  `lanefather verify` (and `lanefather check <id>`). It runs the verify steps whose inputs the lane's diff touches
+  ([checks](checks.md#full-gate)); the `render-tests` and `pipeline-tests` steps get a two-slot floor
+  (`[checks.min_slots]`).
+- Managed hooks: `lanefather hooks sync` owns `.githooks/pre-push` and `.githooks/reference-transaction`;
+  `bunx package-kit hooks sync` owns only `.githooks/commit-msg`.
 - Admission through Slotfather. Lanes live under `.claude/worktrees/lane-<id>` of the main checkout; run `bun install`
   in the main checkout once before the first lane.
-- `dev` and `main` are guarded by package-kit's reference-transaction hook: work lands through `lanefather land` and
-  reaches `origin/dev` through `lanefather promote <sha>` ([publishing](publishing.md)).
+- `dev` and `main` are guarded by Lanefather's `reference-transaction` hook (`lanefather hooks sync`): work lands
+  through `lanefather land` and reaches `origin/dev` through `lanefather promote <sha>` ([publishing](publishing.md)).
 - `CHANGELOG.md` merges as a union (`.gitattributes`), so two lanes' `## Unreleased` entries both survive a landing.
   Read the merged section once after a land: a union keeps both lines, including two versions of the same one.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// One verify step's test files (scripts/test-groups.mjs) under node:test: `node scripts/run-tests.mjs "<group>"`.
-// A group runs its files two at a time; PACKAGE_KIT_WORKERS overrides it.
+// One verify step's test files (scripts/test-groups.mjs) under node:test: `node scripts/run-tests.mjs <group>`.
+// Runs up to two test files concurrently by default.
 import { spawnSync } from 'node:child_process';
 import { TEST_GROUPS, testFile } from './test-groups.mjs';
 

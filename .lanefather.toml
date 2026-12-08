@@ -8,16 +8,344 @@ report_doc = "docs/agents/orchestration.md"
 queue_name = "screen-kit engineering queue"
 
 [checks]
-# package-kit's lane adapter (`package-kit hooks sync` writes it): it runs the verify steps of package-kit.config.mjs
-# that the lane's diff touches, under its own Slotfather lease named through PACKAGE_KIT_SLOT_*.
-verify = ".githooks/lane-check"
-slot_env = "PACKAGE_KIT_SLOT"
+# Captures, encoders and Remotion renders: two slots run two test groups side by side.
+slots = 2
+prepare = ["bun", "install", "--frozen-lockfile"]
+# Tracked paths no step reads; any other path no step owns runs the whole gate (test/verify-steps.test.mjs).
+inert = [
+  "LICENSE",
+  ".gitignore",
+  ".gitattributes",
+  "docs/agents/hooks.json",
+  "**/*.md",
+  "docs/research/**",
+  "tools/build-symbol-font.py",
+]
+# The gate's own configuration: a change to it triggers a full run with wave-0 canaries first.
+runner = ["scripts/verify.mjs", "scripts/step-inputs.mjs", "scripts/test-groups.mjs"]
+canary = ["gate-tests", "kit"]
 
 # The render and pipeline steps run real captures and encoders for over a minute: a lane check that selects one
 # leases at least two slots for it (times in docs/agents/checks.md, "Gate times").
 [checks.min_slots]
-"verify:render%20tests" = 2
-"verify:pipeline%20tests" = 2
+"render-tests" = 2
+"pipeline-tests" = 2
+
+[[checks.steps]]
+name = "changelogs"
+command = ["bun", "run", "check:changelogs"]
+cheap = true
+memory = 0.1
+timeout = 300
+inputs = ["CHANGELOG.md", "package.json", "bun.lock", "scripts/run-tests.mjs"]
+
+[[checks.steps]]
+name = "kit"
+command = ["bun", "run", "check:kit"]
+cheap = true
+memory = 0.1
+timeout = 300
+inputs = [".githooks/**", ".github/workflows/**", "package-kit.config.mjs", "package.json", "bun.lock", "scripts/run-tests.mjs"]
+
+[[checks.steps]]
+name = "lint"
+command = ["bun", "run", "lint"]
+cheap = true
+memory = 0.3
+timeout = 300
+inputs = ["src/**", "test/**", "tools/**", "scripts/**", "examples/**", ".oxlintrc.json", "package-kit.config.mjs", "package.json", "bun.lock"]
+
+[[checks.steps]]
+name = "gate-tests"
+command = ["node", "scripts/run-tests.mjs", "gate-tests"]
+cheap = true
+memory = 0.2
+timeout = 300
+inputs = [
+  ".lanefather.toml",
+  "bun.lock",
+  "package.json",
+  "scripts/run-tests.mjs",
+  "scripts/step-inputs.mjs",
+  "scripts/test-groups.mjs",
+  "scripts/verify.mjs",
+  "test/verify-steps.test.mjs",
+]
+
+[[checks.steps]]
+name = "terminal-tests"
+command = ["node", "scripts/run-tests.mjs", "terminal-tests"]
+memory = 0.5
+timeout = 300
+inputs = [
+  "bun.lock",
+  "fonts/**",
+  "package.json",
+  "scripts/run-tests.mjs",
+  "src/browser.mjs",
+  "src/images.mjs",
+  "src/internal/chromium.mjs",
+  "src/internal/fs-paths.mjs",
+  "src/internal/google-genai.mjs",
+  "src/internal/media.mjs",
+  "src/internal/remotion-retry.mjs",
+  "src/internal/terminal-raster.mjs",
+  "src/internal/truetype.mjs",
+  "src/internal/values.mjs",
+  "src/narration.mjs",
+  "src/remotion/Root.mjs",
+  "src/remotion/TimelineComposition.mjs",
+  "src/remotion/index.mjs",
+  "src/render-timeline.mjs",
+  "src/review-video.mjs",
+  "src/review.mjs",
+  "src/run.mjs",
+  "src/take-browser.mjs",
+  "src/terminal-record.py",
+  "src/terminal.mjs",
+  "src/timeline-scene.mjs",
+  "src/timeline.mjs",
+  "src/video.mjs",
+  "test/core-rerender.test.mjs",
+  "test/core.test.mjs",
+  "test/symbol-font.test.mjs",
+  "test/terminal-render.test.mjs",
+  "test/terminal.test.mjs",
+  "test/video.test.mjs",
+]
+
+[[checks.steps]]
+name = "browser-tests"
+command = ["node", "scripts/run-tests.mjs", "browser-tests"]
+memory = 0.3
+timeout = 300
+inputs = [
+  "bun.lock",
+  "fonts/**",
+  "package.json",
+  "scripts/run-tests.mjs",
+  "src/audio-mix.mjs",
+  "src/browser.mjs",
+  "src/images.mjs",
+  "src/internal/chromium.mjs",
+  "src/internal/fs-paths.mjs",
+  "src/internal/google-genai.mjs",
+  "src/internal/media.mjs",
+  "src/internal/remotion-retry.mjs",
+  "src/internal/terminal-raster.mjs",
+  "src/internal/truetype.mjs",
+  "src/internal/values.mjs",
+  "src/narration.mjs",
+  "src/remotion/Root.mjs",
+  "src/remotion/TimelineComposition.mjs",
+  "src/remotion/index.mjs",
+  "src/render-timeline.mjs",
+  "src/review-video.mjs",
+  "src/review.mjs",
+  "src/run.mjs",
+  "src/take-browser.mjs",
+  "src/terminal-record.py",
+  "src/terminal.mjs",
+  "src/timeline-scene.mjs",
+  "src/timeline.mjs",
+  "src/video.mjs",
+  "test/browser.test.mjs",
+  "test/take-browser.test.mjs",
+  "test/touch-input.test.mjs",
+]
+
+[[checks.steps]]
+name = "pipeline-tests"
+command = ["node", "scripts/run-tests.mjs", "pipeline-tests"]
+memory = 3.5
+timeout = 600
+inputs = [
+  ".github/workflows/**",
+  "bun.lock",
+  "examples/data-grid.screen-kit.mjs",
+  "examples/straylight.screen-kit.mjs",
+  "fonts/**",
+  "package.json",
+  "scripts/run-tests.mjs",
+  "src/assets.mjs",
+  "src/audio-mix.mjs",
+  "src/browser.mjs",
+  "src/catalog.mjs",
+  "src/cli.mjs",
+  "src/images.mjs",
+  "src/index.mjs",
+  "src/internal/chromium.mjs",
+  "src/internal/fs-paths.mjs",
+  "src/internal/google-genai.mjs",
+  "src/internal/media.mjs",
+  "src/internal/process-tree.mjs",
+  "src/internal/remotion-retry.mjs",
+  "src/internal/terminal-raster.mjs",
+  "src/internal/truetype.mjs",
+  "src/internal/values.mjs",
+  "src/narration.mjs",
+  "src/publish.mjs",
+  "src/remotion/Root.mjs",
+  "src/remotion/TimelineComposition.mjs",
+  "src/remotion/index.mjs",
+  "src/remotion/layout.mjs",
+  "src/render-timeline.mjs",
+  "src/review-video.mjs",
+  "src/review.mjs",
+  "src/run.mjs",
+  "src/take-browser.mjs",
+  "src/terminal-record.py",
+  "src/terminal.mjs",
+  "src/timeline-scene.mjs",
+  "src/timeline.mjs",
+  "src/video.mjs",
+  "test/architecture-foundation.test.mjs",
+  "test/architecture-seams.test.mjs",
+  "test/benchmark-pipeline.test.mjs",
+  "test/catalog.test.mjs",
+  "test/core-review.test.mjs",
+  "test/fixtures/benchmarks/data-grid-fixture.mjs",
+  "test/fixtures/benchmarks/recipes.mjs",
+  "test/fixtures/benchmarks/straylight-fixture.mjs",
+  "test/images.test.mjs",
+  "test/living-docs.test.mjs",
+  "test/publish.test.mjs",
+  "test/signal-teardown.test.mjs",
+  "test/timeline.test.mjs",
+  "test/wave7-regressions.test.mjs",
+]
+
+[[checks.steps]]
+name = "narration-tests"
+command = ["node", "scripts/run-tests.mjs", "narration-tests"]
+memory = 2.4
+timeout = 600
+inputs = [
+  "bun.lock",
+  "fonts/**",
+  "package.json",
+  "scripts/run-tests.mjs",
+  "src/assets.mjs",
+  "src/audio-mix.mjs",
+  "src/browser.mjs",
+  "src/cli.mjs",
+  "src/images.mjs",
+  "src/index.mjs",
+  "src/internal/chromium.mjs",
+  "src/internal/fs-paths.mjs",
+  "src/internal/google-genai.mjs",
+  "src/internal/media.mjs",
+  "src/internal/process-tree.mjs",
+  "src/internal/remotion-retry.mjs",
+  "src/internal/terminal-raster.mjs",
+  "src/internal/truetype.mjs",
+  "src/internal/values.mjs",
+  "src/narration.mjs",
+  "src/publish.mjs",
+  "src/remotion/Root.mjs",
+  "src/remotion/TimelineComposition.mjs",
+  "src/remotion/index.mjs",
+  "src/render-timeline.mjs",
+  "src/review-video.mjs",
+  "src/review.mjs",
+  "src/run.mjs",
+  "src/take-browser.mjs",
+  "src/terminal-record.py",
+  "src/terminal.mjs",
+  "src/timeline-scene.mjs",
+  "src/timeline.mjs",
+  "src/video.mjs",
+  "test/narration.test.mjs",
+]
+
+[[checks.steps]]
+name = "review-tests"
+command = ["node", "scripts/run-tests.mjs", "review-tests"]
+memory = 1.6
+timeout = 600
+inputs = [
+  "bun.lock",
+  "fonts/**",
+  "package.json",
+  "scripts/run-tests.mjs",
+  "src/assets.mjs",
+  "src/audio-mix.mjs",
+  "src/browser.mjs",
+  "src/images.mjs",
+  "src/index.mjs",
+  "src/internal/chromium.mjs",
+  "src/internal/fs-paths.mjs",
+  "src/internal/google-genai.mjs",
+  "src/internal/media.mjs",
+  "src/internal/remotion-retry.mjs",
+  "src/internal/terminal-raster.mjs",
+  "src/internal/truetype.mjs",
+  "src/internal/values.mjs",
+  "src/narration.mjs",
+  "src/publish.mjs",
+  "src/remotion/Root.mjs",
+  "src/remotion/TimelineComposition.mjs",
+  "src/remotion/index.mjs",
+  "src/remotion/layout.mjs",
+  "src/render-timeline.mjs",
+  "src/review-video.mjs",
+  "src/review.mjs",
+  "src/run.mjs",
+  "src/take-browser.mjs",
+  "src/terminal-record.py",
+  "src/terminal.mjs",
+  "src/timeline-scene.mjs",
+  "src/timeline.mjs",
+  "src/video.mjs",
+  "test/audio-mix.test.mjs",
+  "test/review-video.test.mjs",
+]
+
+[[checks.steps]]
+name = "render-tests"
+command = ["node", "scripts/run-tests.mjs", "render-tests"]
+memory = 3.5
+timeout = 600
+inputs = [
+  ".github/workflows/ci.yml",
+  "bun.lock",
+  "fonts/**",
+  "package.json",
+  "scripts/run-tests.mjs",
+  "src/assets.mjs",
+  "src/audio-mix.mjs",
+  "src/browser.mjs",
+  "src/cli.mjs",
+  "src/images.mjs",
+  "src/index.mjs",
+  "src/internal/chromium.mjs",
+  "src/internal/fs-paths.mjs",
+  "src/internal/google-genai.mjs",
+  "src/internal/media.mjs",
+  "src/internal/process-tree.mjs",
+  "src/internal/remotion-retry.mjs",
+  "src/internal/terminal-raster.mjs",
+  "src/internal/truetype.mjs",
+  "src/internal/values.mjs",
+  "src/narration.mjs",
+  "src/publish.mjs",
+  "src/remotion/Root.mjs",
+  "src/remotion/TimelineComposition.mjs",
+  "src/remotion/index.mjs",
+  "src/remotion/layout.mjs",
+  "src/render-timeline.mjs",
+  "src/review-video.mjs",
+  "src/review.mjs",
+  "src/run.mjs",
+  "src/take-browser.mjs",
+  "src/terminal-record.py",
+  "src/terminal.mjs",
+  "src/timeline-scene.mjs",
+  "src/timeline.mjs",
+  "src/video.mjs",
+  "test/remotion-retry.test.mjs",
+  "test/render-timeline.test.mjs",
+]
 
 [admission]
 provider = "slotfather"

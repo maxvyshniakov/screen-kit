@@ -4,13 +4,17 @@
 
 - Repository `maxvyshniakov/screen-kit`, public (owner-authorized 2026-11-05). Everyday destination: `dev`. `main`
   only for a release the owner asked for.
-- package-kit's reference-transaction hook refuses local commits on `dev` and `main`: work on a lane
+- Lanefather's `reference-transaction` hook (owned by `lanefather hooks sync`, along with `pre-push`; `package-kit hooks
+  sync` owns only `commit-msg`) refuses local commits on `dev` and `main`: work on a lane
   ([orchestration](orchestration.md)).
 
 ## Gate
 
-- The pre-push hook runs `bun run verify` on each pushed commit in a clean worktree, with the kit that commit pins
-  ([checks](checks.md#full-gate)). Do not run it by hand just before a push: the hook does.
+- The `pre-push` hook (`lanefather hooks sync`, invoking `lanefather hooks pre-push`) runs `lanefather verify` on each
+  pushed commit in a clean worktree ([checks](checks.md#full-gate)). Do not run it by hand just before a push: the hook
+  does.
+- Release-mode verification (`--release`) is enforced by `.github/workflows/release-npm.yml` (`bun run verify --
+  --release`) and `package-kit release-gate`.
 
 ## Push
 
