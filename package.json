@@ -73,7 +73,7 @@
     "sharp": "0.35.6"
   },
   "devDependencies": {
-    "@maxvyshniakov/package-kit": "1.0.1",
+    "@maxvyshniakov/package-kit": "https://registry.npmjs.org/@maxvyshniakov/package-kit/-/package-kit-1.3.0.tgz",
     "oxlint": "1.94.0"
   },
   "license": "MIT"
