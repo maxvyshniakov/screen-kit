@@ -224,12 +224,13 @@ test('an input after the command closed its terminal is refused, though the comm
 }));
 
 // Runs the driver with a Python that first executes `patch`. The orders arrive with the configuration; with `until`,
-// the capture ends once the output has that text, or after five seconds without it
-async function driver(cwd, { patch, command, orders = [], until, ...options }) {
+// the capture ends (by `finish`) once the output has that text, or after five seconds without it
+async function driver(cwd, { patch = '', command, orders = [], until, finish = child => child.stdin.write('{"end":true}\n'), ...options }) {
   const python = `import runpy, sys\nsys.argv = sys.argv[1:]\n${patch}\nrunpy.run_path(sys.argv[0], run_name='__main__')`;
   const child = spawn('python3', ['-c', python, fileURLToPath(new URL('../src/terminal-record.py', import.meta.url))], { cwd });
   let output = '', errors = '';
-  const end = () => child.stdin.write('{"end":true}\n');
+  let finished = false;
+  const end = () => { if (!finished) finish(child); finished = true; };
   const giveUp = until && setTimeout(end, 5000);
   child.stdout.on('data', chunk => { output += chunk; if (until && output.includes(until)) end(); });
   child.stderr.on('data', chunk => { errors += chunk; });
@@ -283,6 +284,43 @@ def look(r, w, x, timeout):
 subprocess.Popen, select.select = Command, look`;
   const { output } = await driver(cwd, { patch, until: '"exit"', command: 'import time; time.sleep(.3); print("ready")' });
   assert.match(output, /ready[\s\S]*"exit": 0/);
+}));
+
+test('cleanup signals no group once the pid of the exited command belongs to another process', () => inTemporary(async cwd => {
+  // Reports each signal to a group; `taken` makes the lookup of the reaped command's pid find a process
+  const patch = taken => String.raw`
+import os, sys
+signal_group, look = os.killpg, os.kill
+def killpg(group, number):
+    sys.stderr.write('killpg %d\n' % number)
+    return signal_group(group, number)
+os.killpg = killpg
+if ${taken ? 'True' : 'False'}:
+    os.kill = lambda pid, number: None if number == 0 else look(pid, number)`;
+  // The descendant outlives the command in its group
+  const command = 'import subprocess; from pathlib import Path; Path("child.pid").write_text(str(subprocess.Popen(["sleep", "60"]).pid)); print("ready")';
+  const childPid = async () => Number(await readFile(join(cwd, 'child.pid'), 'utf8'));
+  const reused = await driver(cwd, { patch: patch(true), command, until: '"exit"' });
+  process.kill(await childPid(), 'SIGKILL');
+  assert.equal(reused.code, 0, reused.errors);
+  assert.doesNotMatch(reused.errors, /killpg/);
+  const own = await driver(cwd, { patch: patch(false), command, until: '"exit"' });
+  assert.match(own.errors, /killpg 15/);
+  const pid = await childPid();
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'a descendant of the exited command is still cleaned up');
+}));
+
+test('a second SIGTERM does not cut the cleanup short', () => inTemporary(async cwd => {
+  const command = 'import os,signal,time; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); Path("child.pid").write_text(str(os.getpid())); print("ready", flush=True); time.sleep(60)';
+  const { code } = await driver(cwd, { command, until: 'ready', finish: child => {
+    child.kill('SIGTERM');
+    setTimeout(() => child.kill('SIGTERM'), 50);
+  } });
+  const pid = Number(await readFile(join(cwd, 'child.pid'), 'utf8'));
+  try {
+    assert.equal(code, 143);
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  } finally { try { process.kill(pid, 'SIGKILL'); } catch {} }
 }));
 
 test('an input is refused when the command closed its terminal and its last output is still unread', () => inTemporary(async cwd => {

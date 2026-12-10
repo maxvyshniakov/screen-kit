@@ -50,6 +50,35 @@ def terminal_name(master):
     return os.fsdecode(name)
 
 
+def process_exists(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def signal_group(process, number):
+    """Signal the command's process group; False when there is none of ours to signal.
+
+    The command may have been reaped minutes ago and its pid given to someone else. Neither macOS nor Linux gives out a
+    pid while a group with that id exists, so a process with a reaped command's pid means the group is not ours."""
+    if process.returncode is not None and process_exists(process.pid):
+        return False
+    try:
+        os.killpg(process.pid, number)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def stop(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(143)
+
+
 def record(config, leftover=b''):
     master, slave = pty.openpty()
     # The driver keeps the slave open too, to the end of the capture: macOS discards unread output once the last holder
@@ -209,31 +238,19 @@ def record(config, leftover=b''):
             summary['start'] = capture_start
         Path(config['actions']).write_text(json.dumps(summary, indent=2) + '\n')
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second one must not cut the cleanup short
         if process is not None:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
+            signal_group(process, signal.SIGTERM)
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+                signal_group(process, signal.SIGKILL)
                 process.wait()
             # The group can outlive its leader: a descendant may ignore TERM even
             # when wait() above succeeds. This is our own newly-created session.
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            signal_group(process, signal.SIGKILL)
             deadline = time.monotonic() + 1
-            while time.monotonic() < deadline:
-                try:
-                    os.killpg(process.pid, 0)
-                except (ProcessLookupError, PermissionError):
-                    break
+            while time.monotonic() < deadline and signal_group(process, 0):
                 time.sleep(.01)
         os.close(master)
         if slave is not None:
@@ -241,5 +258,5 @@ def record(config, leftover=b''):
 
 
 if __name__ == '__main__':
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGTERM, stop)
     record(*read_config())
