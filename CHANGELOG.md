@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Browser stills: `shots` takes several stills in one visit. Each shot runs its own `steps` from where the previous one left the page, with its own `clip`, `settle` and `ready`, and writes `<recipe>-<shot>`; `run.json` lists them as `outputs`.
+- Browser stills: `extension` runs a Chrome extension in the captured page, from a Chrome Web Store id (downloaded at its current version, which `run.json` records) or an unpacked folder.
+- Browser steps: `{ goto: url }` opens another page in the same visit, and `extension:/page.html` one of the extension's own pages. A click or hover target `{ word: 'coffee' }` points at a word inside running text, with `within`, `nth` and an `offset` from its centre.
+- Browser recipes: `images: 'best-effort'` waits up to 5 s for the images in view and goes on without the broken ones, for pages you do not control. The default, `'required'`, still fails on an image that does not load.
+- Browser stills: `quality` (1-100) writes a lossy WebP; without it WebP stays lossless.
+
 ## 0.4.0 - 2026-12-08
 
 - `screen-kit run` now accepts `review: { gaps: { maxDroppedFrames, maxGapMs, maxRawGaps } }` in config `defaults` and per recipe (recipe overrides `defaults` over built-in defaults), merges it into `reviewVideo`, validates bounds, and includes it in `recipeHash` so `--changed` and `status` detect review-threshold changes.

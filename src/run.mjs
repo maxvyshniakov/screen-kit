@@ -479,17 +479,22 @@ async function isRecipeUnchanged({
 
 /**
  * Every name a configuration's recipes write in the output directory, checked before anything is captured: a
- * recipe writes its own name (its take, its export), and a terminal recipe each of its outputs' names too. Two
- * recipes claiming one name would overwrite each other's files, whichever of them this run captures or reuses.
+ * recipe writes its own name (its take, its export), a terminal recipe each of its outputs' names and a browser
+ * recipe each of its shots' names too. Two recipes claiming one name would overwrite each other's files, whichever
+ * of them this run captures or reuses.
  */
 async function claimOutputNames(config) {
   const all = Object.keys(config.recipes).map(name => [name, { ...config.defaults, ...config.recipes[name] }]);
   const { terminalOutputNames } = all.some(([, recipe]) => recipe.source === 'terminal') ? await import('./terminal.mjs') : {};
+  const { shotNames } = all.some(([, recipe]) => recipe.source === 'browser' && recipe.shots) ? await import('./browser.mjs') : {};
   // A recipe this run does not select may be unfinished: its own name still counts, its outputs when they parse
-  const outputsOf = (recipe, name) => { try { return terminalOutputNames(recipe, name); } catch { return []; } };
+  const outputsOf = (recipe, name) => {
+    const namesOf = recipe.source === 'terminal' ? terminalOutputNames : recipe.source === 'browser' && recipe.shots ? shotNames : null;
+    try { return namesOf?.(recipe, name) ?? []; } catch { return []; }
+  };
   const owners = new Map();
   for (const [name, recipe] of all) {
-    const names = new Set([name, ...(recipe.source === 'terminal' ? outputsOf(recipe, name) : [])]);
+    const names = new Set([name, ...outputsOf(recipe, name)]);
     for (const claimed of names) {
       const owner = owners.get(claimed);
       if (owner !== undefined && owner !== name) throw Error(`recipes ${owner} and ${name} both write ${claimed}.*: rename one output`);
@@ -566,6 +571,8 @@ export async function captureRun({
         try {
           const video = ['mp4', 'webm'].includes(recipe.format ?? recipe.outputs?.[0]?.format);
           const browserTake = recipe.source === 'browser' && (video || recipe.captureMode !== undefined);
+          for (const key of ['extension', 'shots'])
+            if (browserTake && recipe[key] !== undefined) throw Error(`${name}: ${key} is for browser stills, not recorded takes`);
           const effectiveBase = recipe.base ?? config.server?.url;
           let artifact;
           if (browserTake) {
