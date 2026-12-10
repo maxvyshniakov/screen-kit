@@ -6,9 +6,11 @@
 - Lint: `bun run lint` (oxlint, [.oxlintrc.json](../../.oxlintrc.json): the correctness rules of the eslint, unicorn,
   oxc, node, promise and import plugins; test files may reach a module namespace by a computed name).
 - Changelog: `bun run check:changelogs` (format and versions); each commit's entry or `Changelog: none` trailer:
-  `bunx package-kit check-changelog-entries origin/dev..HEAD` (the commit-msg hook, and CI on Linux for the pushed range). Kit drift (managed hooks, workflow pins): `bun run check:kit`.
+  `bunx package-kit check-changelog-entries origin/dev..HEAD` (the commit-msg hook, and CI for the pushed range). Kit drift (managed hooks, workflow pins): `bun run check:kit`.
 - Terminal tests run real PTY applications and verify screen expectations and cleanup. Video tests encode and decode
   real files.
+- macOS runs only nightly in CI, so code that depends on the platform (`ps` and `osascript` output, paths, the PTY)
+  takes it as an input and gets a test with fake macOS input that also runs on Linux.
 
 ## Full gate
 - Declarative verification lives in [.lanefather.toml](../../.lanefather.toml) `[[checks.steps]]`: first the cheap tier
@@ -18,7 +20,8 @@
   Remotion, and encoders; four at once starve Chromium until a Remotion page load times out). The pre-push hook
   (`lanefather hooks pre-push`) runs `lanefather verify` on each pushed commit in a clean worktree; run it by hand only
   to reproduce a hook failure.
-- `bun run verify` runs [scripts/verify.mjs](../../scripts/verify.mjs) (used by CI and `package-kit release-gate`): it
+- `bun run verify` runs [scripts/verify.mjs](../../scripts/verify.mjs) (used by CI, on Linux for every push and on
+  macOS nightly ([publishing](publishing.md#ci)), and `package-kit release-gate`): it
   runs the same cheap-tier-first sequence under a two-slot Slotfather lease when `slotfather` is installed locally, or
   sequentially on CI without Slotfather.
 - A lane check (`lanefather check <id>`, via `lanefather verify` and `.lanefather.toml` `[[checks.steps]]`) runs the

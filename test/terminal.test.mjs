@@ -1,8 +1,10 @@
+import { spawn } from 'node:child_process';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { captureTerminalRecipe, keyInput, renderTerminalTake, stepInput, terminalTheme, terminalThemes } from '../src/terminal.mjs';
 import { captureRun } from '../src/run.mjs';
@@ -172,6 +174,180 @@ test('a command that prints and exits is captured; an input after its exit, or a
   await assert.rejects(captureTerminalRecipe({ name: 'crash', cwd, out: join(cwd, 'out'), recipe: { ...recipe, command: ['python3', '-c', 'import sys; print("oops"); sys.exit(2)'], steps: [{ waitFor: 'ready', timeout: 10 }] } }),
     /failed \(exit 2\)/);
   assert.ok(Date.now() - started < 5000, `failed after ${Date.now() - started} ms`);
+}));
+
+// The driver on a loaded machine: it first looks at the terminal a second after the command has exited. macOS has by
+// then discarded the output of a terminal nobody holds; the shim does the same, so Linux fails alike.
+const starvedPython = String.raw`#!/usr/bin/env python3
+import os, pty, runpy, select, subprocess, sys, time
+openpty, popen, wait = pty.openpty, subprocess.Popen, select.select
+terminal, child = [], []
+def open_terminal():
+    terminal.extend(openpty())
+    return tuple(terminal)
+class Command(popen):
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        child.append(self)
+def late(*args):
+    select.select = wait
+    child[0].wait()
+    time.sleep(1)
+    try:
+        os.fstat(terminal[1])
+    except OSError:
+        if wait([terminal[0]], [], [], 0)[0]:
+            try:
+                os.read(terminal[0], 65536)
+            except OSError:
+                pass
+    return wait(*args)
+pty.openpty, subprocess.Popen, select.select = open_terminal, Command, late
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+`;
+
+test('the output of a command that exits is captured however late the driver reads it', () => inTemporary(async cwd => {
+  const python = join(cwd, 'starved-python');
+  await writeFile(python, starvedPython, { mode: 0o755 });
+  const result = await captureTerminalRecipe({ name: 'starved', cwd, out: join(cwd, 'out'), recipe: {
+    command: ['python3', '-c', 'print("ready")'], python, columns: 20, rows: 3, format: 'cast', steps: [{ waitFor: 'ready', timeout: 3 }],
+  } });
+  assert.deepEqual(result.checkpoints.map(check => check.passed), [true]);
+}));
+
+test('an input after the command closed its terminal is refused, though the command still runs', () => inTemporary(async cwd => {
+  const command = ['python3', '-c', 'import os,time; print("ready", flush=True); [os.close(fd) for fd in (0, 1, 2)]; time.sleep(60)'];
+  await assert.rejects(captureTerminalRecipe({ name: 'closed', cwd, out: join(cwd, 'out'), recipe: {
+    command, columns: 20, rows: 3, format: 'cast', steps: [{ waitFor: 'ready' }, { hold: 0.3 }, { key: 'x' }],
+  } }), /closed its terminal before an input step/);
+}));
+
+// Runs the driver with a Python that first executes `patch`. The orders arrive with the configuration; with `until`,
+// the capture ends (by `finish`) once the output has that text, or after five seconds without it
+async function driver(cwd, { patch = '', command, orders = [], until, finish = child => child.stdin.write('{"end":true}\n'), ...options }) {
+  const python = `import runpy, sys\nsys.argv = sys.argv[1:]\n${patch}\nrunpy.run_path(sys.argv[0], run_name='__main__')`;
+  const child = spawn('python3', ['-c', python, fileURLToPath(new URL('../src/terminal-record.py', import.meta.url))], { cwd });
+  let output = '', errors = '';
+  let finished = false;
+  const end = () => { if (!finished) finish(child); finished = true; };
+  const giveUp = until && setTimeout(end, 5000);
+  child.stdout.on('data', chunk => { output += chunk; if (until && output.includes(until)) end(); });
+  child.stderr.on('data', chunk => { errors += chunk; });
+  const config = { command: ['python3', '-c', command], columns: 20, rows: 3, cwd, duration: 10, cast: join(cwd, 'take.cast'), actions: join(cwd, 'take.json'), ...options };
+  child.stdin.on('error', () => {});
+  child.stdin.write([config, ...orders].map(order => JSON.stringify(order) + '\n').join(''));
+  const code = await new Promise(done => child.on('close', done));
+  clearTimeout(giveUp);
+  return { code, output, errors };
+}
+
+test('the last output of a process that outlives the command is captured', () => inTemporary(async cwd => {
+  // Reopening a terminal takes long here, and what was written to it meanwhile is gone, as on macOS
+  const patch = String.raw`
+import os, pty, select, time
+openpty, reopen, master = pty.openpty, os.open, []
+def open_terminal():
+    pair = openpty()
+    master.append(pair[0])
+    return pair
+def late_open(path, *args, **options):
+    if str(path).startswith('/dev/') and master:
+        time.sleep(.5)
+        if select.select(master, [], [], 0)[0]:
+            try:
+                os.read(master[0], 65536)
+            except OSError:
+                pass
+    return reopen(path, *args, **options)
+pty.openpty, os.open = open_terminal, late_open`;
+  const { code, output, errors } = await driver(cwd, { patch, until: 'gc-final',
+    command: 'import subprocess; print("ready", flush=True); subprocess.Popen(["sh", "-c", "sleep 0.3; echo gc-final"])' });
+  assert.equal(code, 0, errors);
+  assert.match(output, /gc-final/);
+}));
+
+test('the exit is reported after the output the command left, not before it', () => inTemporary(async cwd => {
+  // The command prints and exits right after the driver has looked for output and found none
+  const patch = String.raw`
+import select, subprocess
+wait, child = select.select, []
+class Command(subprocess.Popen):
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        child.append(self)
+def look(r, w, x, timeout):
+    found = wait(r, w, x, timeout)
+    if timeout and not found[0]:
+        child[0].wait()
+    return found
+subprocess.Popen, select.select = Command, look`;
+  const { output } = await driver(cwd, { patch, until: '"exit"', command: 'import time; time.sleep(.3); print("ready")' });
+  assert.match(output, /ready[\s\S]*"exit": 0/);
+}));
+
+test('cleanup signals no group once the pid of the exited command belongs to another process', () => inTemporary(async cwd => {
+  // Reports each signal to a group; `taken` makes the lookup of the reaped command's pid find a process
+  const patch = taken => String.raw`
+import os, sys
+signal_group, look = os.killpg, os.kill
+def killpg(group, number):
+    sys.stderr.write('killpg %d\n' % number)
+    return signal_group(group, number)
+os.killpg = killpg
+if ${taken ? 'True' : 'False'}:
+    os.kill = lambda pid, number: None if number == 0 else look(pid, number)`;
+  // The descendant outlives the command in its group
+  const command = 'import subprocess; from pathlib import Path; Path("child.pid").write_text(str(subprocess.Popen(["sleep", "60"]).pid)); print("ready")';
+  const childPid = async () => Number(await readFile(join(cwd, 'child.pid'), 'utf8'));
+  const reused = await driver(cwd, { patch: patch(true), command, until: '"exit"' });
+  process.kill(await childPid(), 'SIGKILL');
+  assert.equal(reused.code, 0, reused.errors);
+  assert.doesNotMatch(reused.errors, /killpg/);
+  const own = await driver(cwd, { patch: patch(false), command, until: '"exit"' });
+  assert.match(own.errors, /killpg 15/);
+  const pid = await childPid();
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'a descendant of the exited command is still cleaned up');
+}));
+
+test('a second SIGTERM does not cut the cleanup short', () => inTemporary(async cwd => {
+  const command = 'import os,signal,time; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); Path("child.pid").write_text(str(os.getpid())); print("ready", flush=True); time.sleep(60)';
+  const { code } = await driver(cwd, { command, until: 'ready', finish: child => {
+    child.kill('SIGTERM');
+    setTimeout(() => child.kill('SIGTERM'), 50);
+  } });
+  const pid = Number(await readFile(join(cwd, 'child.pid'), 'utf8'));
+  try {
+    assert.equal(code, 143);
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  } finally { try { process.kill(pid, 'SIGKILL'); } catch {} }
+}));
+
+test('an input is refused when the command closed its terminal and its last output is still unread', () => inTemporary(async cwd => {
+  const patch = String.raw`
+import os, subprocess, time
+class Command(subprocess.Popen):
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        while not os.path.exists('closed'):
+            time.sleep(.01)
+subprocess.Popen = Command`;
+  const { code, errors } = await driver(cwd, { patch, orders: [{ input: 'x' }, { end: true }],
+    command: 'import os,time; print("ready", flush=True); [os.close(fd) for fd in (0, 1, 2)]; open("closed", "w").close(); time.sleep(60)' });
+  assert.equal(code, 1);
+  assert.match(errors, /closed its terminal before an input step/);
+}));
+
+test('an input reaches a command that prints without pause', () => inTemporary(async cwd => {
+  // The driver never finds the terminal quiet: it waits for the output that is always coming
+  const patch = String.raw`
+import select
+wait = select.select
+select.select = lambda r, w, x, timeout: wait(r, w, x, timeout or None)`;
+  const { code, errors } = await driver(cwd, { patch, maxBytes: 4 * 1024 * 1024, orders: [{ input: 'x' }, { end: true }],
+    command: 'while True: print("x" * 500)' });
+  assert.equal(code, 0, errors);
+  assert.equal(JSON.parse(await readFile(join(cwd, 'take.json'), 'utf8')).actions[0].input, 'x');
 }));
 
 test('a startCapture of its own marks the moment it is reached', () => inTemporary(async cwd => {

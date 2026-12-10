@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import test from 'node:test';
@@ -228,6 +228,35 @@ test('Linux Chromium fallback paths and non-darwin focus controller no-op', asyn
   assert.equal(await focus.captureFrontmost(), null);
   assert.equal(await focus.restoreFrontmost('com.example.App'), false);
   assert.equal(execCalled, false);
+});
+
+test('macOS Chromium paths: the Playwright cache in ~/Library/Caches first, then /Applications', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'screen-kit-mac-home-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cached = join(home, 'Library/Caches/ms-playwright/chromium-1200/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
+  await mkdir(dirname(cached), { recursive: true });
+  await writeFile(cached, '');
+  const installed = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const find = (exists) => resolveChromiumExecutable({ env: {}, platform: 'darwin', home, exists, playwrightChromium: { executablePath: () => '/missing/pw' } });
+  assert.equal(find((p) => p === installed || p.startsWith(home)), cached);
+  assert.equal(find((p) => p === installed), installed);
+  assert.throws(() => find((p) => p.startsWith('/usr/bin/')), /No local Chromium executable found/, 'a Linux path is no macOS browser');
+});
+
+test('macOS focus handback trims osascript output, never activates the capture browser and survives a refusal', async () => {
+  const calls = [];
+  const focus = createMacFocusController({ platform: 'darwin', runExec: async (file, args) => {
+    calls.push([file, args.at(-1)]);
+    return { stdout: '\n' };
+  } });
+  assert.equal(await focus.captureFrontmost(), null, 'no frontmost application prints an empty line');
+  assert.equal(await focus.restoreFrontmost('com.google.Chrome.for.testing'), false);
+  assert.equal(calls.length, 1);
+  assert.equal(await focus.restoreFrontmost('com.example.Editor'), true);
+  assert.deepEqual(calls[1], ['osascript', 'com.example.Editor']);
+  const refused = createMacFocusController({ platform: 'darwin', runExec: async () => { throw Error('osascript: not authorized'); } });
+  assert.equal(await refused.captureFrontmost(), null);
+  assert.equal(await refused.restoreFrontmost('com.example.Editor'), false);
 });
 
 test('quality mode configures Retina 2x headful occlusion flags, hands back focus, and cleans up', async (t) => {
