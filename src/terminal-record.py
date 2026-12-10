@@ -182,8 +182,10 @@ def record(config, leftover=b''):
                 read_output()
             if pending and (master not in readable or time.monotonic() - pending_since > .1):
                 flush()
-            if not exit_reported and master not in readable and process.poll() is not None:
-                # The controller learns of the exit now, not at a waitFor's timeout. A descendant may go on printing
+            if not exit_reported and process.poll() is not None:
+                # The controller learns of the exit now, not at a waitFor's timeout, and after the output the command
+                # left: it may have printed since the read above. A descendant may go on printing
+                drain()
                 if pending:
                     flush()
                 sys.stdout.write(json.dumps(dict(exit=process.returncode)) + '\n')

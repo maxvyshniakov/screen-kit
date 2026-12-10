@@ -266,6 +266,25 @@ pty.openpty, os.open = open_terminal, late_open`;
   assert.match(output, /gc-final/);
 }));
 
+test('the exit is reported after the output the command left, not before it', () => inTemporary(async cwd => {
+  // The command prints and exits right after the driver has looked for output and found none
+  const patch = String.raw`
+import select, subprocess
+wait, child = select.select, []
+class Command(subprocess.Popen):
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        child.append(self)
+def look(r, w, x, timeout):
+    found = wait(r, w, x, timeout)
+    if timeout and not found[0]:
+        child[0].wait()
+    return found
+subprocess.Popen, select.select = Command, look`;
+  const { output } = await driver(cwd, { patch, until: '"exit"', command: 'import time; time.sleep(.3); print("ready")' });
+  assert.match(output, /ready[\s\S]*"exit": 0/);
+}));
+
 test('an input is refused when the command closed its terminal and its last output is still unread', () => inTemporary(async cwd => {
   const patch = String.raw`
 import os, subprocess, time
