@@ -335,7 +335,7 @@ screen-kit render --input out/screens/takes/dashboard.cast --out demo.mp4 --fps 
 - **Architecture & Contracts:** [`docs/SPEC.md`](docs/SPEC.md)
 - **End-to-End Benchmarks:** [`docs/benchmarks.md`](docs/benchmarks.md)
 - **Example Recipes:** [`examples/straylight.screen-kit.mjs`](examples/straylight.screen-kit.mjs), [`examples/data-grid.screen-kit.mjs`](examples/data-grid.screen-kit.mjs)
-- **Verification Gate:** `bun run verify` runs the changelog and package-kit checks, `oxlint`, and the test suite in seven steps, on macOS and Linux CI; a lane check runs only the steps a change touches ([docs/agents/checks.md](docs/agents/checks.md)). Real browser tests are opt-in (`SCREEN_KIT_BROWSER_TESTS=1`).
+- **Verification Gate:** `bun run verify` runs the changelog and package-kit checks, `oxlint`, and the test suite in seven steps, in CI on Linux for every push and on macOS nightly; a lane check runs only the steps a change touches ([docs/agents/checks.md](docs/agents/checks.md)). Real browser tests are opt-in (`SCREEN_KIT_BROWSER_TESTS=1`).
 
 ## License
 

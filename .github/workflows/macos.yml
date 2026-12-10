@@ -1,0 +1,49 @@
+# The full gate on macOS, apart from ci.yml: a hosted macOS runner that never arrives ends a job as cancelled after
+# 15 minutes, which must not fail a push or a pull request, while a macOS test failure must stay a red run. GitHub
+# runs the schedule from the default branch (dev). For another branch, such as main before a release:
+#   gh workflow run macos.yml --repo maxvyshniakov/screen-kit --ref main
+name: macOS
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install system tools
+        run: brew install ffmpeg
+
+      - name: Verify system tools
+        run: |
+          python3 --version
+          ffmpeg -version | head -n 1
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Verify
+        run: bun run verify

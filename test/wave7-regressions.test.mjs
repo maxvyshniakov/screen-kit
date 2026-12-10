@@ -663,9 +663,17 @@ test('Finding #6 & #16: offline Kokoro guardrail never calls Gemini in auto alig
   }
 });
 
+test('a push needs no macOS runner, and a macOS failure is a red run of its own', async () => {
+  const [ci, macos] = await Promise.all(['ci.yml', 'macos.yml'].map(file => readFile(resolve(REPO_ROOT, '.github/workflows', file), 'utf8')));
+  assert.doesNotMatch(ci, /runs-on:.*macos|os:.*macos/);
+  assert.match(macos, /schedule:[\s\S]*workflow_dispatch:[\s\S]*runs-on: macos-latest[\s\S]*run: bun run verify/);
+  assert.doesNotMatch(macos, /^ {2}(push|pull_request):/m);
+  assert.doesNotMatch(ci + macos, /continue-on-error/);
+});
+
 test('Finding #7 & #8: CI downloads no unpinned terminal renderer; publishYouTube preserves videoId and URL on partial caption/thumbnail failure', async () => {
   // Terminal takes render in-process (src/internal/terminal-raster.mjs): CI fetches no agg or gif2webp binary at all
-  for (const workflow of ['ci.yml', 'release-npm.yml']) {
+  for (const workflow of ['ci.yml', 'macos.yml', 'release-npm.yml']) {
     const yaml = await readFile(resolve(REPO_ROOT, '.github/workflows', workflow), 'utf8');
     assert.doesNotMatch(yaml, /\bagg\b|gif2webp|releases\/latest\/download/);
   }

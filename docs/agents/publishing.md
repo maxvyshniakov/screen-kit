@@ -23,12 +23,18 @@
 
 ## CI
 
-- `.github/workflows/ci.yml` runs `bun run verify` on macOS and Linux for pushes to `dev` and `main` and for pull
-  requests. Follow the pushed SHA's checks to their result: `gh run list -R maxvyshniakov/screen-kit --commit <sha>`.
+- `.github/workflows/ci.yml` runs `bun run verify` and the changelog-entry check on Linux for pushes to `dev` and
+  `main` and for pull requests, and blocks them. Follow the pushed SHA's run to its result:
+  `gh run list -R maxvyshniakov/screen-kit --workflow ci.yml --commit <sha>`.
+- `.github/workflows/macos.yml` runs the same gate on macOS every night from `dev`, the default branch, and on demand:
+  `gh workflow run macos.yml -R maxvyshniakov/screen-kit --ref <branch>`. It blocks nothing. A red run in "Verify" is a
+  defect to fix; a run cancelled with no steps after 15 minutes only found no hosted runner.
 
 ## Release
 
 - Owner's explicit authorization for each npm publish.
+- No push waits for macOS: look at the last nightly run first (`gh run list -R maxvyshniakov/screen-kit --workflow
+  macos.yml -L 1`).
 - Cut the version on a lane: `bun run release <patch|minor|major>` moves `## Unreleased` into the new version in
   `CHANGELOG.md` and sets `package.json`. Land, then `promote --ship`.
 - Publish from CI: `gh workflow run release-npm.yml -R maxvyshniakov/screen-kit --ref main` (npm trusted publishing,

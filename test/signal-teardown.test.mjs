@@ -323,6 +323,15 @@ test('shouldEnableSpawnfatherAdoption respects env overrides and test context', 
   );
 });
 
+test('parsePsLine reads macOS ps rows: padded days, application paths with spaces, a defunct process', () => {
+  // `LC_ALL=C TZ=UTC ps -axww` on macOS pads lstart with trailing spaces before the command
+  const helper = '/Applications/Google Chrome for Testing.app/Contents/Frameworks/Google Chrome for Testing Helper (Renderer).app/Contents/MacOS/Google Chrome for Testing Helper (Renderer) --type=renderer';
+  assert.deepEqual(parsePsLine(` 6081  6057  6057 S    Wed Dec  9 19:51:17 2026     ${helper}`),
+    { pid: 6081, ppid: 6057, pgid: 6057, stat: 'S', lstart: 'Wed Dec 9 19:51:17 2026', command: helper });
+  assert.deepEqual(parsePsLine('73120 73119 73119 Z+   Thu Dec 10 08:01:02 2026     <defunct>'),
+    { pid: 73120, ppid: 73119, pgid: 73119, stat: 'Z+', lstart: 'Thu Dec 10 08:01:02 2026', command: '<defunct>' });
+});
+
 test('collectOwnedTargets excludes ancestors, zombies, and PID-reused entries while including child groups', () => {
   const table = [
     parsePsLine('    1     0     1 Ss   Thu Dec  3 10:00:00 2026 /sbin/launchd'),
