@@ -174,6 +174,53 @@ test('a command that prints and exits is captured; an input after its exit, or a
   assert.ok(Date.now() - started < 5000, `failed after ${Date.now() - started} ms`);
 }));
 
+// The driver on a loaded machine: it first looks at the terminal a second after the command has exited. macOS has by
+// then discarded the output of a terminal nobody holds; the shim does the same, so Linux fails alike.
+const starvedPython = String.raw`#!/usr/bin/env python3
+import os, pty, runpy, select, subprocess, sys, time
+openpty, popen, wait = pty.openpty, subprocess.Popen, select.select
+terminal, child = [], []
+def open_terminal():
+    terminal.extend(openpty())
+    return tuple(terminal)
+class Command(popen):
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        child.append(self)
+def late(*args):
+    select.select = wait
+    child[0].wait()
+    time.sleep(1)
+    try:
+        os.fstat(terminal[1])
+    except OSError:
+        if wait([terminal[0]], [], [], 0)[0]:
+            try:
+                os.read(terminal[0], 65536)
+            except OSError:
+                pass
+    return wait(*args)
+pty.openpty, subprocess.Popen, select.select = open_terminal, Command, late
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+`;
+
+test('the output of a command that exits is captured however late the driver reads it', () => inTemporary(async cwd => {
+  const python = join(cwd, 'starved-python');
+  await writeFile(python, starvedPython, { mode: 0o755 });
+  const result = await captureTerminalRecipe({ name: 'starved', cwd, out: join(cwd, 'out'), recipe: {
+    command: ['python3', '-c', 'print("ready")'], python, columns: 20, rows: 3, format: 'cast', steps: [{ waitFor: 'ready', timeout: 3 }],
+  } });
+  assert.deepEqual(result.checkpoints.map(check => check.passed), [true]);
+}));
+
+test('an input after the command closed its terminal is refused, though the command still runs', () => inTemporary(async cwd => {
+  const command = ['python3', '-c', 'import os,time; print("ready", flush=True); [os.close(fd) for fd in (0, 1, 2)]; time.sleep(60)'];
+  await assert.rejects(captureTerminalRecipe({ name: 'closed', cwd, out: join(cwd, 'out'), recipe: {
+    command, columns: 20, rows: 3, format: 'cast', steps: [{ waitFor: 'ready' }, { hold: 0.3 }, { key: 'x' }],
+  } }), /closed its terminal before an input step/);
+}));
+
 test('a startCapture of its own marks the moment it is reached', () => inTemporary(async cwd => {
   const result = await captureTerminalRecipe({ name: 'later', cwd, out: join(cwd, 'out'), recipe: {
     command: ['python3', '-c', echo], columns: 20, rows: 3, format: 'webp', fps: 4,

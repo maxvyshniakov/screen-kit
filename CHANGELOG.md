@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Terminal captures no longer lose the output of a command that prints and exits at once on a loaded Mac, where the capture then timed out on an empty screen.
+
 ## 0.4.0 - 2026-12-08
 
 - `screen-kit run` now accepts `review: { gaps: { maxDroppedFrames, maxGapMs, maxRawGaps } }` in config `defaults` and per recipe (recipe overrides `defaults` over built-in defaults), merges it into `reviewVideo`, validates bounds, and includes it in `recipeHash` so `--changed` and `status` detect review-threshold changes.

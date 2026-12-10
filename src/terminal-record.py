@@ -38,6 +38,9 @@ def read_config():
 
 def record(config, leftover=b''):
     master, slave = pty.openpty()
+    # The driver keeps the slave open too, all through the command's life: macOS discards output still unread about
+    # half a second after the last holder closes, so a driver that a loaded machine kept waiting would read nothing
+    slave_name = os.ttyname(slave)
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', config['rows'], config['columns'], 0, 0))
     environment = dict(os.environ, TERM='xterm-256color', COLORTERM='truecolor')
     environment.update(config.get('env', {}))
@@ -68,9 +71,44 @@ def record(config, leftover=b''):
         sys.stdout.write(json.dumps(dict(t=event[0], o=text), ensure_ascii=False) + '\n')
         sys.stdout.flush()
 
+    def read_output():
+        nonlocal pending, pending_since, byte_count, terminal_open
+        try:
+            chunk = os.read(master, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            chunk = b''
+        if not chunk:
+            terminal_open = False
+            return
+        if not pending:
+            pending_since = time.monotonic()
+        pending += chunk
+        byte_count += len(chunk)
+        if byte_count > config.get('maxBytes', 32 * 1024 * 1024):
+            raise RuntimeError('terminal output exceeded maxBytes')
+
+    def output_waiting():
+        return bool(select.select([master], [], [], 0)[0])
+
+    def probe_terminal():
+        """With every output read, let go of the slave for a moment: the master ends only if nobody else holds it."""
+        nonlocal slave
+        if not terminal_open or output_waiting():
+            return
+        os.close(slave)
+        slave = None
+        if output_waiting():
+            read_output()
+        if terminal_open:
+            slave = os.open(slave_name, os.O_RDWR | os.O_NOCTTY)
+
     def act(step, elapsed):
         if step.get('input') and process.poll() is not None:
             raise RuntimeError(f'terminal command exited (exit {process.returncode}) before an input step')
+        if step.get('input'):
+            probe_terminal()
         if step.get('input') and not terminal_open:
             raise RuntimeError('terminal command closed its terminal before an input step')
         if step.get('input'):
@@ -99,8 +137,6 @@ def record(config, leftover=b''):
     try:
         process = subprocess.Popen(config['command'], cwd=config['cwd'], env=environment,
                                    stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
-        os.close(slave)
-        slave = None
         while True:
             elapsed = time.monotonic() - started
             if end_at is not None and elapsed >= end_at:
@@ -120,21 +156,10 @@ def record(config, leftover=b''):
                     raise RuntimeError('terminal capture controller went away')
                 commands += data
             if master in readable:
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError as error:
-                    if error.errno != errno.EIO:
-                        raise
-                    chunk = b''
-                if chunk:
-                    if not pending:
-                        pending_since = time.monotonic()
-                    pending += chunk
-                    byte_count += len(chunk)
-                    if byte_count > config.get('maxBytes', 32 * 1024 * 1024):
-                        raise RuntimeError('terminal output exceeded maxBytes')
-                else:
-                    terminal_open = False
+                read_output()
+            elif process.poll() is not None:
+                # The command is gone: the terminal ends once its output is read and no descendant holds it
+                probe_terminal()
             if pending and (master not in readable or time.monotonic() - pending_since > .1):
                 flush()
             if not terminal_open and not exit_reported and process.poll() is not None:
