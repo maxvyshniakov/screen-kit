@@ -1,8 +1,10 @@
+import { spawn } from 'node:child_process';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { captureTerminalRecipe, keyInput, renderTerminalTake, stepInput, terminalTheme, terminalThemes } from '../src/terminal.mjs';
 import { captureRun } from '../src/run.mjs';
@@ -219,6 +221,76 @@ test('an input after the command closed its terminal is refused, though the comm
   await assert.rejects(captureTerminalRecipe({ name: 'closed', cwd, out: join(cwd, 'out'), recipe: {
     command, columns: 20, rows: 3, format: 'cast', steps: [{ waitFor: 'ready' }, { hold: 0.3 }, { key: 'x' }],
   } }), /closed its terminal before an input step/);
+}));
+
+// Runs the driver with a Python that first executes `patch`. The orders arrive with the configuration; with `until`,
+// the capture ends once the output has that text, or after five seconds without it
+async function driver(cwd, { patch, command, orders = [], until, ...options }) {
+  const python = `import runpy, sys\nsys.argv = sys.argv[1:]\n${patch}\nrunpy.run_path(sys.argv[0], run_name='__main__')`;
+  const child = spawn('python3', ['-c', python, fileURLToPath(new URL('../src/terminal-record.py', import.meta.url))], { cwd });
+  let output = '', errors = '';
+  const end = () => child.stdin.write('{"end":true}\n');
+  const giveUp = until && setTimeout(end, 5000);
+  child.stdout.on('data', chunk => { output += chunk; if (until && output.includes(until)) end(); });
+  child.stderr.on('data', chunk => { errors += chunk; });
+  const config = { command: ['python3', '-c', command], columns: 20, rows: 3, cwd, duration: 10, cast: join(cwd, 'take.cast'), actions: join(cwd, 'take.json'), ...options };
+  child.stdin.on('error', () => {});
+  child.stdin.write([config, ...orders].map(order => JSON.stringify(order) + '\n').join(''));
+  const code = await new Promise(done => child.on('close', done));
+  clearTimeout(giveUp);
+  return { code, output, errors };
+}
+
+test('the last output of a process that outlives the command is captured', () => inTemporary(async cwd => {
+  // Reopening a terminal takes long here, and what was written to it meanwhile is gone, as on macOS
+  const patch = String.raw`
+import os, pty, select, time
+openpty, reopen, master = pty.openpty, os.open, []
+def open_terminal():
+    pair = openpty()
+    master.append(pair[0])
+    return pair
+def late_open(path, *args, **options):
+    if str(path).startswith('/dev/') and master:
+        time.sleep(.5)
+        if select.select(master, [], [], 0)[0]:
+            try:
+                os.read(master[0], 65536)
+            except OSError:
+                pass
+    return reopen(path, *args, **options)
+pty.openpty, os.open = open_terminal, late_open`;
+  const { code, output, errors } = await driver(cwd, { patch, until: 'gc-final',
+    command: 'import subprocess; print("ready", flush=True); subprocess.Popen(["sh", "-c", "sleep 0.3; echo gc-final"])' });
+  assert.equal(code, 0, errors);
+  assert.match(output, /gc-final/);
+}));
+
+test('an input is refused when the command closed its terminal and its last output is still unread', () => inTemporary(async cwd => {
+  const patch = String.raw`
+import os, subprocess, time
+class Command(subprocess.Popen):
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        while not os.path.exists('closed'):
+            time.sleep(.01)
+subprocess.Popen = Command`;
+  const { code, errors } = await driver(cwd, { patch, orders: [{ input: 'x' }, { end: true }],
+    command: 'import os,time; print("ready", flush=True); [os.close(fd) for fd in (0, 1, 2)]; open("closed", "w").close(); time.sleep(60)' });
+  assert.equal(code, 1);
+  assert.match(errors, /closed its terminal before an input step/);
+}));
+
+test('an input reaches a command that prints without pause', () => inTemporary(async cwd => {
+  // The driver never finds the terminal quiet: it waits for the output that is always coming
+  const patch = String.raw`
+import select
+wait = select.select
+select.select = lambda r, w, x, timeout: wait(r, w, x, timeout or None)`;
+  const { code, errors } = await driver(cwd, { patch, maxBytes: 4 * 1024 * 1024, orders: [{ input: 'x' }, { end: true }],
+    command: 'while True: print("x" * 500)' });
+  assert.equal(code, 0, errors);
+  assert.equal(JSON.parse(await readFile(join(cwd, 'take.json'), 'utf8')).actions[0].input, 'x');
 }));
 
 test('a startCapture of its own marks the moment it is reached', () => inTemporary(async cwd => {

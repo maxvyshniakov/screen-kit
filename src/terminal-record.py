@@ -37,6 +37,9 @@ def read_config():
     return json.loads(line), rest
 
 
+DRAIN_BYTES = 256 * 1024
+
+
 def terminal_name(master):
     """The slave's path, from the master. Not os.ttyname: on macOS it scans /dev and fails while other terminals come and go."""
     ptsname = ctypes.CDLL(None, use_errno=True).ptsname
@@ -49,8 +52,8 @@ def terminal_name(master):
 
 def record(config, leftover=b''):
     master, slave = pty.openpty()
-    # The driver keeps the slave open too, all through the command's life: macOS discards output still unread about
-    # half a second after the last holder closes, so a driver that a loaded machine kept waiting would read nothing
+    # The driver keeps the slave open too, to the end of the capture: macOS discards unread output once the last holder
+    # has closed it, so a driver that a loaded machine kept waiting would read nothing
     slave_name = terminal_name(master)
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', config['rows'], config['columns'], 0, 0))
     environment = dict(os.environ, TERM='xterm-256color', COLORTERM='truecolor')
@@ -67,7 +70,7 @@ def record(config, leftover=b''):
     commands = leftover
     capture_start = None
     byte_count = 0
-    # Open until the command and every process that inherited the terminal have gone and their output is read
+    # Until the master ends, which it can only do while the driver does not hold the slave, or when macOS revokes it
     terminal_open = True
     exit_reported = False
 
@@ -100,29 +103,38 @@ def record(config, leftover=b''):
         if byte_count > config.get('maxBytes', 32 * 1024 * 1024):
             raise RuntimeError('terminal output exceeded maxBytes')
 
-    def output_waiting():
-        return bool(select.select([master], [], [], 0)[0])
+    def drain():
+        """Read the output there is: True once none is waiting (or the terminal ended), False for a command that keeps
+        printing. DRAIN_BYTES is more than a terminal holds, so a command that has closed it never gets that far."""
+        stop = byte_count + DRAIN_BYTES
+        while terminal_open and select.select([master], [], [], 0)[0]:
+            if byte_count >= stop:
+                return False
+            read_output()
+        return True
 
     def probe_terminal():
-        """With every output read, let go of the slave for a moment: the master ends only if nobody else holds it."""
+        """Before an input: let go of the slave for a moment, so the master ends if the command has closed its terminal.
+
+        Only then. A process that writes and goes while nobody holds the slave can lose its output on macOS; here that
+        ends the master too, and the capture fails with the reason. After the command's exit the slave stays held."""
         nonlocal slave
-        if not terminal_open or output_waiting():
+        if not drain() or not terminal_open:
             return
-        os.close(slave)
-        slave = None
-        if output_waiting():
-            read_output()
+        held, slave = slave, None  # cleared first: a SIGTERM in between must not close it twice
+        os.close(held)
+        drain()
         if terminal_open:
             slave = os.open(slave_name, os.O_RDWR | os.O_NOCTTY)
 
     def act(step, elapsed):
-        if step.get('input') and process.poll() is not None:
-            raise RuntimeError(f'terminal command exited (exit {process.returncode}) before an input step')
         if step.get('input'):
-            probe_terminal()
-        if step.get('input') and not terminal_open:
-            raise RuntimeError('terminal command closed its terminal before an input step')
-        if step.get('input'):
+            if process.poll() is None:
+                probe_terminal()
+            if process.poll() is not None:
+                raise RuntimeError(f'terminal command exited (exit {process.returncode}) before an input step')
+            if not terminal_open:
+                raise RuntimeError('terminal command closed its terminal before an input step')
             os.write(master, step['input'].encode())
         action_entry = dict(at=round(elapsed, 3), input=step.get('input', ''))
         for key in ('label', 'narration', 'kind'):
@@ -168,13 +180,10 @@ def record(config, leftover=b''):
                 commands += data
             if master in readable:
                 read_output()
-            elif process.poll() is not None:
-                # The command is gone: the terminal ends once its output is read and no descendant holds it
-                probe_terminal()
             if pending and (master not in readable or time.monotonic() - pending_since > .1):
                 flush()
-            if not terminal_open and not exit_reported and process.poll() is not None:
-                # Its output is all out: the controller learns of the exit now, not at a waitFor's timeout
+            if not exit_reported and master not in readable and process.poll() is not None:
+                # The controller learns of the exit now, not at a waitFor's timeout. A descendant may go on printing
                 if pending:
                     flush()
                 sys.stdout.write(json.dumps(dict(exit=process.returncode)) + '\n')
@@ -201,7 +210,7 @@ def record(config, leftover=b''):
         if process is not None:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             try:
                 process.wait(timeout=2)
