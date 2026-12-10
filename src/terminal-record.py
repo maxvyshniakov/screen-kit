@@ -9,6 +9,7 @@ output is drained, stdout gets {"exit": status}, and the steps go on against its
 after the exit, or an exit with a nonzero status, fails the capture.
 """
 import codecs
+import ctypes
 import errno
 import fcntl
 import json
@@ -36,11 +37,21 @@ def read_config():
     return json.loads(line), rest
 
 
+def terminal_name(master):
+    """The slave's path, from the master. Not os.ttyname: on macOS it scans /dev and fails while other terminals come and go."""
+    ptsname = ctypes.CDLL(None, use_errno=True).ptsname
+    ptsname.restype = ctypes.c_char_p
+    name = ptsname(master)
+    if name is None:
+        raise OSError(ctypes.get_errno(), 'ptsname failed')
+    return os.fsdecode(name)
+
+
 def record(config, leftover=b''):
     master, slave = pty.openpty()
     # The driver keeps the slave open too, all through the command's life: macOS discards output still unread about
     # half a second after the last holder closes, so a driver that a loaded machine kept waiting would read nothing
-    slave_name = os.ttyname(slave)
+    slave_name = terminal_name(master)
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', config['rows'], config['columns'], 0, 0))
     environment = dict(os.environ, TERM='xterm-256color', COLORTERM='truecolor')
     environment.update(config.get('env', {}))
