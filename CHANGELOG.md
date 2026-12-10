@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Terminal captures no longer lose the output of a command that prints and exits at once on a loaded Mac, where the capture then timed out on an empty screen.
+- A timeline render, preview or still no longer fails with `You specified port … but it is not available`: each Remotion call takes its own port just before it starts, and a call whose port was taken in between runs again on another one, up to three attempts.
 
 ## 0.4.0 - 2026-12-08
 

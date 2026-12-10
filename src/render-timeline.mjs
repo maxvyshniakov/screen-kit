@@ -651,11 +651,7 @@ function assertValidColorSpaceOption(colorSpace) {
   }
 }
 
-/**
- * Shared Remotion 4 render session lifecycle owning `mkdtemp`, deduplicated media & variant
- * staging, single Rspack `bundle()`, lazy sRGB / Display P3 browser pool, symmetric `AbortSignal`
- * listener cleanup, and temporary directory teardown.
- */
+/** A port free right now on 127.0.0.1. Something else may take it before its user binds it. */
 function allocateFreePort() {
   return new Promise((resolvePort, reject) => {
     const srv = createServer();
@@ -672,6 +668,11 @@ function allocateFreePort() {
   });
 }
 
+/**
+ * Shared Remotion 4 render session lifecycle owning `mkdtemp`, deduplicated media & variant
+ * staging, single Rspack `bundle()`, lazy sRGB / Display P3 browser pool, symmetric `AbortSignal`
+ * listener cleanup, and temporary directory teardown.
+ */
 async function withRemotionSession(
   {
     prefix = 'screen-kit-remotion-',
@@ -801,11 +802,8 @@ async function withRemotionSession(
     });
 
     throwIfAborted();
-    const port = await allocateFreePort();
-
     return await runFn({
       serveUrl,
-      port,
       tempOutputsDir,
       stagedVariants,
       stagedTimeline: stagedVariants.get('default'),
@@ -813,8 +811,9 @@ async function withRemotionSession(
       getChromiumOptionsForColorSpace,
       cancelSignal: remotionCancel?.cancelSignal,
       throwIfAborted,
-      // Every Remotion call goes through this: a page that got no navigation response is opened again, never
-      // after the session's signal aborts (internal/remotion-retry.mjs)
+      // Every Remotion call goes through this: each gets a port of its own, and a call whose port was taken first or
+      // whose page got no navigation response runs again, never after the session's signal aborts
+      // (internal/remotion-retry.mjs)
       remotion: (call, options) => runRemotion(call, options, { signal, throwIfAborted, freshPort: allocateFreePort }),
     });
   } finally {
@@ -874,7 +873,6 @@ export async function renderTimeline({
     },
     async ({
       serveUrl,
-      port,
       tempOutputsDir,
       stagedTimeline,
       getBrowserForColorSpace,
@@ -906,7 +904,6 @@ export async function renderTimeline({
 
         const composition = await remotion(selectComposition, {
           serveUrl,
-          port,
           id: COMPOSITION_ID,
           inputProps,
           puppeteerInstance: browser,
@@ -926,7 +923,6 @@ export async function renderTimeline({
           const frame = Math.min(maxFrame, Math.max(0, Math.round((target.posterTime ?? 0) * composition.fps)));
           await remotion(renderStill, {
             serveUrl,
-            port,
             composition,
             inputProps,
             frame,
@@ -977,7 +973,6 @@ export async function renderTimeline({
             : undefined;
           await remotion(renderMedia, {
             serveUrl,
-            port,
             composition,
             inputProps,
             codec: target.codec,
@@ -1130,7 +1125,6 @@ export async function renderTimelineStills({
     },
     async ({
       serveUrl,
-      port,
       tempOutputsDir,
       stagedVariants,
       getBrowserForColorSpace,
@@ -1162,7 +1156,6 @@ export async function renderTimelineStills({
         };
         const composition = await remotion(selectComposition, {
           serveUrl,
-          port,
           id: COMPOSITION_ID,
           inputProps,
           puppeteerInstance: browser,
@@ -1197,7 +1190,6 @@ export async function renderTimelineStills({
 
         await remotion(renderStill, {
           serveUrl,
-          port,
           composition,
           inputProps,
           frame,
@@ -1436,7 +1428,6 @@ export async function renderTimelinePreview({
     },
     async ({
       serveUrl,
-      port,
       tempOutputsDir,
       stagedTimeline,
       getBrowserForColorSpace,
@@ -1461,7 +1452,6 @@ export async function renderTimelinePreview({
 
       const composition = await remotion(selectComposition, {
         serveUrl,
-        port,
         id: COMPOSITION_ID,
         inputProps,
         puppeteerInstance: browser,
@@ -1478,7 +1468,6 @@ export async function renderTimelinePreview({
         const tempStillFile = join(tempOutputsDir, target.filename);
         await remotion(renderStill, {
           serveUrl,
-          port,
           composition,
           inputProps,
           frame,
