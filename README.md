@@ -238,6 +238,9 @@ recipes: {
   `name`, `steps`, `clip`, `settle`, `ready`; the rest is the recipe's.
 - `{ word, within, nth, offset }` targets a word in running text, which has no element of its own. `offset` moves the
   point from the word's centre, to reach what an extension draws beside it inside a closed shadow root.
+- `{ drag: { from, to } }` presses, moves and releases, as a reader selecting text does. With `edge: 'start'` or `'end'` a
+  word target means that edge instead of the centre, so
+  `{ drag: { from: { word: 'filtered out', edge: 'start' }, to: { word: 'filtered out', edge: 'end' } } }` selects the phrase.
 - On a site you do not control, `images: 'best-effort'` keeps one dead image from failing the capture.
 - `{ clickExtensionIcon: true }` presses the extension's toolbar icon. An icon that opens a popup has no page to
   photograph there: open the popup's own page with `{ goto: 'extension:/popup.html' }`.

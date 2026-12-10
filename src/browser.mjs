@@ -133,11 +133,12 @@ function formatKeyChord(rawKey, rawModifiers = []) {
 
 const isWordTarget = target => Boolean(target) && typeof target === 'object' && typeof target.word === 'string';
 
-/** The centre of a word in running text, which no locator can name, moved by the target's `offset`. */
-async function wordPoint(page, { word, within = 'body', nth = 0, offset, timeout = 10000 }) {
+/** A word or phrase in running text, which no locator can name: its centre or an `edge`, moved by the target's `offset`. */
+async function wordPoint(page, { word, within = 'body', nth = 0, edge, offset, timeout = 10000 }) {
   if (!word.trim()) throw Error('Word target must be non-empty');
   if (!Number.isInteger(nth) || nth < 0) throw Error('Word target nth must be a nonnegative integer');
-  const point = await page.waitForFunction(({ word, within, nth }) => {
+  if (edge !== undefined && !['start', 'end'].includes(edge)) throw Error(`Word target edge must be 'start' or 'end', not ${JSON.stringify(edge)}`);
+  const point = await page.waitForFunction(({ word, within, nth, edge }) => {
     const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'gu');
     let seen = 0;
     const visited = new Set();
@@ -152,17 +153,20 @@ async function wordPoint(page, { word, within = 'body', nth = 0, offset, timeout
           range.setStart(node, match.index);
           range.setEnd(node, match.index + match[0].length);
           if (!range.getClientRects().length || seen++ !== nth) continue;
-          let box = range.getClientRects()[0];
+          // A phrase can wrap: it starts on its first line and ends on its last.
+          const line = () => [...range.getClientRects()].at(edge === 'end' ? -1 : 0);
+          let box = line();
           if (box.top < 0 || box.bottom > innerHeight || box.left < 0 || box.right > innerWidth) {
             node.parentElement.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-            box = range.getClientRects()[0];
+            box = line();
           }
-          return [box.x + box.width / 2, box.y + box.height / 2];
+          const x = edge === 'start' ? box.left : edge === 'end' ? box.right : box.x + box.width / 2;
+          return [x, box.y + box.height / 2];
         }
       }
     }
     return null;
-  }, { word, within, nth }, { timeout }).then(handle => handle.jsonValue(), (error) => {
+  }, { word, within, nth, edge }, { timeout }).then(handle => handle.jsonValue(), (error) => {
     if (error?.name !== 'TimeoutError') throw error;
     throw Error(`No visible word "${word}" in ${within}${nth ? ` (nth ${nth})` : ''}`);
   });
@@ -174,6 +178,18 @@ async function wordPoint(page, { word, within = 'body', nth = 0, offset, timeout
 async function pointOf(page, target) {
   if (isPointTarget(target)) return toPoint(target);
   return isWordTarget(target) ? wordPoint(page, target) : null;
+}
+
+/** Where a drag starts or ends: a point or word as it is, else the middle of the element. */
+async function dragPoint(page, target) {
+  const point = await pointOf(page, target);
+  if (point) return point;
+  const locator = resolveLocator(page, target);
+  await locator.scrollIntoViewIfNeeded({ timeout: target.timeout ?? 10000 });
+  const box = await locator.boundingBox();
+  if (!box) throw Error(`Nothing to drag at ${JSON.stringify(target)}`);
+  const move = toPositionOption(target.offset) ?? { x: box.width / 2, y: box.height / 2 };
+  return [box.x + move.x, box.y + move.y];
 }
 
 function isPointTarget(target) {
@@ -563,6 +579,18 @@ export async function createBrowserCapture({
         timeout: target?.timeout ?? action.timeout ?? 10000,
         ...(position ? { position } : {}),
       });
+    }
+
+    if (action.drag !== undefined) {
+      const { from, to, button = 'left' } = action.drag ?? {};
+      if (from === undefined || to === undefined) throw Error(`drag needs from and to: ${JSON.stringify(action)}`);
+      await dragPoint(page, from);
+      const end = await dragPoint(page, to);
+      const start = await dragPoint(page, from); // Finding the end may have scrolled the page.
+      await page.mouse.move(...start);
+      await page.mouse.down({ button });
+      await page.mouse.move(...end, { steps: 12 });
+      return page.mouse.up({ button });
     }
 
     if (action.hover !== undefined || (action.move !== undefined && typeof action.move !== 'boolean') || stepKind === 'hover' || stepKind === 'move') {

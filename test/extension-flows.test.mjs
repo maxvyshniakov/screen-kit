@@ -140,6 +140,36 @@ test('a flow with an extension yields one still per shot from a single visit', {
   } }), /flow, shot missing: No visible word "tea"/);
 });
 
+test('a drag selects exactly the words between two edges, also across lines', {
+  skip: !process.env.SCREEN_KIT_BROWSER_TESTS,
+}, async (t) => {
+  const cwd = await scratch(t);
+  const server = createServer((request, response) => {
+    response.setHeader('content-type', 'text/html');
+    response.end(`<!doctype html><body style="margin:0;background:white;height:3000px"><p style="margin-top:1500px;width:120px">
+Coffee is steeped in hot water before being filtered out. It is <b>served</b> hot.</p>
+<script>addEventListener('mouseup', (event) => {
+  const text = getSelection().toString();
+  if (event.isTrusted) document.body.style.background = { 'filtered out': 'lime', 'before being filtered out. It is served': 'blue' }[text] ?? 'red';
+})</script>`);
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  t.after(() => server.close());
+  let takes = 0; // sharp caches by path, so each take gets its own file.
+  const capture = (drag) => captureBrowserRecipe({ cwd, out: join(cwd, 'out'), name: `drag-${++takes}`, scale: 1, recipe: {
+    url: `http://127.0.0.1:${server.address().port}/`, viewport: [320, 240], clip: '{ x: 200, y: 0, width: 100, height: 40 }',
+    steps: [{ drag }],
+  } });
+
+  const phrase = { word: 'filtered out' };
+  const [red, green, blue] = await centreColour((await capture({ from: { ...phrase, edge: 'start' }, to: { ...phrase, edge: 'end' } })).file);
+  assert.ok(green > 200 && red < 160 && blue < 160, `one phrase: ${[red, green, blue]}`);
+  const across = await centreColour((await capture({ from: { word: 'before', edge: 'start' }, to: { word: 'served', edge: 'end' } })).file);
+  assert.ok(across[2] > 200 && across[0] < 90 && across[1] < 90, `several lines and elements: ${across}`);
+  await assert.rejects(capture({ from: phrase }), /drag needs from and to/);
+  await assert.rejects(capture({ from: { ...phrase, edge: 'left' }, to: phrase }), /edge must be/);
+});
+
 test('best-effort images let a page with a dead image through, required ones do not', {
   skip: !process.env.SCREEN_KIT_BROWSER_TESTS,
 }, async (t) => {
