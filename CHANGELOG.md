@@ -2,8 +2,13 @@
 
 ## Unreleased
 
+## 0.4.1 - 2026-12-10
+
 - Terminal captures no longer lose the output of a command that prints and exits at once on a loaded Mac, where the capture then timed out on an empty screen.
 - A timeline render, preview or still no longer fails with `You specified port … but it is not available`: each Remotion call takes its own port just before it starts, and a call whose port was taken in between runs again on another one, up to three attempts.
+- A cancelled timeline render now reports the abort, not the `Target closed` or `got cancelled` error of the browser it closed.
+- A terminal command that exits with an error now fails the capture at once, even while a process it started still holds the terminal.
+- Stopping a terminal capture cleans up to the end when a second SIGTERM arrives, and no longer signals a process group whose id the system has given to another program.
 
 ## 0.4.0 - 2026-12-08
 
