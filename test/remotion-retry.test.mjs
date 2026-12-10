@@ -70,6 +70,17 @@ test('an abort that fails a render is reported as the abort, not as its closed b
     /Timeline render aborted/);
 });
 
+test('an abort is reported whatever the call failed with, on the last attempt and while the tabs are listed', async () => {
+  for (const [error, attempts] of [[Error('Target closed'), 3], [Error('renderStill() got cancelled'), 3], [noResponse(), 1]]) {
+    const controller = new AbortController();
+    const call = async () => { controller.abort(Error('Timeline render aborted')); throw error; };
+    await assert.rejects(runRemotion(call, {}, { attempts, delayMs: 1, signal: controller.signal }), /Timeline render aborted/, error.message);
+  }
+  const controller = new AbortController();
+  const browser = { pages: async () => { controller.abort(Error('Timeline render aborted')); throw Error('Target closed'); } };
+  await assert.rejects(runRemotion(async () => assert.fail('called'), { puppeteerInstance: browser }, { signal: controller.signal }), /Timeline render aborted/);
+});
+
 test('an aborted session starts no call, even one Remotion cannot cancel (selectComposition)', async () => {
   const { calls, call } = flaky(0);
   const controller = new AbortController();

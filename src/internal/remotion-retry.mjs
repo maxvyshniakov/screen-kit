@@ -39,8 +39,8 @@ export async function runRemotion(call, options, { attempts = 3, delayMs = 500, 
     try {
       return await call(port === undefined ? options : { ...options, port });
     } catch (error) {
+      throwIfAborted(); // whatever the call failed with, retryable or not: an abort closes its browser
       if (attempt >= attempts || !(isMissingNavigationResponse(error) || (freshPort && isPortTaken(error)))) throw error;
-      throwIfAborted();
       if (before) for (const page of await openTabs()) if (!before.has(page)) await page.close().catch(() => {});
       throwIfAborted();
       onRetry?.(error, attempt);
