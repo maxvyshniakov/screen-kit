@@ -62,6 +62,14 @@ test('an abort during the pause before a retry runs nothing more', async () => {
   assert.ok(Date.now() - started < 2000, 'the pause ends with the abort');
 });
 
+test('an abort that fails a render is reported as the abort, not as its closed browser', async () => {
+  const controller = new AbortController();
+  const browser = { pages: async () => { if (controller.signal.aborted) throw Error('Target closed'); return []; } };
+  const call = async () => { controller.abort(Error('Timeline render aborted')); throw noResponse(); };
+  await assert.rejects(runRemotion(call, { puppeteerInstance: browser }, { delayMs: 1, signal: controller.signal, onRetry: () => assert.fail('retried') }),
+    /Timeline render aborted/);
+});
+
 test('an aborted session starts no call, even one Remotion cannot cancel (selectComposition)', async () => {
   const { calls, call } = flaky(0);
   const controller = new AbortController();
