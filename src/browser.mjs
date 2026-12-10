@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
 import { stack } from './images.mjs';
 import { resolveChromiumExecutable } from './internal/chromium.mjs';
-import { launchWithExtension, prepareExtension } from './internal/extension.mjs';
+import { clickExtensionIcon, launchWithExtension, prepareExtension } from './internal/extension.mjs';
 
 export { resolveChromiumExecutable };
 
@@ -321,6 +321,7 @@ export async function createBrowserCapture({
   let activeContext = null;
   let closeExtensionContext = null;
   let extensionOrigin = null;
+  let extensionWorker = null;
   const extensions = new Map();
 
   const onSignalAbort = () => {
@@ -369,6 +370,7 @@ export async function createBrowserCapture({
     activeContext = null;
     closeExtensionContext = null;
     extensionOrigin = null;
+    extensionWorker = null;
     if (closeExtension) await closeExtension();
     else await ctx.close().catch(() => {});
   }
@@ -390,6 +392,7 @@ export async function createBrowserCapture({
     activeContext = session.context;
     closeExtensionContext = session.close;
     extensionOrigin = session.origin;
+    extensionWorker = session.worker;
     if (signal?.aborted) {
       await closeActiveContext();
       throw toAbortError(signal);
@@ -501,6 +504,10 @@ export async function createBrowserCapture({
     }
 
     if (action.goto !== undefined) return goTo(page, action.goto, action);
+    if (action.clickExtensionIcon) {
+      await page.bringToFront();
+      return clickExtensionIcon(extensionWorker);
+    }
 
     const stepKind = typeof action.type === 'string' && [
       'click', 'dblclick', 'hover', 'move', 'fill', 'key', 'eval', 'wait', 'pause',

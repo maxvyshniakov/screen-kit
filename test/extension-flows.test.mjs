@@ -24,9 +24,12 @@ async function fixtureExtension(dir) {
   await writeFile(join(dir, 'manifest.json'), JSON.stringify({
     manifest_version: 3, name: 'Fixture', version: '1.2.3',
     background: { service_worker: 'worker.js' },
+    action: {}, permissions: ['scripting'], host_permissions: ['http://*/*'],
     content_scripts: [{ matches: ['http://*/*'], js: ['content.js'] }],
   }));
-  await writeFile(join(dir, 'worker.js'), 'self.addEventListener("install", () => {});');
+  await writeFile(join(dir, 'worker.js'), `chrome.action.onClicked.addListener((tab) => chrome.scripting.executeScript({
+  target: { tabId: tab.id }, func: () => { document.body.style.background = 'rgb(255, 0, 255)'; },
+}));`);
   await writeFile(join(dir, 'content.js'), `document.addEventListener('dblclick', () => {
   const word = getSelection().toString().trim();
   document.body.style.background = word === 'beverage' ? 'rgb(0, 128, 0)' : 'rgb(255, 0, 0)';
@@ -115,18 +118,20 @@ test('a flow with an extension yields one still per shot from a single visit', {
     shots: [
       { name: 'before' },
       { name: 'marked', steps: [{ click: { word: 'beverage' }, clickCount: 2 }], clip: '{ x: 0, y: 0, width: 100, height: 40 }' },
+      { name: 'icon', steps: [{ clickExtensionIcon: true }, { wait: 500 }], clip: '{ x: 0, y: 0, width: 100, height: 40 }' },
       { name: 'own-page', steps: [{ goto: 'extension:/page.html' }] },
     ],
   } });
 
   assert.equal(visits, 1, 'later shots continue the first visit');
-  assert.deepEqual(result.outputs.map(({ file }) => file.split('/').at(-1)), ['flow-before.webp', 'flow-marked.webp', 'flow-own-page.webp']);
-  assert.deepEqual((await readdir(join(cwd, 'out'))).sort(), ['flow-before.webp', 'flow-marked.webp', 'flow-own-page.webp']);
+  assert.deepEqual(result.outputs.map(({ file }) => file.split('/').at(-1)), ['flow-before.webp', 'flow-marked.webp', 'flow-icon.webp', 'flow-own-page.webp']);
+  assert.deepEqual((await readdir(join(cwd, 'out'))).sort(), ['flow-before.webp', 'flow-icon.webp', 'flow-marked.webp', 'flow-own-page.webp']);
   assert.deepEqual(result.source.extension, { version: '1.2.3' });
   assert.deepEqual([result.outputs[1].width, result.outputs[1].height], [100, 40]);
-  const [before, marked, own] = await Promise.all(result.outputs.map(({ file }) => centreColour(file)));
+  const [before, marked, icon, own] = await Promise.all(result.outputs.map(({ file }) => centreColour(file)));
   assert.ok(before.every((channel) => channel > 240), 'nothing happened yet');
   assert.ok(marked[1] > 90 && marked[0] < 40 && marked[2] < 40, `the whole word below the fold was selected: ${marked}`);
+  assert.ok(icon[0] > 200 && icon[2] > 200 && icon[1] < 60, `the toolbar icon reached the page: ${icon}`);
   assert.ok(own[2] > 200 && own[0] < 60 && own[1] < 60, `the extension's own page opened: ${own}`);
 
   await assert.rejects(captureBrowserRecipe({ cwd, out: join(cwd, 'out'), name: 'flow', scale: 1, recipe: {

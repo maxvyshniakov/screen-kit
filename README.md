@@ -239,6 +239,8 @@ recipes: {
 - `{ word, within, nth, offset }` targets a word in running text, which has no element of its own. `offset` moves the
   point from the word's centre, to reach what an extension draws beside it inside a closed shadow root.
 - On a site you do not control, `images: 'best-effort'` keeps one dead image from failing the capture.
+- `{ clickExtensionIcon: true }` presses the extension's toolbar icon. An icon that opens a popup has no page to
+  photograph there: open the popup's own page with `{ goto: 'extension:/popup.html' }`.
 - A store id is downloaded at its current version on every capture, into a throwaway profile; `run.json` records the
   version. Extensions need Playwright's Chromium: Google Chrome ignores `--load-extension`.
 

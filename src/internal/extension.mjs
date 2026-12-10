@@ -77,17 +77,33 @@ export async function launchWithExtension({ chromium, extension, launch, context
       args: [...(launch.args ?? []), `--disable-extensions-except=${extension.dir}`, `--load-extension=${extension.dir}`],
     });
     let origin = null;
+    let worker = null;
     if (extension.hasWorker) {
-      const worker = context.serviceWorkers()[0]
+      worker = context.serviceWorkers()[0]
         ?? await context.waitForEvent('serviceworker', { timeout: WORKER_TIMEOUT }).catch(() => null);
       if (!worker)
         throw Error('The extension did not start. Google Chrome ignores --load-extension: use Playwright\'s Chromium (bunx playwright-core install chromium)');
       origin = new URL(worker.url()).origin;
       if (origin === 'null') origin = `chrome-extension://${new URL(worker.url()).host}`;
     }
-    return { context, origin, close };
+    return { context, origin, worker, close };
   } catch (error) {
     await close();
     throw error;
   }
+}
+
+/**
+ * What a click on the extension's toolbar icon does in the current tab. The toolbar is the browser's own window, out of
+ * any page's reach, so the extension gets the event Chrome would send it.
+ */
+export async function clickExtensionIcon(worker) {
+  if (!worker) throw Error('clickExtensionIcon needs a recipe with an extension that has a service worker');
+  const popup = await worker.evaluate(async () => {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const page = await chrome.action.getPopup({ tabId: tab.id });
+    if (!page) chrome.action.onClicked.dispatch(tab);
+    return page;
+  });
+  if (popup) throw Error(`This icon opens a popup: photograph it with { goto: 'extension:${new URL(popup).pathname}' }`);
 }
