@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
 import { stack } from './images.mjs';
 import { resolveChromiumExecutable } from './internal/chromium.mjs';
+import { clickExtensionIcon, launchWithExtension, prepareExtension, rejectStillsOnly } from './internal/extension.mjs';
 
 export { resolveChromiumExecutable };
 
@@ -103,7 +104,7 @@ export function storyUrl(base, recipe, theme) {
 }
 
 function validateName(name) {
-  if (!/^[\w][\w.-]*$/.test(name)) throw Error(`Invalid recipe name: ${name}`);
+  if (typeof name !== 'string' || !/^[\w][\w.-]*$/.test(name)) throw Error(`Invalid recipe name: ${name}`);
 }
 
 function normalizeColorScheme(theme) {
@@ -128,6 +129,91 @@ function formatKeyChord(rawKey, rawModifiers = []) {
     return [...modifiers, mainKey].join('+');
   }
   return [...modifiers, rawKey].join('+');
+}
+
+const isWordTarget = target => Boolean(target) && typeof target === 'object' && typeof target.word === 'string';
+
+/** A word or phrase in running text, which no locator can name: its centre or an `edge`, moved by the target's `offset`. */
+async function wordPoint(page, { word, within = 'body', nth = 0, edge, offset, timeout = 10000 }, { scroll = true } = {}) {
+  if (!word.trim()) throw Error('Word target must be non-empty');
+  if (!Number.isInteger(nth) || nth < 0) throw Error('Word target nth must be a nonnegative integer');
+  if (edge !== undefined && !['start', 'end'].includes(edge)) throw Error(`Word target edge must be 'start' or 'end', not ${JSON.stringify(edge)}`);
+  const point = await page.waitForFunction(({ word, within, nth, edge, scroll }) => {
+    const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'gu');
+    let seen = 0;
+    const visited = new Set();
+    for (const root of document.querySelectorAll(within)) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (visited.has(node) || ['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(node.parentElement?.tagName)) continue;
+        visited.add(node);
+        for (const match of node.data.matchAll(pattern)) {
+          const range = document.createRange();
+          range.setStart(node, match.index);
+          range.setEnd(node, match.index + match[0].length);
+          if (!range.getClientRects().length || seen++ !== nth) continue;
+          // A phrase can wrap: it starts on its first line and ends on its last.
+          const line = () => [...range.getClientRects()].at(edge === 'end' ? -1 : 0);
+          let box = line();
+          if (scroll && (box.top < 0 || box.bottom > innerHeight || box.left < 0 || box.right > innerWidth)) {
+            node.parentElement.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            box = line();
+          }
+          const x = edge === 'start' ? box.left : edge === 'end' ? box.right : box.x + box.width / 2;
+          return [x, box.y + box.height / 2];
+        }
+      }
+    }
+    return null;
+  }, { word, within, nth, edge, scroll }, { timeout }).then(handle => handle.jsonValue(), (error) => {
+    if (error?.name !== 'TimeoutError') throw error;
+    throw Error(`No visible word "${word}" in ${within}${nth ? ` (nth ${nth})` : ''}`);
+  });
+  const move = toPositionOption(offset) ?? { x: 0, y: 0 };
+  return [point[0] + move.x, point[1] + move.y];
+}
+
+/** A target's point when it is one (`[x, y]`, `{ x, y }`, `{ word }`), else null: use its locator. */
+async function pointOf(page, target, options) {
+  if (isPointTarget(target)) return toPoint(target);
+  return isWordTarget(target) ? wordPoint(page, target, options) : null;
+}
+
+/**
+ * Where a drag starts or ends: a point or word as it is, else the middle of the element. An element's `offset` counts
+ * from its top-left corner, as a click's does. With `scroll: false` the point may lie outside the window.
+ */
+async function dragPoint(page, target, { scroll = true } = {}) {
+  const point = await pointOf(page, target, { scroll });
+  if (point) return point;
+  const locator = resolveLocator(page, target);
+  if (scroll) await locator.scrollIntoViewIfNeeded({ timeout: target.timeout ?? 10000 });
+  else await locator.waitFor({ state: 'visible', timeout: target.timeout ?? 10000 });
+  const box = await locator.boundingBox();
+  if (!box) throw Error(`Nothing to drag at ${JSON.stringify(target)}`);
+  const move = toPositionOption(target.offset) ?? { x: box.width / 2, y: box.height / 2 };
+  return [box.x + move.x, box.y + move.y];
+}
+
+/**
+ * Both ends of a drag, measured at one scroll position: bring `from` into view, then, if `to` is out of it, scroll the
+ * window so the two share it. Ends further apart than the window cannot be dragged between without scrolling mid-drag.
+ */
+async function dragEnds(page, from, to) {
+  const start = await dragPoint(page, from);
+  const end = await dragPoint(page, to, { scroll: false });
+  const [width, height] = await page.evaluate(() => [innerWidth, innerHeight]);
+  const inside = ([x, y]) => x >= 0 && x <= width && y >= 0 && y <= height;
+  if (inside(start) && inside(end)) return [start, end];
+  await page.evaluate(([dx, dy]) => scrollBy({ left: dx, top: dy, behavior: 'instant' }), [
+    (start[0] + end[0] - width) / 2,
+    (start[1] + end[1] - height) / 2,
+  ]);
+  const ends = [await dragPoint(page, from, { scroll: false }), await dragPoint(page, to, { scroll: false })];
+  if (!ends.every(inside))
+    throw Error(`drag from ${JSON.stringify(from)} to ${JSON.stringify(to)}: the two ends do not fit in the window together`);
+  return ends;
 }
 
 function isPointTarget(target) {
@@ -241,6 +327,20 @@ function toPositionOption(offset) {
   return undefined;
 }
 
+/** The names a recipe's shots write, `<recipe>-<shot>`, checked before anything is captured. */
+export function shotNames(recipe, name) {
+  if (recipe.shots === undefined) return [];
+  if (!Array.isArray(recipe.shots) || !recipe.shots.length) throw Error('Browser shots must be a nonempty array');
+  const names = recipe.shots.map((shot) => {
+    if (!shot || typeof shot !== 'object' || Array.isArray(shot)) throw Error(`A shot is an object with a name, not ${JSON.stringify(shot)}`);
+    validateName(shot.name);
+    return `${name}-${shot.name}`;
+  });
+  const twice = names.find((item, index) => names.indexOf(item) !== index);
+  if (twice) throw Error(`Two shots write ${twice}: rename one`);
+  return names;
+}
+
 export async function createBrowserCapture({
   cwd = process.cwd(),
   out,
@@ -260,6 +360,10 @@ export async function createBrowserCapture({
 
   let browser = null;
   let activeContext = null;
+  let closeExtensionContext = null;
+  let extensionOrigin = null;
+  let extensionWorker = null;
+  const extensions = new Map();
 
   const onSignalAbort = () => {
     void close();
@@ -271,25 +375,32 @@ export async function createBrowserCapture({
     signal.addEventListener('abort', onSignalAbort, { once: true });
   }
 
-  async function ensureBrowser(recipe) {
-    if (signal?.aborted) throw toAbortError(signal);
-    if (browser) return browser;
-    const pw = playwright ?? await import('playwright-core');
-    const chromium = pw.chromium;
+  const launchOptions = (recipe, resolvedExecutable) => ({
+    headless,
+    handleSIGINT: false,
+    handleSIGTERM: false,
+    handleSIGHUP: false,
+    ...(resolvedExecutable ? { executablePath: resolvedExecutable } : {}),
+    args: [
+      '--force-color-profile=display-p3-d65',
+      ...(recipe?.browserArgs ?? []),
+    ],
+  });
+
+  /** Playwright's Chromium driver and the executable it launches. */
+  async function driver() {
+    const { chromium } = playwright ?? await import('playwright-core');
     const resolvedExecutable = playwright
       ? executablePath
       : resolveChromiumExecutable({ playwrightChromium: chromium, executablePath });
-    browser = await chromium.launch({
-      headless,
-      handleSIGINT: false,
-      handleSIGTERM: false,
-      handleSIGHUP: false,
-      ...(resolvedExecutable ? { executablePath: resolvedExecutable } : {}),
-      args: [
-        '--force-color-profile=display-p3-d65',
-        ...(recipe?.browserArgs ?? []),
-      ],
-    });
+    return { chromium, resolvedExecutable };
+  }
+
+  async function ensureBrowser(recipe) {
+    if (signal?.aborted) throw toAbortError(signal);
+    if (browser) return browser;
+    const { chromium, resolvedExecutable } = await driver();
+    browser = await chromium.launch(launchOptions(recipe, resolvedExecutable));
     if (signal?.aborted) {
       await close();
       throw toAbortError(signal);
@@ -301,8 +412,37 @@ export async function createBrowserCapture({
   async function closeActiveContext() {
     if (!activeContext) return;
     const ctx = activeContext;
+    const closeExtension = closeExtensionContext;
     activeContext = null;
-    await ctx.close().catch(() => {});
+    closeExtensionContext = null;
+    extensionOrigin = null;
+    extensionWorker = null;
+    if (closeExtension) await closeExtension();
+    else await ctx.close().catch(() => {});
+  }
+
+  /** A browser of its own with the recipe's extension running, and the tab it opened with. */
+  async function openExtensionContext(recipe, context) {
+    const { chromium, resolvedExecutable } = await driver();
+    if (!extensions.has(recipe.extension))
+      extensions.set(recipe.extension, await prepareExtension(recipe.extension, { cwd, ...(signal ? { signal } : {}) }));
+    const session = await launchWithExtension({
+      chromium,
+      extension: extensions.get(recipe.extension),
+      launch: launchOptions(recipe, resolvedExecutable),
+      context,
+      ...(signal ? { signal } : {}),
+    });
+    activeContext = session.context;
+    closeExtensionContext = session.close;
+    extensionOrigin = session.origin;
+    extensionWorker = session.worker;
+    if (signal?.aborted) {
+      await closeActiveContext();
+      throw toAbortError(signal);
+    }
+    await supervisor?.trackNewChildren({ adoptLabel: 'screen-kit browser' });
+    return session.page;
   }
 
   const evaluate = (page, code) => page.evaluate(`(async()=>{${code}})()`);
@@ -311,9 +451,11 @@ export async function createBrowserCapture({
     const selector = recipe.ready ?? (recipe.story ? '#storybook-root' : 'body');
     const timeout = recipe.readyTimeout ?? 20000;
     const checkStoryChildren = Boolean(recipe.story && !recipe.ready);
-    await page.evaluate(async ({ sel, limit, storyChildren }) => {
-      const until = async (test, label) => {
-        const deadline = Date.now() + limit;
+    const images = recipe.images ?? 'required';
+    if (!['required', 'best-effort'].includes(images)) throw Error(`images must be 'required' or 'best-effort', not ${JSON.stringify(images)}`);
+    await page.evaluate(async ({ sel, limit, imageLimit, storyChildren, imagesRequired }) => {
+      const until = async (test, label, within = limit) => {
+        const deadline = Date.now() + within;
         while (!test()) {
           if (Date.now() > deadline) throw Error('Capture readiness timed out: ' + label);
           await new Promise((r) => setTimeout(r, 50));
@@ -327,16 +469,54 @@ export async function createBrowserCapture({
         document.fonts.ready,
         new Promise((_, reject) => setTimeout(() => reject(Error('Fonts did not load')), limit)),
       ]);
+      if (!imagesRequired) {
+        // Somebody else's page: a tracker or a dead link must not stop the capture, so give what is in view a moment.
+        // An image still loading may have no size yet: its place on the page counts, not its box.
+        const inView = [...document.images].filter((image) => {
+          if (image.checkVisibility && !image.checkVisibility()) return false;
+          const box = image.getBoundingClientRect();
+          return box.bottom >= 0 && box.top <= innerHeight && box.right >= 0 && box.left <= innerWidth;
+        });
+        await until(() => inView.every((image) => image.complete), 'images', imageLimit).catch(() => {});
+        await Promise.allSettled(inView.filter((image) => image.naturalWidth).map((image) => image.decode()));
+        return true;
+      }
       for (const image of document.images) image.loading = 'eager';
       await until(() => [...document.images].every((i) => i.complete), 'images');
       if ([...document.images].some((i) => !i.naturalWidth)) throw Error('An image failed to load');
       await Promise.all([...document.images].map((i) => i.decode()));
       await new Promise((r) => setTimeout(r, 100));
       return true;
-    }, { sel: selector, limit: timeout, storyChildren: checkStoryChildren });
+    }, { sel: selector, limit: timeout, imageLimit: Math.min(timeout, 5000), storyChildren: checkStoryChildren, imagesRequired: images === 'required' });
   }
 
-  async function step(page, action) {
+  /**
+   * Opens `url`; `extension:/page.html` is a page of the recipe's extension, whose id differs per profile, and a
+   * relative URL is resolved against the page, as a link would be.
+   */
+  async function goTo(page, url, recipe = {}) {
+    const target = String(url);
+    if (target.startsWith('extension:') && !extensionOrigin) throw Error(`${target} needs a recipe with an extension`);
+    const href = target.startsWith('extension:')
+      ? new URL(target.slice('extension:'.length), `${extensionOrigin}/`).href
+      : URL.canParse(target) ? target : new URL(target, page.url()).href;
+    await page.goto(href, { waitUntil: 'load', timeout: recipe.gotoTimeout ?? Math.max(10000, recipe.readyTimeout ?? 30000) });
+    await ready(page, recipe);
+  }
+
+  /**
+   * How a `{ goto }` step waits for its page: the recipe's images and timeouts, unless the step gives its own. The
+   * recipe's `ready` selector and story belong to its first page, so only the step's own `ready` applies.
+   */
+  const gotoRecipe = (recipe, action) => {
+    const own = (key) => action[key] ?? recipe[key];
+    return Object.fromEntries(
+      [['images', own('images')], ['readyTimeout', own('readyTimeout')], ['gotoTimeout', own('gotoTimeout')], ['ready', action.ready]]
+        .filter(([, value]) => value !== undefined),
+    );
+  };
+
+  async function step(page, action, recipe = {}) {
     if (Array.isArray(action)) {
       const [cmd, first, second] = action;
       if (cmd === 'click') {
@@ -384,7 +564,13 @@ export async function createBrowserCapture({
     }
 
     if (action.command) {
-      return step(page, action.command);
+      return step(page, action.command, recipe);
+    }
+
+    if (action.goto !== undefined) return goTo(page, action.goto, gotoRecipe(recipe, action));
+    if (action.clickExtensionIcon) {
+      await page.bringToFront();
+      return clickExtensionIcon(extensionWorker);
     }
 
     const stepKind = typeof action.type === 'string' && [
@@ -432,10 +618,8 @@ export async function createBrowserCapture({
       const target = action.click ?? action.target;
       const clickCount = action.clickCount ?? (stepKind === 'dblclick' ? 2 : 1);
       const button = action.button ?? 'left';
-      if (isPointTarget(target)) {
-        const [x, y] = toPoint(target);
-        return page.mouse.click(x, y, { button, clickCount });
-      }
+      const point = await pointOf(page, target);
+      if (point) return page.mouse.click(...point, { button, clickCount });
       const position = toPositionOption(action.offset ?? target?.offset);
       return resolveLocator(page, target).click({
         button,
@@ -445,12 +629,20 @@ export async function createBrowserCapture({
       });
     }
 
+    if (action.drag !== undefined) {
+      const { from, to, button = 'left' } = action.drag ?? {};
+      if (from === undefined || to === undefined) throw Error(`drag needs from and to: ${JSON.stringify(action)}`);
+      const [start, end] = await dragEnds(page, from, to);
+      await page.mouse.move(...start);
+      await page.mouse.down({ button });
+      await page.mouse.move(...end, { steps: 12 });
+      return page.mouse.up({ button });
+    }
+
     if (action.hover !== undefined || (action.move !== undefined && typeof action.move !== 'boolean') || stepKind === 'hover' || stepKind === 'move') {
       const target = action.hover ?? action.to ?? action.target ?? action.move;
-      if (isPointTarget(target)) {
-        const [x, y] = toPoint(target);
-        return page.mouse.move(x, y);
-      }
+      const point = await pointOf(page, target);
+      if (point) return page.mouse.move(...point);
       const position = toPositionOption(action.offset ?? target?.offset);
       return resolveLocator(page, target).hover({
         timeout: target?.timeout ?? action.timeout ?? 10000,
@@ -533,19 +725,26 @@ export async function createBrowserCapture({
       throw Error('Browser scale must be positive');
     }
 
-    const activeBrowser = await ensureBrowser(recipe);
-    await closeActiveContext();
-    activeContext = await activeBrowser.newContext({
+    const contextOptions = {
       viewport: { width: Math.round(width), height: Math.round(height) },
       deviceScaleFactor: effectiveScale,
       colorScheme: normalizeColorScheme(theme),
-    });
+    };
+    let firstPage = null;
+    if (recipe.extension) {
+      await closeActiveContext();
+      firstPage = await openExtensionContext(recipe, contextOptions);
+    } else {
+      const activeBrowser = await ensureBrowser(recipe);
+      await closeActiveContext();
+      activeContext = await activeBrowser.newContext(contextOptions);
+    }
 
-    const page = await activeContext.newPage();
-    await page.goto(url, { waitUntil: 'load', timeout: recipe.gotoTimeout ?? Math.max(10000, recipe.readyTimeout ?? 30000) });
-    await ready(page, recipe);
-    for (const action of recipe.prepare ?? []) await step(page, action);
-    for (const action of recipe.setup ?? []) await step(page, action);
+    // A browser of its own opens with a tab: use it, or the extension's toolbar acts on a blank one.
+    const page = firstPage ?? await activeContext.newPage();
+    await goTo(page, url, recipe);
+    for (const action of recipe.prepare ?? []) await step(page, action, recipe);
+    for (const action of recipe.setup ?? []) await step(page, action, recipe);
     return page;
   }
 
@@ -554,67 +753,73 @@ export async function createBrowserCapture({
     const effectiveViewport = viewport ?? [1440, 810];
     const page = await open(url, effectiveViewport, recipe, theme, effectiveScale);
     try {
-      for (const action of recipe.steps ?? []) {
-        if (signal?.aborted) throw toAbortError(signal);
-        await step(page, action);
-      }
-      if (signal?.aborted) throw toAbortError(signal);
-      await page.mouse.move(0, 0);
-      await sleep(recipe.settle ?? 500, signal);
-      if (signal?.aborted) throw toAbortError(signal);
-      await ready(page, recipe); // Interactions may have mounted new fonts or images.
-      if (signal?.aborted) throw toAbortError(signal);
-      if (!recipe.clip) {
-        await page.screenshot({ path: file, type: 'png' });
-        return;
-      }
-      const crop = await evaluate(page, `${helpers}\nreturn (${recipe.clip});`);
-      const bands = Array.isArray(crop) ? crop : [crop];
-      if (
-        !bands.length ||
-        bands.some((band) =>
-          !band ||
-          !['x', 'y', 'width', 'height'].every((key) => Number.isFinite(band[key])) ||
-          band.width <= 0 ||
-          band.height <= 0
-        )
-      ) {
-        throw Error('Invalid crop rectangles');
-      }
-      const bottom = Math.max(...bands.map((band) => band.y + band.height));
-      const full = `${file}.full.png`;
-      try {
-        await page.screenshot({
-          path: full,
-          type: 'png',
-          fullPage: bottom > effectiveViewport[1],
-        });
-        const fullBuffer = await readFile(full);
-        const pageMeta = await sharp(fullBuffer).metadata();
-        const pieces = await Promise.all(bands.map(async (band) => {
-          const left = Math.max(0, Math.round(band.x * effectiveScale));
-          const top = Math.max(0, Math.round(band.y * effectiveScale));
-          const right = Math.min(pageMeta.width, Math.round((band.x + band.width) * effectiveScale));
-          const end = Math.min(pageMeta.height, Math.round((band.y + band.height) * effectiveScale));
-          if (right <= left || end <= top) throw Error('Crop is outside the captured page');
-          return sharp(fullBuffer)
-            .keepIccProfile()
-            .extract({ left, top, width: right - left, height: end - top })
-            .png()
-            .toBuffer();
-        }));
-        if (signal?.aborted) throw toAbortError(signal);
-        await stack(pieces, file);
-      } finally {
-        await rm(full, { force: true });
-      }
+      await still(page, effectiveViewport, recipe, file, effectiveScale);
     } finally {
       await closeActiveContext();
     }
   }
 
+  /** Runs the recipe's steps in the open page, then saves what it shows. */
+  async function still(page, effectiveViewport, recipe, file, effectiveScale) {
+    for (const action of recipe.steps ?? []) {
+      if (signal?.aborted) throw toAbortError(signal);
+      await step(page, action, recipe);
+    }
+    if (signal?.aborted) throw toAbortError(signal);
+    await page.mouse.move(0, 0);
+    await sleep(recipe.settle ?? 500, signal);
+    if (signal?.aborted) throw toAbortError(signal);
+    await ready(page, recipe); // Interactions may have mounted new fonts or images.
+    if (signal?.aborted) throw toAbortError(signal);
+    if (!recipe.clip) {
+      await page.screenshot({ path: file, type: 'png' });
+      return;
+    }
+    const crop = await evaluate(page, `${helpers}\nreturn (${recipe.clip});`);
+    const bands = Array.isArray(crop) ? crop : [crop];
+    if (
+      !bands.length ||
+      bands.some((band) =>
+        !band ||
+        !['x', 'y', 'width', 'height'].every((key) => Number.isFinite(band[key])) ||
+        band.width <= 0 ||
+        band.height <= 0
+      )
+    ) {
+      throw Error('Invalid crop rectangles');
+    }
+    const bottom = Math.max(...bands.map((band) => band.y + band.height));
+    const full = `${file}.full.png`;
+    try {
+      await page.screenshot({
+        path: full,
+        type: 'png',
+        fullPage: bottom > effectiveViewport[1],
+      });
+      const fullBuffer = await readFile(full);
+      const pageMeta = await sharp(fullBuffer).metadata();
+      const pieces = await Promise.all(bands.map(async (band) => {
+        const left = Math.max(0, Math.round(band.x * effectiveScale));
+        const top = Math.max(0, Math.round(band.y * effectiveScale));
+        const right = Math.min(pageMeta.width, Math.round((band.x + band.width) * effectiveScale));
+        const end = Math.min(pageMeta.height, Math.round((band.y + band.height) * effectiveScale));
+        if (right <= left || end <= top) throw Error('Crop is outside the captured page');
+        return sharp(fullBuffer)
+          .keepIccProfile()
+          .extract({ left, top, width: right - left, height: end - top })
+          .png()
+          .toBuffer();
+      }));
+      if (signal?.aborted) throw toAbortError(signal);
+      await stack(pieces, file);
+    } finally {
+      await rm(full, { force: true });
+    }
+  }
+
   async function captureVideo(name, recipe, base) {
     if (signal?.aborted) throw toAbortError(signal);
+    rejectStillsOnly(name, recipe);
     if (recipe.frame || recipe.clip || (recipe.themes?.length ?? 1) > 1) {
       throw Error('Video capture currently needs one uncropped browser viewport');
     }
@@ -668,7 +873,7 @@ export async function createBrowserCapture({
           await sleep(Math.max(0, at * 1000 - (performance.now() - start)), signal);
           if (signal?.aborted) throw toAbortError(signal);
           const actionAt = (performance.now() - start) / 1000;
-          await step(page, action);
+          await step(page, action, recipe);
           events.push({ at: Math.max(actionAt, (performance.now() - start) / 1000), action });
           previous = at;
         }
@@ -725,6 +930,7 @@ export async function createBrowserCapture({
     if (requestedFormat !== undefined && !['webp', 'png'].includes(requestedFormat)) {
       throw Error(`Unsupported browser format: ${requestedFormat}`);
     }
+    if (recipe.shots !== undefined) return captureShots(name, recipe, base);
 
     const effectiveScale = recipe.deviceScaleFactor ?? recipe.scale ?? scale;
     const themes = recipe.themes ?? ['dark'];
@@ -756,28 +962,76 @@ export async function createBrowserCapture({
     }
 
     if (signal?.aborted) throw toAbortError(signal);
+    return exportStill(raws, name, recipe, { urls, scale: effectiveScale, themes, ...extensionSource(recipe) });
+  }
+
+  /** Stacks the raw screenshots and writes `<name>.webp` (or `.png`) with its colour profile. */
+  async function exportStill(raws, name, recipe, source) {
+    const { quality } = recipe;
+    const format = recipe.format ?? recipe.output?.format ?? 'webp';
+    if (quality !== undefined && (format !== 'webp' || !Number.isInteger(quality) || quality < 1 || quality > 100))
+      throw Error('quality is a whole number from 1 to 100, for a WebP still');
     const png = join(out, `${name}.png`);
     await stack(raws, png);
     let pngBytes = await readFile(png);
     const pngMeta = await sharp(pngBytes).metadata();
 
-    if (requestedFormat === 'png') {
+    if (format === 'png') {
       if (!pngMeta.icc) {
         pngBytes = await sharp(pngBytes).withIccProfile('p3').png().toBuffer();
         await writeFile(png, pngBytes);
       }
       const { width, height } = await sharp(pngBytes).metadata();
-      return { file: png, width, height, source: { urls, scale: effectiveScale, themes, format: 'png', kind: 'browser' } };
+      return { file: png, width, height, source: { ...source, format: 'png', kind: 'browser' } };
     }
 
     const file = join(out, `${name}.webp`);
     const webpPipeline = sharp(pngBytes);
     const webpBytes = await (pngMeta.icc ? webpPipeline.keepIccProfile() : webpPipeline.withIccProfile('p3'))
-      .webp({ lossless: true })
+      .webp(quality === undefined ? { lossless: true } : { quality })
       .toBuffer();
     await writeFile(file, webpBytes);
     const { width, height } = await sharp(webpBytes).metadata();
-    return { file, width, height, source: { urls, scale: effectiveScale, themes, kind: 'browser' } };
+    return { file, width, height, source: { ...source, kind: 'browser' } };
+  }
+
+  /** Which extension the capture ran, so a still can be traced to a version. */
+  function extensionSource(recipe) {
+    const extension = extensions.get(recipe.extension);
+    return extension ? { extension: { ...(extension.id ? { id: extension.id } : {}), version: extension.version } } : {};
+  }
+
+  /** One visit, several stills: each shot continues from the page the one before it left. */
+  async function captureShots(name, recipe, base) {
+    shotNames(recipe, name);
+    for (const key of ['clip', 'steps', 'frame'])
+      if (recipe[key] !== undefined) throw Error(`A recipe with shots gives ${key} per shot, not on the recipe`);
+    if ((recipe.themes?.length ?? 1) > 1) throw Error('A recipe with shots needs one theme');
+    const theme = recipe.themes?.[0] ?? 'dark';
+    const effectiveScale = recipe.deviceScaleFactor ?? recipe.scale ?? scale;
+    const viewport = recipe.viewport ?? [1440, 810];
+    const { shots, ...shared } = recipe;
+    const outputs = [];
+    const page = await open(storyUrl(base, recipe, theme), viewport, recipe, theme, effectiveScale);
+    try {
+      for (const { name: shot, ...own } of shots) {
+        const file = join(out, `${name}-${shot}.${theme}.png`);
+        try {
+          await still(page, viewport, { ...shared, ...own }, file, effectiveScale);
+          const source = { urls: [page.url()], scale: effectiveScale, themes: [theme], ...extensionSource(recipe) };
+          const output = await exportStill([await readFile(file)], `${name}-${shot}`, recipe, source);
+          await rm(file);
+          if (output.source.format !== 'png') await rm(join(out, `${name}-${shot}.png`));
+          outputs.push(output);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          throw Error(`${name}, shot ${shot}: ${error.message}`, { cause: error });
+        }
+      }
+    } finally {
+      await closeActiveContext();
+    }
+    return { ...outputs[0], outputs };
   }
 
   async function close() {
@@ -790,6 +1044,8 @@ export async function createBrowserCapture({
       browser = null;
       await activeBrowser.close().catch(() => {});
     }
+    for (const extension of extensions.values()) await extension.dispose();
+    extensions.clear();
   }
 
   return { capture, close };

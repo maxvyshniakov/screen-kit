@@ -32,6 +32,11 @@ Capture work runs through the consumer's machine-slot wrapper and closes its own
 - URL or Storybook source pinned to catalog revision; verify build identity and story existence.
 - Theme, story args, viewport, pixel scale, real input and optional preparation code.
 - Whole viewport, crop, multiple bands, multiple themes and desktop/phone composites.
+- Several stills from one visit (`shots`), each continuing from the page the one before it left, so a multi-step
+  flow is photographed the way a user meets it. They land in `run.json` as the recipe's `outputs`.
+- A Chrome extension running in the page (`extension`: a Chrome Web Store id or an unpacked folder), in a fresh
+  profile per capture. A store id is downloaded at its current version each time and the manifest records it. The
+  extension is third-party code: it runs in that throwaway profile only, never in the owner's browser.
 - Keep Display P3 profiles and encoded colour values through crop, stacking and WebP export.
 - Mouse or touch input (`input: 'mouse' | 'touch'`). Touch emulates a phone (coarse pointer, no hover, Touch Events
   API) and drives one finger with real touch events: tap, swipe, long press with a drag path, and the

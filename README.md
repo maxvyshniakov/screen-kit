@@ -213,6 +213,44 @@ screen-kit run --config demo.screen-kit.mjs --out out/demo-uk \
   --narration uk --aligner whisper
 ```
 
+### Multi-step flows and Chrome extensions (stills)
+
+`shots` photographs a flow in one visit: each shot continues from the page the one before it left. With `extension`, a
+Chrome extension runs in that page.
+
+```js
+recipes: {
+  'add-word': {
+    source: 'browser',
+    url: 'https://en.wikipedia.org/wiki/Coffee',
+    extension: 'abcdefghijklmnopabcdefghijklmnop',   // Chrome Web Store id, or an unpacked folder
+    viewport: [1280, 800], scale: 2, themes: ['light'], quality: 84,
+    shots: [
+      { name: 'lookup', steps: [{ click: { word: 'beverage' }, clickCount: 2 }, { wait: { text: 'Save' } }] },
+      { name: 'saved', steps: [{ click: { text: 'Save' } }], clip: '{ x: 90, y: 170, width: 800, height: 500 }' },
+      { name: 'list', steps: [{ goto: 'extension:/app.html' }] },
+    ],
+  },
+}
+```
+
+- Writes `add-word-lookup.webp`, `add-word-saved.webp` and so on, listed as `outputs` in `run.json`. A shot takes
+  `name`, `steps`, `clip`, `settle`, `ready`; the rest is the recipe's.
+- `{ word, within, nth, offset }` targets a word in running text, which has no element of its own. `offset` moves the
+  point from the word's centre, to reach what an extension draws beside it inside a closed shadow root.
+- `{ drag: { from, to } }` presses, moves and releases, as a reader selecting text does. With `edge: 'start'` or `'end'` a
+  word target means that edge instead of the centre, so
+  `{ drag: { from: { word: 'filtered out', edge: 'start' }, to: { word: 'filtered out', edge: 'end' } } }` selects the phrase.
+  Both ends must fit in the window together; the page is scrolled so they do.
+- On a site you do not control, `images: 'best-effort'` keeps one dead image from failing the capture. A `{ goto }` step
+  keeps the recipe's `images` and timeouts, and a relative address is resolved against the current page.
+- `{ clickExtensionIcon: true }` presses the extension's toolbar icon. An icon that opens a popup has no page to
+  photograph there: open the popup's own page with `{ goto: 'extension:/popup.html' }`.
+- A store id is downloaded at its current version on every capture, into a throwaway profile; `run.json` records the
+  version. Extensions need Playwright's Chromium: Google Chrome ignores `--load-extension`, and the capture stops
+  instead of photographing a page without the extension. `screen-kit run` records takes, so it refuses `extension` and
+  `shots`.
+
 ### Touch input (phone takes)
 
 `input: 'touch'` records a browser take as a phone: the context gets `hasTouch` and `isMobile`, Chromium starts with
