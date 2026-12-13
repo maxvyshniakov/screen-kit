@@ -1,12 +1,20 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { fileExists } from './fs-paths.mjs';
 
 const run = promisify(execFile);
 const STORE_ID = /^[a-p]{32}$/;
 const WORKER_TIMEOUT = 15000;
+
+/** Fields a browser still understands and a recording would silently drop. */
+export function rejectStillsOnly(name, recipe) {
+  for (const key of ['extension', 'shots'])
+    if (recipe?.[key] !== undefined) throw Error(`${name}: ${key} is for browser stills, not recorded takes`);
+}
 
 /** The zip inside a Chrome Web Store package (CRX3: magic, version, header length, header, zip). */
 export function zipFromCrx(bytes) {
@@ -25,7 +33,7 @@ export async function prepareExtension(extension, { cwd = process.cwd(), chromiu
   if (typeof extension !== 'string' || !extension) throw Error('extension must be a Chrome Web Store id or an unpacked folder');
   if (!STORE_ID.test(extension)) {
     const dir = resolve(cwd, extension);
-    if (!(await stat(join(dir, 'manifest.json')).catch(() => null)))
+    if (!(await fileExists(join(dir, 'manifest.json'))))
       throw Error(`No extension manifest in ${dir}: give a Chrome Web Store id or an unpacked folder`);
     return { dir, ...(await describe(dir)), dispose: async () => {} };
   }
@@ -56,37 +64,57 @@ export async function prepareExtension(extension, { cwd = process.cwd(), chromiu
 
 async function describe(dir) {
   const manifest = JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8'));
-  return { version: manifest.version, hasWorker: Boolean(manifest.background?.service_worker) };
+  return {
+    version: manifest.version,
+    hasWorker: Boolean(manifest.background?.service_worker),
+    origin: `chrome-extension://${await loadedId(dir, manifest)}`,
+  };
 }
 
 /**
- * A fresh profile with the extension running. Chromium runs extensions only in a persistent context, so each
- * capture gets a browser of its own instead of a context in a shared one.
+ * The id Chromium gives an unpacked extension: from the manifest's `key` when it has one, else from the folder's
+ * real path. A store package unpacked here gets a path id too, not its store id.
  */
-export async function launchWithExtension({ chromium, extension, launch, context: contextOptions }) {
+export async function loadedId(dir, manifest) {
+  const source = typeof manifest.key === 'string' ? Buffer.from(manifest.key, 'base64') : await realpath(dir);
+  const hex = createHash('sha256').update(source).digest('hex').slice(0, 32);
+  return [...hex].map((digit) => String.fromCharCode(97 + Number.parseInt(digit, 16))).join('');
+}
+
+const NOT_LOADED = 'The extension did not start. Google Chrome ignores --load-extension: use Playwright\'s Chromium (bunx playwright-core install chromium)';
+
+/**
+ * A fresh profile with the extension running. Chromium runs extensions only in a persistent context, so each
+ * capture gets a browser of its own instead of a context in a shared one. `page` is the tab the browser opened with.
+ */
+export async function launchWithExtension({ chromium, extension, launch, context: contextOptions, signal }) {
   const profile = await mkdtemp(join(tmpdir(), 'screen-kit-profile-'));
   let context = null;
   const close = async () => {
     await context?.close().catch(() => {});
     await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   };
+  const aborted = () => signal?.aborted && Error('Browser capture aborted', { cause: signal.reason });
   try {
     context = await chromium.launchPersistentContext(profile, {
       ...launch,
       ...contextOptions,
       args: [...(launch.args ?? []), `--disable-extensions-except=${extension.dir}`, `--load-extension=${extension.dir}`],
     });
-    let origin = null;
+    if (aborted()) throw aborted();
+    // Every extension serves its own manifest, worker or not: a browser that skipped loading it answers with an error.
+    const page = context.pages()[0] ?? await context.newPage();
+    if (!(await page.goto(`${extension.origin}/manifest.json`).then((response) => response?.ok(), () => false)))
+      throw Error(NOT_LOADED);
+    await page.goto('about:blank');
     let worker = null;
     if (extension.hasWorker) {
       worker = context.serviceWorkers()[0]
         ?? await context.waitForEvent('serviceworker', { timeout: WORKER_TIMEOUT }).catch(() => null);
-      if (!worker)
-        throw Error('The extension did not start. Google Chrome ignores --load-extension: use Playwright\'s Chromium (bunx playwright-core install chromium)');
-      origin = new URL(worker.url()).origin;
-      if (origin === 'null') origin = `chrome-extension://${new URL(worker.url()).host}`;
+      if (aborted()) throw aborted();
+      if (!worker) throw Error('The extension loaded, but its service worker did not start');
     }
-    return { context, origin, worker, close };
+    return { context, page, origin: extension.origin, worker, close };
   } catch (error) {
     await close();
     throw error;

@@ -3,6 +3,7 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { resolve, relative, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { rejectStillsOnly } from './internal/extension.mjs';
 import { fileExists, sha256 } from './internal/fs-paths.mjs';
 import { isPlainObject } from './internal/values.mjs';
 
@@ -571,8 +572,7 @@ export async function captureRun({
         try {
           const video = ['mp4', 'webm'].includes(recipe.format ?? recipe.outputs?.[0]?.format);
           const browserTake = recipe.source === 'browser' && (video || recipe.captureMode !== undefined);
-          for (const key of ['extension', 'shots'])
-            if (browserTake && recipe[key] !== undefined) throw Error(`${name}: ${key} is for browser stills, not recorded takes`);
+          if (browserTake) rejectStillsOnly(name, recipe);
           const effectiveBase = recipe.base ?? config.server?.url;
           let artifact;
           if (browserTake) {
@@ -786,6 +786,8 @@ export async function runPipeline({
     if (recipe.source !== 'browser') {
       throw Error(`${name}: runPipeline requires source "browser" (received "${recipe.source}")`);
     }
+    // run records every recipe as a take, which would drop an extension and shots without a word.
+    rejectStillsOnly(name, recipe);
   }
 
   const out = resolve(cwd, outInput ?? join(cwd, 'out', 'screen-kit'));

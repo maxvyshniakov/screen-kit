@@ -4,7 +4,7 @@
 
 - Browser stills: `shots` takes several stills in one visit. Each shot runs its own `steps` from where the previous one left the page, with its own `clip`, `settle` and `ready`, and writes `<recipe>-<shot>`; `run.json` lists them as `outputs`.
 - Browser stills: `extension` runs a Chrome extension in the captured page, from a Chrome Web Store id (downloaded at its current version, which `run.json` records) or an unpacked folder.
-- Browser steps: `{ goto: url }` opens another page in the same visit, and `extension:/page.html` one of the extension's own pages; `{ clickExtensionIcon: true }` presses its toolbar icon. A click or hover target `{ word: 'coffee' }` points at a word inside running text, with `within`, `nth` and an `offset` from its centre.
+- Browser steps: `{ goto: url }` opens another page in the same visit, relative to the current one and with the recipe's `images` and timeouts, and `extension:/page.html` one of the extension's own pages; `{ clickExtensionIcon: true }` presses its toolbar icon. A click or hover target `{ word: 'coffee' }` points at a word inside running text, with `within`, `nth` and an `offset` from its centre.
 - Browser steps: `{ drag: { from, to } }` drags between two targets in stills, for example to select text. A `{ word }` target takes `edge: 'start' | 'end'` to mean an edge of the word or phrase instead of its centre.
 - Browser recipes: `images: 'best-effort'` waits up to 5 s for the images in view and goes on without the broken ones, for pages you do not control. The default, `'required'`, still fails on an image that does not load.
 - Browser stills: `quality` (1-100) writes a lossy WebP; without it WebP stays lossless.

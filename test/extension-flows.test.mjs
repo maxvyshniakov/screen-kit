@@ -7,8 +7,8 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { captureBrowserRecipe, shotNames } from '../src/browser.mjs';
-import { prepareExtension, zipFromCrx } from '../src/internal/extension.mjs';
-import { captureRun } from '../src/run.mjs';
+import { loadedId, prepareExtension, zipFromCrx } from '../src/internal/extension.mjs';
+import { captureRun, runPipeline } from '../src/run.mjs';
 
 const STORE_ID = 'abcdefghijklmnopabcdefghijklmnop';
 
@@ -90,12 +90,79 @@ test('shot names are checked before anything is captured', async (t) => {
   assert.throws(() => shotNames({ shots: [] }, 'flow'), /nonempty/);
   assert.throws(() => shotNames({ shots: [{ name: 'one' }, { name: 'one' }] }, 'flow'), /Two shots write flow-one/);
   assert.throws(() => shotNames({ shots: [{ name: '../one' }] }, 'flow'));
+  assert.throws(() => shotNames({ shots: [{ steps: [] }] }, 'flow'), /Invalid recipe name: undefined/, 'not flow-undefined.webp');
+  assert.throws(() => shotNames({ shots: ['one'] }, 'flow'), /A shot is an object with a name/);
 
   const cwd = await scratch(t);
   await assert.rejects(captureRun({ cwd, config: { recipes: {
     flow: { source: 'browser', url: 'http://127.0.0.1:1', shots: [{ name: 'one' }] },
     'flow-one': { source: 'browser', url: 'http://127.0.0.1:1' },
   } } }), /both write flow-one/);
+});
+
+test('screen-kit run records takes, so it refuses an extension or shots instead of dropping them', async (t) => {
+  const cwd = await scratch(t);
+  for (const key of ['extension', 'shots'])
+    await assert.rejects(
+      runPipeline({ cwd, config: { recipes: { flow: { source: 'browser', url: 'http://127.0.0.1:1', [key]: key === 'shots' ? [{ name: 'one' }] : 'x' } } } }),
+      new RegExp(`flow: ${key} is for browser stills`),
+    );
+});
+
+test('an unpacked extension gets the id Chromium gives it: from its key, else from its real path', async (t) => {
+  const root = await scratch(t);
+  // Any public key will do: the id is made from its bytes.
+  const key = 'MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC7oQ0uX3aX2eBIEXUfpqcRyz4RHkUq6tc9GsvJ2DSOwCFV6O1qUnx8V1JFoL/nX8QjzzXT7NpNO9mprNDtPKV7BMl1IyfyY2C4K0ZFoOz7GH4C49/vS5obM2r8W5ix7RAnKz0F1Xrw/IhYB15ox9TwPPNg2SOpxD82Fn66u6ODoQIDAQAB';
+  assert.match(await loadedId(root, { key }), /^[a-p]{32}$/);
+  assert.equal(await loadedId(root, { key }), await loadedId(join(root, 'elsewhere'), { key }), 'a key wins over the path');
+  assert.notEqual(await loadedId(root, {}), await loadedId(join(root, '.'), { key }));
+  assert.equal(await loadedId(root, {}), await loadedId(join(root, '.'), {}), 'the real path, however it is spelled');
+});
+
+test('an extension without a service worker still loads, and its pages open', {
+  skip: !process.env.SCREEN_KIT_BROWSER_TESTS,
+}, async (t) => {
+  const cwd = await scratch(t);
+  const dir = join(cwd, 'popup-only');
+  await mkdir(dir);
+  await writeFile(join(dir, 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'Popup', version: '0.1.0', action: { default_popup: 'page.html' } }));
+  await writeFile(join(dir, 'page.html'), '<!doctype html><style>body{margin:0;background:rgb(0,0,255)}</style>');
+  const result = await captureBrowserRecipe({ cwd, out: join(cwd, 'out'), name: 'popup', scale: 1, recipe: {
+    url: 'about:blank', extension: 'popup-only', viewport: [320, 240], themes: ['light'],
+    shots: [{ name: 'page', steps: [{ goto: 'extension:/page.html' }] }],
+  } });
+  const [red, green, blue] = await centreColour(result.file);
+  assert.ok(blue > 200 && red < 60 && green < 60, `the popup page opened: ${[red, green, blue]}`);
+  assert.deepEqual(result.source.extension, { version: '0.1.0' });
+});
+
+test('a goto step keeps the recipe\'s images and resolves a relative address', {
+  skip: !process.env.SCREEN_KIT_BROWSER_TESTS,
+}, async (t) => {
+  const cwd = await scratch(t);
+  const red = await sharp({ create: { width: 100, height: 100, channels: 3, background: 'rgb(255, 0, 0)' } }).png().toBuffer();
+  const server = createServer(async (request, response) => {
+    if (request.url === '/slow.png') {
+      await new Promise((done) => setTimeout(done, 1500));
+      response.setHeader('content-type', 'image/png');
+      return response.end(red);
+    }
+    if (request.url === '/dead.png') return response.writeHead(404).end();
+    response.setHeader('content-type', 'text/html');
+    // A script adds the slow image after the load event, with no size: until its bytes arrive its box is empty.
+    response.end(request.url === '/second'
+      ? `<!doctype html><body style="margin:0;background:white"><img src="/dead.png">
+<script>addEventListener('load', () => document.body.insertAdjacentHTML('afterbegin', '<img src="/slow.png" style="display:block">'))</script>`
+      : '<!doctype html><body style="margin:0;background:white">first');
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  t.after(() => server.close());
+  const result = await captureBrowserRecipe({ cwd, out: join(cwd, 'out'), name: 'goto', scale: 1, recipe: {
+    url: `http://127.0.0.1:${server.address().port}/`, viewport: [320, 240], images: 'best-effort',
+    clip: '{ x: 0, y: 0, width: 100, height: 100 }', steps: [{ goto: '/second' }],
+  } });
+  const [r, g, b] = await centreColour(result.file);
+  assert.ok(r > 200 && g < 60 && b < 60, `the slow image was waited for: ${[r, g, b]}`);
 });
 
 test('a flow with an extension yields one still per shot from a single visit', {
@@ -146,6 +213,11 @@ test('a drag selects exactly the words between two edges, also across lines', {
   const cwd = await scratch(t);
   const server = createServer((request, response) => {
     response.setHeader('content-type', 'text/html');
+    if (request.url === '/far') return response.end(`<!doctype html><body style="margin:0;background:white;height:3000px">
+<p style="margin-top:1500px">Alpha</p><p style="margin-top:150px">Omega</p>
+<script>addEventListener('mouseup', () => {
+  document.body.style.background = getSelection().toString().replace(/\\s+/g, ' ').trim() === 'Alpha Omega' ? 'lime' : 'red';
+})</script>`);
     response.end(`<!doctype html><body style="margin:0;background:white;height:3000px"><p style="margin-top:1500px;width:120px">
 Coffee is steeped in hot water before being filtered out. It is <b>served</b> hot.</p>
 <script>addEventListener('mouseup', (event) => {
@@ -167,6 +239,13 @@ Coffee is steeped in hot water before being filtered out. It is <b>served</b> ho
   const across = await centreColour((await capture({ from: { word: 'before', edge: 'start' }, to: { word: 'served', edge: 'end' } })).file);
   assert.ok(across[2] > 200 && across[0] < 90 && across[1] < 90, `several lines and elements: ${across}`);
   await assert.rejects(capture({ from: phrase }), /drag needs from and to/);
+
+  // Both ends fit the 240 px window, but 150 px apart: bringing either one to the middle pushes the other out.
+  const far = await centreColour((await captureBrowserRecipe({ cwd, out: join(cwd, 'out'), name: 'drag-far', scale: 1, recipe: {
+    url: `http://127.0.0.1:${server.address().port}/far`, viewport: [320, 240], clip: '{ x: 200, y: 0, width: 100, height: 40 }',
+    steps: [{ drag: { from: { word: 'Alpha', edge: 'start' }, to: { word: 'Omega', edge: 'end' } } }],
+  } })).file);
+  assert.ok(far[1] > 200 && far[0] < 160 && far[2] < 160, `from one end to the other: ${far}`);
   await assert.rejects(capture({ from: { ...phrase, edge: 'left' }, to: phrase }), /edge must be/);
 });
 

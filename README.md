@@ -241,11 +241,15 @@ recipes: {
 - `{ drag: { from, to } }` presses, moves and releases, as a reader selecting text does. With `edge: 'start'` or `'end'` a
   word target means that edge instead of the centre, so
   `{ drag: { from: { word: 'filtered out', edge: 'start' }, to: { word: 'filtered out', edge: 'end' } } }` selects the phrase.
-- On a site you do not control, `images: 'best-effort'` keeps one dead image from failing the capture.
+  Both ends must fit in the window together; the page is scrolled so they do.
+- On a site you do not control, `images: 'best-effort'` keeps one dead image from failing the capture. A `{ goto }` step
+  keeps the recipe's `images` and timeouts, and a relative address is resolved against the current page.
 - `{ clickExtensionIcon: true }` presses the extension's toolbar icon. An icon that opens a popup has no page to
   photograph there: open the popup's own page with `{ goto: 'extension:/popup.html' }`.
 - A store id is downloaded at its current version on every capture, into a throwaway profile; `run.json` records the
-  version. Extensions need Playwright's Chromium: Google Chrome ignores `--load-extension`.
+  version. Extensions need Playwright's Chromium: Google Chrome ignores `--load-extension`, and the capture stops
+  instead of photographing a page without the extension. `screen-kit run` records takes, so it refuses `extension` and
+  `shots`.
 
 ### Touch input (phone takes)
 
