@@ -62,7 +62,7 @@ between groups to keep them even.
   `browser-verify` skill covers engine behaviour on this Mac.
 
 ## Pins
-- `@maxvyshniakov/package-kit` 2.0.0 and `oxlint` 1.94.0, exact: the managed hooks and workflow references must match
+- `@maxvyshniakov/package-kit` 2.2.0 and `oxlint` 1.98.0, exact: the managed hooks and workflow references must match
   the kit, and a lint upgrade may add findings. Upgrade each on its own, with its findings fixed in the same commit.
 - `@xterm/headless` 6.0.0: terminal rendering reads its cell API and two internals (an OSC 8 link's underline flag,
   `src/internal/terminal-raster.mjs`); check both after an upgrade.

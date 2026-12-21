@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Update Remotion to 4.0.551 and Playwright (`playwright-core`) to 1.66.1.
+
 ## 0.4.1 - 2026-12-10
 
 - Terminal captures no longer lose the output of a command that prints and exits at once on a loaded Mac, where the capture then timed out on an empty screen.

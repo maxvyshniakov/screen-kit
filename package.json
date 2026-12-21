@@ -2,7 +2,7 @@
   "name": "screen-kit",
   "version": "0.4.1",
   "type": "module",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "description": "Agent-operated product demo video, screenshot, and terminal recording pipeline with Remotion 4, Display P3, Gemini TTS, Shorts 9:16, and automated QA.",
   "homepage": "https://github.com/maxvyshniakov/screen-kit#readme",
   "repository": {
@@ -62,19 +62,19 @@
     "release:publish": "package-kit publish"
   },
   "dependencies": {
-    "@remotion/bundler": "4.0.548",
-    "@remotion/cli": "4.0.548",
-    "@remotion/renderer": "4.0.548",
+    "@remotion/bundler": "4.0.551",
+    "@remotion/cli": "4.0.551",
+    "@remotion/renderer": "4.0.551",
     "@xterm/headless": "6.0.0",
-    "playwright-core": "1.65.2",
+    "playwright-core": "1.66.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "remotion": "4.0.548",
+    "remotion": "4.0.551",
     "sharp": "0.35.6"
   },
   "devDependencies": {
-    "@maxvyshniakov/package-kit": "https://registry.npmjs.org/@maxvyshniakov/package-kit/-/package-kit-2.0.0.tgz",
-    "oxlint": "1.94.0"
+    "@maxvyshniakov/package-kit": "https://registry.npmjs.org/@maxvyshniakov/package-kit/-/package-kit-2.2.0.tgz",
+    "oxlint": "1.98.0"
   },
   "license": "MIT"
 }
