@@ -1485,6 +1485,16 @@ test('lintTimeline judges shot length, drift, tilt and lens focus per shot betwe
     lintedAs(makeLintTimeline({ keyframes: [...shot(0, 3, {}, { zoom: 1.5 }), shot(3, 6)[1]] })),
     ['warn:drift']
   );
+  // Played backwards a shot drifts just as far: 300 stage px are 300 px at 1x and 390 px at 1.3x.
+  const wide = { x: 200, zoom: 1 };
+  const close = { x: 500, zoom: 1.3 };
+  const messages = (from, to) => lintTimeline(makeLintTimeline({ keyframes: shot(0, 6, from, to) })).issues.map((i) => i.message);
+  assert.equal(messages(wide, close).length, 2);
+  assert.deepEqual(messages(wide, close), messages(close, wide));
+  // A 60 degree pitch halves vertical travel on screen: 500 stage px are 250 px, but 800 are 400 px.
+  const pitched = (dy) => drift({ pitch: 60, y: 0 }, { pitch: 60, y: dy });
+  assert.deepEqual(pitched(500), []);
+  assert.deepEqual(pitched(800), ['warn:drift']);
 
   // angle and one-angle (only the shots between the first and the last must agree)
   const tilted = (...angles) =>
@@ -1500,6 +1510,8 @@ test('lintTimeline judges shot length, drift, tilt and lens focus per shot betwe
   const unfocused = lens({ blur: 0.05 });
   assert.equal(unfocused.ok, false);
   assert.deepEqual(unfocused.errors.map((e) => [e.rule, e.shotIndex]), [['focus', 0]]);
+  assert.equal(lens({ blur: 0.05, focus: [] }).ok, false);
+  assert.equal(lens({ blur: 0.05, focus: 'pointer' }).ok, false);
   assert.equal(lens({ blur: 0 }).ok, true);
   assert.equal(lens({ blur: 0.05 }, 0).ok, true);
   assert.equal(lens({ blur: 0.05, focus: [{ t: 0, target: 'pointer' }] }).ok, true);
@@ -1528,6 +1540,10 @@ test('lintTimeline grades upsampling per shot and output with the renderer\'s fr
   const shorts = [{ id: 'shorts', width: 1080, height: 1920 }];
   assert.deepEqual(upsampling({ outputs: shorts, keyframes: shot(0, 6), deviceScaleFactor: 1 }), [['error', 'upsampling', 0, '2.67']]);
   assert.deepEqual(upsampling({ outputs: shorts, keyframes: shot(0, 6) }), [['warn', 'upsampling', 0, '1.33']]);
+  // The closest portrait framing is the one just before a cut of the vertical track.
+  const vertical = (t, zoom) => ({ t, x: 640, y: 360, zoom, easing: 'linear' });
+  const verticalKeyframes = [vertical(0, 1), vertical(3, 2), vertical(3, 1), vertical(6, 1)];
+  assert.deepEqual(upsampling({ outputs: shorts, keyframes: shot(0, 6), verticalKeyframes }), [['error', 'upsampling', 0, '2.67']]);
 });
 
 test('lintTimeline spaces sound cues from each other and from cuts, and never throws', () => {
@@ -1539,12 +1555,15 @@ test('lintTimeline spaces sound cues from each other and from cuts, and never th
   assert.deepEqual(cues([2.95, 'tap']), ['warn:no-sound-on-a-cut']);
   assert.deepEqual(cues([3.05, 'tap']), ['warn:no-sound-on-a-cut']);
   assert.deepEqual(cues([2.9, 'tap'], [3.1, 'tap']), []);
+  const muted = [{ t: 1, cue: 'tap' }, { t: 1.02, cue: 'open', volume: 0 }, { t: 3, cue: 'tap', volume: 0 }];
+  assert.deepEqual(lintedAs(makeLintTimeline({ cues: muted })), []);
 
   const badEasing = makeLintTimeline();
   badEasing.camera.keyframes[1].easing = 'bounce';
+  const negativeTime = makeLintTimeline({ keyframes: shot(-1, 6) });
   const noViewport = makeLintTimeline();
   delete noViewport.take.viewport;
-  for (const broken of [undefined, null, 'x', {}, { camera: { keyframes: [null] } }, badEasing, noViewport]) {
+  for (const broken of [undefined, null, 'x', {}, { camera: { keyframes: [null] } }, badEasing, negativeTime, noViewport]) {
     const result = lintTimeline(broken, null);
     assert.equal(result.ok, false);
     assert.ok(result.errors.every((e) => e.rule === 'invalid-timeline'));
@@ -1628,6 +1647,18 @@ test('verifyAudioCueOnsets hears each cue at its time in the encoded audio', asy
     assert.ok(Math.abs(wrong.violations[0].onsetMs - 60) < 2);
     assert.equal(wrong.violations[1].onsetMs, null);
 
+    // Up to 5 ms early is on time. 20 ms early is not, even while the sound still grows at the cue's time.
+    const early = join(dir, 'early.wav');
+    const growing = 'between(t,1.48,1.6)*(t-1.48)*5*sin(2*PI*880*t)';
+    await runFfmpeg([
+      '-f', 'lavfi', '-i', `aevalsrc='${burst(0.498, 0.4)}+${burst(0.98, 0.4)}+${growing}':s=48000:d=2`,
+      '-c:a', 'pcm_f32le', early,
+    ]);
+    const earlyScan = await verifyAudioCueOnsets(early, [0.5, 1, 1.5].map((t) => ({ t, cue: 'tap' })));
+    assert.deepEqual(earlyScan.cues.map((c) => c.ok), [true, false, false], JSON.stringify(earlyScan.cues));
+    assert.ok(Math.abs(earlyScan.cues[0].onsetMs + 2) < 0.5, `onset ${earlyScan.cues[0].onsetMs}`);
+    assert.ok(Math.abs(earlyScan.cues[1].onsetMs + 20) < 1, `onset ${earlyScan.cues[1].onsetMs}`);
+
     const timeline = makeFixtureTimeline({ video });
     timeline.audio.cues = cues;
     const good = await reviewVideo({ video, timeline });
@@ -1636,6 +1667,18 @@ test('verifyAudioCueOnsets hears each cue at its time in the encoded audio', asy
     const bad = await reviewVideo({ video, timeline });
     assert.equal(bad.checks.find((c) => c.name === 'audio-cues')?.ok, false);
     assert.equal(bad.findings.find((f) => f.category === 'audio-cue')?.timestamp, 0.8);
+
+    // Program audio hides cues, so the check needs an explicit request; a plain sfx track does not matter.
+    const cueCheck = async (kind, checkAudioCues) => {
+      const mixed = { ...timeline, audio: { ...timeline.audio, tracks: [{ id: 'a', kind, file: wav, start: 0, duration: 2 }] } };
+      const review = await reviewVideo({ video, timeline: mixed, narration: { enabled: false }, checkAudioCues });
+      const check = review.checks.find((c) => c.name === 'audio-cues');
+      return check && [check.ok, Boolean(check.skipped)];
+    };
+    for (const kind of ['music', 'narration', 'master']) assert.deepEqual(await cueCheck(kind), [true, true]);
+    assert.deepEqual(await cueCheck('music', true), [false, false]);
+    assert.deepEqual(await cueCheck('sfx'), [false, false]);
+    assert.equal(await cueCheck('sfx', false), undefined);
 
     const silent = join(dir, 'silent.mp4');
     await runFfmpeg(['-i', video, '-an', '-c:v', 'copy', silent]);
@@ -1679,6 +1722,14 @@ test('black frames inside a declared fade are exempted, other black frames still
     const faded = await reviewVideo({ video, timeline });
     assert.equal(faded.checks.find((c) => c.name === 'black-frames')?.ok, true);
     assert.equal(faded.ok, true, JSON.stringify(faded.checks));
+
+    // A fade explains only its own window, not a video that stays black after it.
+    const black = join(dir, 'black.mp4');
+    await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=black:s=320x180:r=30:d=3', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', black]);
+    timeline.camera.keyframes = [{ ...center, t: 0, fadeIn: 0.4 }, { ...center, t: 3 }];
+    const blackReview = await reviewVideo({ video: black, timeline });
+    assert.equal(blackReview.checks.find((c) => c.name === 'black-frames')?.ok, false);
+    assert.equal(blackReview.metrics.black.fadeSegments.length, 0);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

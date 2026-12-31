@@ -1,4 +1,4 @@
-import { isLensActive } from './timeline.mjs';
+import { cameraAffineMatrix, isLensActive } from './timeline.mjs';
 import { computeCameraTransform } from './timeline-scene.mjs';
 import { isFiniteNumber, isObject } from './internal/values.mjs';
 
@@ -23,6 +23,7 @@ function isUsableKeyframe(kf, index, keyframes) {
   return (
     isObject(kf) &&
     [kf.t, kf.x, kf.y, kf.pitch ?? 0, kf.yaw ?? 0].every(isFiniteNumber) &&
+    kf.t >= 0 &&
     isPositive(kf.zoom) &&
     (index === 0 || kf.t >= keyframes[index - 1]?.t)
   );
@@ -49,24 +50,40 @@ function splitShots(keyframes, takeDuration) {
   return visible.length > 0 ? visible : shots.slice(-1);
 }
 
-/** The largest zoom ratio and on-screen travel between any two keyframes of a shot. */
+/** On-screen length of the stage move `(dx, dy)` as framed by `kf`; a tilt shortens it. */
+function screenTravel(kf, dx, dy) {
+  const [a, b, c, d] = cameraAffineMatrix(kf);
+  return Math.hypot(a * dx + c * dy, b * dx + d * dy);
+}
+
+/**
+ * The largest zoom ratio and on-screen travel between any two keyframes of a shot. Travel is measured in
+ * the framing that shows it larger, so a shot and its reverse drift equally far.
+ */
 function measureDrift(keyframes) {
   let zoom = 1;
   let travel = 0;
   keyframes.forEach((a, i) => {
     for (const b of keyframes.slice(i + 1)) {
       zoom = Math.max(zoom, b.zoom / a.zoom, a.zoom / b.zoom);
-      travel = Math.max(travel, Math.hypot(b.x - a.x, b.y - a.y) * a.zoom);
+      const move = [b.x - a.x, b.y - a.y];
+      travel = Math.max(travel, screenTravel(a, ...move), screenTravel(b, ...move));
     }
   });
   return { zoom, travel };
 }
 
-/** Times that cover a shot's closest framing: every keyframe in it, and the middle between neighbours. */
+/**
+ * Times that cover a shot's closest framing: every keyframe in it, and the middle between neighbours. The
+ * portrait track may cut inside the shot, and at a cut the sampler only sees the later side, so the moment
+ * just before each portrait keyframe counts too.
+ */
 function shotSampleTimes(shot, isLast, camera) {
   const lastVisible = isLast ? shot.end : Math.max(shot.start, shot.end - EPS);
-  const inside = [...shot.keyframes, ...(camera.verticalKeyframes ?? [])]
-    .map((kf) => kf.t)
+  const inside = [
+    ...shot.keyframes.map((kf) => kf.t),
+    ...(camera.verticalKeyframes ?? []).flatMap((kf) => [kf.t - EPS, kf.t]),
+  ]
     .filter((t) => t > shot.start && t < lastVisible);
   const times = [shot.start, ...inside, lastVisible].sort((a, b) => a - b);
   return times.flatMap((t, i) => (i === 0 ? [t] : [(times[i - 1] + t) / 2, t]));
@@ -150,7 +167,7 @@ function lintShots(report, camera, shots, { minShotSeconds, maxShotSeconds }) {
     if (badAngle) {
       report('warn', 'angle', `${name} is pitched ${badAngle.pitch ?? 0} degrees; a tilted view sits between ${MIN_TILT_PITCH} and ${MAX_TILT_PITCH}`, at);
     }
-    if (tilted.length > 0 && isLensActive(camera.lens) && !camera.lens.focus?.length) {
+    if (tilted.length > 0 && isLensActive(camera.lens) && !(Array.isArray(camera.lens.focus) && camera.lens.focus.length > 0)) {
       report('error', 'focus', `${name} is tilted under a lens that has no focus keyframe`, at);
     }
   });
@@ -164,7 +181,8 @@ function lintShots(report, camera, shots, { minShotSeconds, maxShotSeconds }) {
 }
 
 function lintCues(report, cues, cuts) {
-  const sorted = [...cues].sort((a, b) => a.t - b.t);
+  // A muted cue makes no sound, so it cannot crowd another one or land on a cut.
+  const sorted = cues.filter((cue) => cue.volume !== 0).sort((a, b) => a.t - b.t);
   sorted.forEach((cue, i) => {
     const previous = sorted[i - 1];
     // Typed characters arrive about every 65 ms and read as one sound.

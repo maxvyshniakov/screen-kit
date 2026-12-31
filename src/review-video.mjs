@@ -438,6 +438,12 @@ export async function detectFrameGlitches(videoPath, options = {}) {
 const ONSET_SAMPLE_RATE = 48000;
 const ONSET_FLOOR = 10 ** (-60 / 20);
 const ONSET_MASKED_DB = -50;
+/** A cue is on time when its onset lands between these offsets from its time, in ms. */
+const ONSET_EARLIEST_MS = -5;
+const ONSET_LATEST_MS = 40;
+
+/** Audio tracks that play on under the sound cues, so an onset in the mix proves little. */
+const PROGRAM_AUDIO_KINDS = new Set(['music', 'narration', 'master']);
 
 const toDb = (level) => (level > 0 ? 20 * Math.log10(level) : -120);
 
@@ -491,20 +497,36 @@ export async function verifyAudioCueOnsets(videoPath, cues, options = {}) {
     return top;
   };
 
+  /** Offset from `at`, in ms, of the first sample in `[from, until)` that stands out from `level`, or `null`. */
+  const findOnset = (at, from, until, level) => {
+    const floor = Math.max(level * 4, ONSET_FLOOR);
+    for (let i = Math.max(0, from); i < Math.min(peaks.length, until); i += 1) {
+      if (peaks[i] > floor) return ((i - at) / ONSET_SAMPLE_RATE) * 1000;
+    }
+    return null;
+  };
+  const isOnTime = (offsetMs) => offsetMs > ONSET_EARLIEST_MS && offsetMs < ONSET_LATEST_MS;
+
   const results = audible.map(({ index, t, cue }) => {
     const at = Math.round(t * ONSET_SAMPLE_RATE);
-    const before = loudest(at - ms(30), at);
+    // The level before the cue ends where its tolerance starts, so a slightly early cue cannot hide itself.
+    const beforeStart = at - ms(35);
+    const beforeEnd = at + ms(ONSET_EARLIEST_MS);
+    const before = loudest(beforeStart, beforeEnd);
     const after = loudest(at, at + ms(80));
-    const floor = Math.max(before * 4, ONSET_FLOOR);
-    let onsetMs = null;
-    for (let i = Math.max(0, at - ms(30)); i < Math.min(peaks.length, at + ms(100)); i += 1) {
-      if (peaks[i] > floor) {
-        onsetMs = ((i - at) / ONSET_SAMPLE_RATE) * 1000;
-        break;
-      }
+    let onsetMs = findOnset(at, beforeEnd, at + ms(100), before);
+    let masked = false;
+    if (toDb(before) > ONSET_MASKED_DB) {
+      // A sound that starts just before the cue is no tail to hide in: unless another cue explains it,
+      // it is this cue, too early. It may still be growing, so this overrules an onset found later.
+      const earlyMs = findOnset(at, beforeStart, beforeEnd, loudest(beforeStart - ms(30), beforeStart));
+      const explained = audible.some(
+        (other) => other.index !== index && isOnTime(t * 1000 + earlyMs - other.t * 1000)
+      );
+      if (earlyMs !== null && !explained) onsetMs = earlyMs;
+      else masked = onsetMs === null || !isOnTime(onsetMs);
     }
-    const onTime = onsetMs !== null && onsetMs > -5 && onsetMs < 40;
-    const masked = !onTime && toDb(before) > ONSET_MASKED_DB;
+    const onTime = onsetMs !== null && isOnTime(onsetMs);
     return {
       index,
       t,
@@ -532,17 +554,26 @@ function cameraKeyframesFor(timeline, renderWidth, renderHeight) {
 /** Tolerance, in seconds, around a declared fade when it is matched with a detected black segment. */
 const FADE_WINDOW_TOLERANCE = 0.08;
 
-/** Split black segments into the ones a declared `fadeIn` or `fadeOut` explains and the rest. */
+/**
+ * Split black segments into the ones that lie inside a declared fade and the rest. The fades on both
+ * sides of a cut touch, so they count as one window.
+ */
 function classifyBlackSegments(segments, keyframes) {
   const fades = keyframes.flatMap((kf) => {
     if (!isFiniteNumber(kf?.t)) return [];
     return [
       ...(kf.fadeIn > 0 ? [[kf.t, kf.t + kf.fadeIn]] : []),
-      ...(kf.fadeOut > 0 ? [[kf.t - kf.fadeOut, kf.t]] : []),
+      ...(kf.fadeOut > 0 ? [[Math.max(0, kf.t - kf.fadeOut), kf.t]] : []),
     ];
   });
+  const windows = [];
+  for (const [start, end] of fades.sort((a, b) => a[0] - b[0])) {
+    const last = windows.at(-1);
+    if (last && start <= last.end + FADE_WINDOW_TOLERANCE) last.end = Math.max(last.end, end);
+    else windows.push({ start, end });
+  }
   const isFade = (seg) =>
-    fades.some(([start, end]) => seg.start <= end + FADE_WINDOW_TOLERANCE && seg.end >= start - FADE_WINDOW_TOLERANCE);
+    windows.some(({ start, end }) => seg.start >= start - FADE_WINDOW_TOLERANCE && seg.end <= end + FADE_WINDOW_TOLERANCE);
   return {
     unexpectedSegments: segments.filter((seg) => !isFade(seg)),
     fadeSegments: segments.filter(isFade),
@@ -2092,6 +2123,7 @@ export async function reviewVideo({
   freeze: freezeOptions = {},
   black: blackOptions = {},
   checkGlitches = true,
+  checkAudioCues,
   baselineMaxDiff = DEFAULT_BASELINE_MAX_DIFF,
   timestamps,
   stillCount = DEFAULT_STILL_COUNT,
@@ -2441,9 +2473,21 @@ export async function reviewVideo({
   // 3c. Sound cues heard at their time
   let cueReport = null;
   const soundCues = Array.isArray(timeline?.audio?.cues) ? timeline.audio.cues.filter((c) => isFiniteNumber(c?.t)) : [];
-  if (soundCues.length > 0 && !probe.audio) {
+  const programTrack = Array.isArray(timeline?.audio?.tracks)
+    ? timeline.audio.tracks.find((track) => PROGRAM_AUDIO_KINDS.has(track?.kind))
+    : undefined;
+  if (soundCues.length === 0 || checkAudioCues === false) {
+    // Nothing to listen for, or switched off.
+  } else if (!probe.audio) {
     addCheck('audio-cues', true, 'video has no audio stream; skipped sound cue check', { skipped: true });
-  } else if (soundCues.length > 0) {
+  } else if (programTrack && checkAudioCues !== true) {
+    addCheck(
+      'audio-cues',
+      true,
+      `continuous ${programTrack.kind} audio can hide sound cues; skipped sound cue check (set checkAudioCues: true to run it anyway)`,
+      { skipped: true }
+    );
+  } else {
     cueReport = await verifyAudioCueOnsets(videoFile, soundCues, signal ? { signal } : {});
     addCheck(
       'audio-cues',
