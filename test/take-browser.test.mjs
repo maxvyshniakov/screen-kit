@@ -3342,13 +3342,15 @@ function createVirtualClock() {
 /**
  * A fake Chrome window around a captured tab: its bars take height from the tab, and the sharing bar arrives only
  * `sharingBarDelay` ms of the page's virtual time after the capture starts. Frames keep the tab's proportions inside the requested size, as
- * Chrome's do. `strayFrame` resizes the tab in the middle of the take.
+ * Chrome's do. `sizeDelay` keeps the track without any size at first, `resizes` ([ms, bar height]) moves the bars while
+ * the take records, `windowHeight` is what the browser reports instead of the real height, `growError` and `popupError`
+ * make those calls fail.
  */
 function createFakeChromeWindow({
   toolbar = 80, sharingBar = 63, sharingBarDelay = 150, firstFrameDelay = 0, minWidth = 0, maxHeight = Infinity,
-  strayFrame = null,
+  sizeDelay = 0, resizes = [], windowHeight = null, growError = null, popupError = null,
 } = {}) {
-  const state = { bounds: null, tabs: 0, popups: 0, closed: 0, capturing: false, barShown: false, sizeAtStart: null };
+  const state = { bounds: null, tabs: 0, popups: 0, closed: 0, stopped: 0, browserClosed: false, capturing: false, barShown: false, sizeAtStart: null };
   const makePlaywright = () => {
     const exposed = {};
     const openPage = (viewport, scale, kind) => {
@@ -3357,15 +3359,20 @@ function createFakeChromeWindow({
         height: Math.min(maxHeight, viewport.height + 80),
       };
       const frameSize = () => {
-        const tabHeight = state.bounds.height - toolbar - (state.barShown ? sharingBar : 0);
+        const tabHeight = state.bounds.height - toolbar - (state.barShown ? sharingBar : 0) - movedBar;
         const [w, h] = [viewport.width * scale, viewport.height * scale];
         const fit = Math.min(w / state.bounds.width, h / tabHeight);
         return { width: Math.round(state.bounds.width * fit), height: Math.round(tabHeight * fit) };
       };
       const stats = { totalFrames: 0, discardedFrames: 0, deliveredFrames: 0 };
+      let sized = sizeDelay === 0;
+      let movedBar = 0;
       // Before its first frame a real track reports the requested size.
       const requested = { width: viewport.width * scale, height: viewport.height * scale };
-      const track = { stats, getSettings: () => (stats.totalFrames === 0 ? requested : frameSize()), stop() {} };
+      const track = { stats, getSettings: () => {
+        if (!sized) return {};
+        return stats.totalFrames === 0 ? requested : frameSize();
+      }, stop() { state.stopped += 1; } };
       const stream = { getVideoTracks: () => [track], getTracks: () => [track] };
       class Recorder {
         static isTypeSupported() { return true; }
@@ -3373,6 +3380,7 @@ function createFakeChromeWindow({
         addEventListener(name, fn) { this.on[name] = fn; }
         start() {
           state.sizeAtStart = frameSize();
+          for (const [ms, bar] of resizes) clock.setTimeout(() => { movedBar = bar; }, ms);
           this.state = 'recording';
           this.ondataavailable({ data: { size: 1, arrayBuffer: async () => new Uint8Array([1]).buffer } });
           this.on.start();
@@ -3387,6 +3395,7 @@ function createFakeChromeWindow({
         navigator: { mediaDevices: { async getDisplayMedia() {
           state.capturing = true;
           clock.setTimeout(() => { state.barShown = true; }, sharingBarDelay);
+          clock.setTimeout(() => { sized = true; }, sizeDelay);
           clock.setTimeout(() => { stats.totalFrames = 1; }, firstFrameDelay);
           return stream;
         } } },
@@ -3399,9 +3408,12 @@ function createFakeChromeWindow({
         async exposeFunction(name, fn) { exposed[name] = fn; sandbox[name] = fn; },
         async evaluate(fn, arg) {
           if (arg && 'sel' in arg) return true;
-          if (String(fn).includes('window.open')) { state.openPopup(); return undefined; }
-          const result = await vm.runInContext(`(${fn})`, sandbox)(arg);
-          return strayFrame && result?.frameStats !== undefined ? { ...result, frameSize: strayFrame } : result;
+          if (String(fn).includes('window.open')) {
+            if (popupError) throw popupError;
+            state.openPopup();
+            return undefined;
+          }
+          return vm.runInContext(`(${fn})`, sandbox)(arg);
         },
         mouse: { async move() {} },
         keyboard: {},
@@ -3413,14 +3425,18 @@ function createFakeChromeWindow({
         async newContext({ viewport, deviceScaleFactor }) {
           return {
             async newPage() { state.tabs += 1; return openPage(viewport, deviceScaleFactor, 'tab'); },
-            waitForEvent: () => new Promise((done) => {
+            waitForEvent: () => new Promise((done, fail) => {
+              state.failWaiting = fail;
               state.openPopup = () => { state.popups += 1; done(openPage(viewport, deviceScaleFactor, 'popup')); };
             }),
             async newCDPSession() {
               return {
                 async send(method, params) {
-                  if (method === 'Browser.getWindowForTarget') return { windowId: 7, bounds: { ...state.bounds } };
+                  if (method === 'Browser.getWindowForTarget') {
+                    return { windowId: 7, bounds: { ...state.bounds, ...(windowHeight ? { height: windowHeight } : {}) } };
+                  }
                   if (method === 'Browser.setWindowBounds') {
+                    if (growError) throw growError;
                     assert.equal(params.windowId, 7);
                     state.bounds = { ...params.bounds, height: Math.min(maxHeight, params.bounds.height) };
                   }
@@ -3429,10 +3445,11 @@ function createFakeChromeWindow({
                 async detach() {},
               };
             },
-            async close() {},
+            // Playwright rejects a pending wait when its context closes.
+            async close() { state.failWaiting?.(Error('Target page, context or browser has been closed')); },
           };
         },
-        async close() {},
+        async close() { state.browserClosed = true; },
       };
     } } };
   };
@@ -3498,13 +3515,6 @@ test('a take of the wrong size fails before the export and names both sizes (#35
       await assert.rejects(refused.result, /recorded 2880x1420, expected 2880x1620 \(viewport 1440x810 at scale 2\)/);
       assert.equal(small.state.sizeAtStart, null);
       assert.deepEqual(refused.exports, []);
-    })(),
-    (async () => {
-      // The tab changes size in the middle of the take, after an exact start.
-      const resized = createFakeChromeWindow({ strayFrame: { width: 2880, height: 1424 } });
-      const stretched = await takeInFakeWindow(t, resized, { viewport: [1440, 810], deviceScaleFactor: 2 });
-      await assert.rejects(stretched.result, /recorded 2880x1424, expected 2880x1620/);
-      assert.deepEqual(stretched.exports, []);
     })(),
   ]);
 });
@@ -3671,4 +3681,30 @@ test('a page that paints one frame, or stops painting, becomes a take of the ful
     const [r, , b] = pixels.subarray(-3);
     assert.equal(b > r, vp9.length === 2, `last pixel ${r}, ${b} after ${vp9.length} frame(s)`);
   }));
+});
+
+test('WebCodecs frames that change size in the middle of a take fail it with the wrong size (#35)', async (t) => {
+  const exported = [];
+  const options = { transcodeStream: async ({ outputFile }) => {
+    exported.push(outputFile);
+    await writeFile(outputFile, 'mp4');
+    return { width: 2880, height: 1620, fps: 60, duration: 0.1, frames: 6, codec: 'h264', audio: false, truncated: false };
+  }, probePacketTimes: async () => [0] };
+  const recipe = { viewport: [1440, 810], deviceScaleFactor: 2 };
+  const sizes = (...heights) => heights.map((height) => [2880, height]);
+  await takeWebCodecsFrames(t, sizes(1620, 1620), recipe, options);
+  assert.equal(exported.length, 1, 'padding in the coded size is not a wrong size');
+  await assert.rejects(takeWebCodecsFrames(t, sizes(1620, 1420, 1620), recipe, options), /recorded 2880x1420, expected 2880x1620/);
+  // An even side has no rounding to forgive.
+  await assert.rejects(takeWebCodecsFrames(t, [[2879, 1620]], recipe, options), /recorded 2879x1620, expected 2880x1620/);
+  assert.equal(exported.length, 1);
+
+  // An odd side may be one pixel off, and such a frame must not hide a worse one after it.
+  const odd = { viewport: [641, 361], deviceScaleFactor: 1 };
+  options.transcodeStream = async ({ outputFile }) => {
+    await writeFile(outputFile, 'mp4');
+    return { width: 642, height: 362, fps: 60, duration: 0.1, frames: 6, codec: 'h264', audio: false, truncated: false };
+  };
+  await takeWebCodecsFrames(t, [[640, 360], [642, 362]], odd, options);
+  await assert.rejects(takeWebCodecsFrames(t, [[640, 360], [641, 360], [640, 300]], odd, options), /recorded 640x300, expected 641x361/);
 });
