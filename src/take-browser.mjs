@@ -2684,12 +2684,13 @@ export async function createBrowserTakeCapture({
     let framesDir = null;
     let previousFrontmost = null;
     const warnings = [];
-    const handBackFocus = async (bundleId) => {
+    const handBackFocus = async (bundleId, { browserClosed = false } = {}) => {
       const returned = await focus.restoreFrontmost(bundleId);
       if (returned !== false || bundleId === CAPTURE_BROWSER_BUNDLE_ID || warnings.length > 0) return;
-      const warning =
-        `Focus was not returned to ${bundleId}: the capture browser may be in front, and clicks can land in the take. ` +
-        'Record with windowless: true to keep it off the screen.';
+      const warning = browserClosed
+        ? `Focus was not returned to ${bundleId} after the take. The capture browser has closed, so the take is not affected.`
+        : `Focus was not returned to ${bundleId}: the capture browser may be in front, and clicks can land in the take. ` +
+          'Record with windowless: true to keep it off the screen.';
       warnings.push(warning);
       console.error(`screen-kit: ${name ? `${name}: ` : ''}${warning}`);
     };
@@ -2775,7 +2776,7 @@ export async function createBrowserTakeCapture({
       if (previousFrontmost) {
         const frontmostToRestore = previousFrontmost;
         previousFrontmost = null;
-        await handBackFocus(frontmostToRestore);
+        await handBackFocus(frontmostToRestore, { browserClosed: true });
       }
       if (checkWriteErrors) {
         const rejectedWrite = writeResults.find((entry) => entry.status === 'rejected');
@@ -4007,7 +4008,7 @@ export async function createBrowserTakeCapture({
       if (previousFrontmost) {
         const frontmostToRestore = previousFrontmost;
         previousFrontmost = null;
-        await handBackFocus(frontmostToRestore);
+        await handBackFocus(frontmostToRestore, { browserClosed: true });
       }
       if (framesDir) {
         await rm(framesDir, { recursive: true, force: true });

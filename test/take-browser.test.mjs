@@ -3784,3 +3784,17 @@ test('a quality screencast with one frame of another size fails before the expor
   await take('headless', [good, short, good]);
   assert.deepEqual(exported, ['quality', 'headless']);
 });
+
+test('a handback refused after the browser closed does not warn about clicks in the take (#36)', async (t) => {
+  const printed = t.mock.method(console, 'error', () => {});
+  const window = createFakeChromeWindow();
+  const focusController = {
+    async captureFrontmost() { return 'com.example.Editor'; },
+    async restoreFrontmost() { return !window.state.browserClosed; },
+  };
+  const take = await (await takeInFakeWindow(t, window, { viewport: [1000, 600] }, { focusController })).result;
+  assert.equal(take.warnings.length, 1);
+  assert.match(take.warnings[0], /^Focus was not returned to com\.example\.Editor after the take/);
+  assert.doesNotMatch(take.warnings[0], /in front|clicks/);
+  assert.equal(printed.mock.callCount(), 1);
+});
