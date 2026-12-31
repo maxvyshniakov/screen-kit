@@ -512,6 +512,7 @@ export async function captureRun({
   only,
   changedOnly = false,
   manifest,
+  captureOptions = {},
   signal,
   supervisor,
 } = {}) {
@@ -589,6 +590,7 @@ export async function captureRun({
               ...(recipe.captureBackend !== undefined ? { captureBackend: recipe.captureBackend } : {}),
               ...(signal ? { signal } : {}),
               ...(supervisor ? { supervisor } : {}),
+              ...captureOptions,
             });
             delete artifact.eventTrackData;
             const exportPath = join(out, `${name}.${recipe.format}`);
@@ -887,6 +889,7 @@ export async function runPipeline({
         let eventTrackPath = join(takeDir, 'event-track.json');
         let videoPath = null;
         let reused = false;
+        let takeWarnings;
 
         if (reuseTake && (await fileExists(eventTrackPath))) {
           const rawTrack = JSON.parse(await readFile(eventTrackPath, 'utf8'));
@@ -921,6 +924,7 @@ export async function runPipeline({
             ...captureOptions,
           });
           eventTrack = artifact.eventTrackData;
+          takeWarnings = artifact.warnings;
           eventTrackPath = artifact.eventTrack;
           videoPath = artifact.file;
         }
@@ -997,6 +1001,8 @@ export async function runPipeline({
           eventTrack: eventTrackPath,
           captureMode: eventTrack.captureMode,
           ...(takeCaptureBackend ? { captureBackend: takeCaptureBackend } : {}),
+          ...(eventTrack.windowless ? { windowless: true } : {}),
+          ...(takeWarnings ? { warnings: takeWarnings } : {}),
           width: eventTrack.video.width,
           height: eventTrack.video.height,
           fps: eventTrack.video.fps,

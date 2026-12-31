@@ -140,6 +140,13 @@ export function validateCaptureBackend(backend) {
   return backend;
 }
 
+function validateWindowless(windowless) {
+  if (typeof windowless !== 'boolean') {
+    throw Error(`Invalid windowless: ${JSON.stringify(windowless)}; expected true or false`);
+  }
+  return windowless;
+}
+
 export function resolveCaptureBackend({ captureBackend = 'auto', captureMode = 'headless' } = {}) {
   const mode = validateCaptureMode(captureMode);
   const requested = validateCaptureBackend(captureBackend);
@@ -174,9 +181,16 @@ export function buildBrowserLaunchArgs({
   url,
   titleToken,
   input = 'mouse',
+  windowless = false,
+  deviceScaleFactor = 1,
   browserArgs = [],
 } = {}) {
   const args = [];
+  if (windowless) {
+    // Chrome's own windowless mode, unlike the headless shell, still captures tabs at 60 fps. It has no Retina display,
+    // and a capture enlarges a 1x tab at most twice, so the scale is set for the whole browser.
+    args.push('--headless=new', '--hide-scrollbars', `--force-device-scale-factor=${deviceScaleFactor}`);
+  }
   if (input === 'touch') {
     // Expose the Touch Events API ('ontouchstart' in window) as a phone browser does.
     args.push('--touch-events=enabled');
@@ -553,6 +567,8 @@ export async function startCdpScreencastCapture({
   };
 }
 
+const CAPTURE_BROWSER_BUNDLE_ID = 'com.google.Chrome.for.testing';
+
 /** macOS JXA focus handback per docs/research/retina-spike.md so headful Retina capture stays behind the owner's windows. */
 export function createMacFocusController({ platform = process.platform, runExec = exec } = {}) {
   if (platform !== 'darwin') {
@@ -575,14 +591,15 @@ export function createMacFocusController({ platform = process.platform, runExec 
       }
     },
     async restoreFrontmost(bundleId) {
-      if (!bundleId || bundleId === 'com.google.Chrome.for.testing') return false;
+      if (!bundleId || bundleId === CAPTURE_BROWSER_BUNDLE_ID) return false;
       try {
-        await runExec('osascript', [
+        const { stdout } = await runExec('osascript', [
           '-l', 'JavaScript',
           '-e', 'function run(argv) { ObjC.import("AppKit"); const a = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(argv[0]); return a.count ? Boolean(a.objectAtIndex(0).activateWithOptions(0)) : false; }',
           bundleId,
         ], { timeout: 5000 });
-        return true;
+        // osascript exits cleanly even when macOS refuses; the script prints whether the app was activated.
+        return String(stdout).trim() === 'true';
       } catch {
         return false;
       }
@@ -2491,6 +2508,7 @@ export async function createBrowserTakeCapture({
   out,
   captureMode,
   captureBackend,
+  windowless,
   scale,
   executablePath,
   playwright,
@@ -2506,6 +2524,7 @@ export async function createBrowserTakeCapture({
   if (!out) throw Error('Browser take capture needs an output directory');
   if (captureMode !== undefined) validateCaptureMode(captureMode);
   if (captureBackend !== undefined) validateCaptureBackend(captureBackend);
+  if (windowless !== undefined) validateWindowless(windowless);
   cwd = resolve(cwd);
   out = resolve(cwd, out);
 
@@ -2573,6 +2592,11 @@ export async function createBrowserTakeCapture({
         ? recipe.captureBackend
         : process.env.SCREEN_KIT_CAPTURE_BACKEND || 'auto';
     const backend = resolveCaptureBackend({ captureBackend: requestedBackend, captureMode: mode });
+    // A headless take has no window either way, so `windowless` only changes a quality one.
+    const noWindow = validateWindowless(windowless ?? recipe.windowless ?? false) && mode === 'quality';
+    if (noWindow && backend !== 'tab-capture') {
+      throw Error(`A windowless quality take needs captureBackend "tab-capture" (received "${backend}")`);
+    }
 
     const format = recipe.format ?? recipe.output?.format ?? 'mp4';
     if (!['mp4', 'webm'].includes(format)) {
@@ -2607,6 +2631,16 @@ export async function createBrowserTakeCapture({
 
     let framesDir = null;
     let previousFrontmost = null;
+    const warnings = [];
+    const handBackFocus = async (bundleId) => {
+      const returned = await focus.restoreFrontmost(bundleId);
+      if (returned !== false || bundleId === CAPTURE_BROWSER_BUNDLE_ID || warnings.length > 0) return;
+      const warning =
+        `Focus was not returned to ${bundleId}: the capture browser may be in front, and clicks can land in the take. ` +
+        'Record with windowless: true to keep it off the screen.';
+      warnings.push(warning);
+      console.error(`screen-kit: ${name ? `${name}: ` : ''}${warning}`);
+    };
     let screencastSession = null;
     let tabCaptureActive = false;
     let tabCapturePage = null;
@@ -2689,7 +2723,7 @@ export async function createBrowserTakeCapture({
       if (previousFrontmost) {
         const frontmostToRestore = previousFrontmost;
         previousFrontmost = null;
-        await focus.restoreFrontmost(frontmostToRestore);
+        await handBackFocus(frontmostToRestore);
       }
       if (checkWriteErrors) {
         const rejectedWrite = writeResults.find((entry) => entry.status === 'rejected');
@@ -2719,11 +2753,13 @@ export async function createBrowserTakeCapture({
         url,
         titleToken,
         input,
+        windowless: noWindow,
+        deviceScaleFactor: viewport.deviceScaleFactor,
         browserArgs: recipe.browserArgs,
       });
 
       throwIfAborted(effectiveSignal);
-      previousFrontmost = mode === 'quality' ? await focus.captureFrontmost() : null;
+      previousFrontmost = mode === 'quality' && !noWindow ? await focus.captureFrontmost() : null;
       throwIfAborted(effectiveSignal);
       activeBrowser = await chromium.launch({
         headless: mode === 'headless',
@@ -2753,14 +2789,14 @@ export async function createBrowserTakeCapture({
       }
 
       if (mode === 'quality' && previousFrontmost) {
-        await focus.restoreFrontmost(previousFrontmost);
+        await handBackFocus(previousFrontmost);
       }
 
       setPhase('preparing');
       throwIfAborted(effectiveSignal);
       await page.goto(url, { waitUntil: 'load', timeout: recipe.readyTimeout ?? 30000 });
       if (mode === 'quality' && previousFrontmost) {
-        await focus.restoreFrontmost(previousFrontmost);
+        await handBackFocus(previousFrontmost);
         await sleep(150, effectiveSignal);
       }
 
@@ -3818,6 +3854,7 @@ export async function createBrowserTakeCapture({
         version: 1,
         captureMode: mode,
         captureBackend: backend,
+        ...(noWindow ? { windowless: true } : {}),
         ...(touch ? { input } : {}),
         viewport,
         video: {
@@ -3874,11 +3911,13 @@ export async function createBrowserTakeCapture({
         ...(encoded.colorTransfer ? { colorTransfer: encoded.colorTransfer } : {}),
         ...(encoded.colorRange ? { colorRange: encoded.colorRange } : {}),
         startedAt,
+        ...(warnings.length > 0 ? { warnings } : {}),
         source: {
           url,
           format,
           captureMode: mode,
           captureBackend: backend,
+          ...(noWindow ? { windowless: true } : {}),
           colorSpace,
           deviceScaleFactor: viewport.deviceScaleFactor,
           ...(touch ? { input } : {}),
@@ -3910,7 +3949,7 @@ export async function createBrowserTakeCapture({
       if (previousFrontmost) {
         const frontmostToRestore = previousFrontmost;
         previousFrontmost = null;
-        await focus.restoreFrontmost(frontmostToRestore);
+        await handBackFocus(frontmostToRestore);
       }
       if (framesDir) {
         await rm(framesDir, { recursive: true, force: true });

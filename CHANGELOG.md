@@ -4,6 +4,8 @@
 
 - Update Remotion to 4.0.551 and Playwright (`playwright-core`) to 1.66.1.
 - Quality takes (`tab-capture`) are recorded at exactly the viewport times the scale. Chrome's toolbar and its "sharing this tab" bar used to take height from the tab, and the export stretched the shorter picture back. The window now grows by the height those bars take, measured in each take once the sharing bar has settled, and a viewport narrower than Chrome's minimum window is recorded in a popup. A take whose size is still wrong, or changes while recording, fails before the export with both sizes in the message (#35).
+- Quality takes can be recorded without a window: `windowless: true` in a recipe or `defaults`, or `--windowless` for `capture` and `run`. Nothing appears on the screen or takes focus, and takes stay at 60 fps and full scale. A window stays the default (#36).
+- When macOS refuses to hand focus back after a quality take opens its window, the take now says so on stderr and in `warnings` in `run.json`. Before, a failed handback was silent (#36).
 
 ## 0.4.1 - 2026-12-10
 
