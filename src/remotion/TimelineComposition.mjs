@@ -663,6 +663,37 @@ function renderCaptions(captions, hudAnchor, gestures = [], keystrokes = []) {
   );
 }
 
+/** Depth-of-field stack: 12 masked backdrop blurs, then haze and vignette in the ground colour. */
+function renderLens(lens) {
+  if (!lens?.enabled) return null;
+  const fill = { position: 'absolute', inset: 0 };
+  // The container must stay free of opacity, filter and mask: any of them would cut the layers'
+  // backdrop off from the camera stage below.
+  return h(
+    'div',
+    {
+      id: 'screen-kit-lens',
+      'data-layer': 'lens',
+      style: { ...fill, pointerEvents: 'none' },
+    },
+    ...lens.layers.map((layer, i) => {
+      const backdropFilter = `blur(${layer.ownBlur.toFixed(3)}px)`;
+      return h('div', {
+        key: `lens-${i}`,
+        style: {
+          ...fill,
+          backdropFilter,
+          WebkitBackdropFilter: backdropFilter,
+          maskImage: layer.mask,
+          WebkitMaskImage: layer.mask,
+        },
+      });
+    }),
+    h('div', { key: 'haze', 'data-layer': 'lens-haze', style: { ...fill, background: lens.haze } }),
+    h('div', { key: 'vignette', 'data-layer': 'lens-vignette', style: { ...fill, background: lens.vignette } })
+  );
+}
+
 /**
  * Remotion 4 composition reading ONLY a validated `timeline` prop and staged media assets.
  */
@@ -680,7 +711,8 @@ export function TimelineComposition({ timeline, output, renderVideoElement = tru
     mapAsset: staticFile,
   });
 
-  const { stage, windowChrome, videoSrc, camera, overlays, audioTracks } = scene;
+  const { stage, windowChrome, videoSrc, camera, lens, overlays, audioTracks } = scene;
+  const fadeStyle = camera.fadeOpacity < 1 ? { opacity: camera.fadeOpacity } : {};
   const outerW = windowChrome.outerRect.width;
   const outerH = windowChrome.outerRect.height;
   const outerRadius = windowChrome.borderRadius;
@@ -701,6 +733,7 @@ export function TimelineComposition({ timeline, output, renderVideoElement = tru
       style: {
         backgroundColor: stage.background.fallbackColor,
         overflow: 'hidden',
+        ...(stage.color === 'mono' ? { filter: 'grayscale(1)' } : {}),
       },
     },
     // Layer 1: Camera-transformed stage + window chrome + clean take video
@@ -718,6 +751,7 @@ export function TimelineComposition({ timeline, output, renderVideoElement = tru
           transform: camera.cssTransform,
           overflow: 'hidden',
           ...stage.background.style,
+          ...fadeStyle,
         },
       },
       stage.background.imageSrc
@@ -888,24 +922,35 @@ export function TimelineComposition({ timeline, output, renderVideoElement = tru
           : null
       )
     ),
-    // Layer 2: Screen-space overlays AFTER camera at constant scale
+    // Layer 2: Pointer overlays at constant scale. They belong to the shot, so they fade with it
+    // and sit below the lens.
+    h(
+      AbsoluteFill,
+      {
+        'data-layer': 'pointer-overlays',
+        style: { pointerEvents: 'none', overflow: 'hidden', ...fadeStyle },
+      },
+      ...overlays.ripples.map(renderRippleOverlay),
+      renderCursorOverlay(overlays.cursor)
+    ),
+    // Layer 3: Optional depth-of-field lens
+    renderLens(lens),
+    // Layer 4: Screen-space HUD, always sharp and above the lens
     h(
       AbsoluteFill,
       {
         'data-layer': 'screen-overlays',
         style: { pointerEvents: 'none', overflow: 'hidden' },
       },
-      ...overlays.ripples.map(renderRippleOverlay),
       renderCaptions(
         overlays.captions,
         overlays.hudAnchor,
         overlays.gestures,
         overlays.keystrokes
       ),
-      renderBottomHud(overlays.gestures, overlays.keystrokes, overlays.hudAnchor),
-      renderCursorOverlay(overlays.cursor)
+      renderBottomHud(overlays.gestures, overlays.keystrokes, overlays.hudAnchor)
     ),
-    // Layer 3: Optional timeline audio tracks
+    // Layer 5: Optional timeline audio tracks
     ...audioTracks.map((track) =>
       h(
         Sequence,

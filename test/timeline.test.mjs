@@ -16,8 +16,14 @@ import {
   validateTimeline,
   assertValidTimeline,
   compileTimeline,
+  cameraAffineMatrix,
+  compileAudioCues,
 } from '../src/timeline.mjs';
+import { computeFrameScene, projectViewportToRender, sampleLensFocus } from '../src/timeline-scene.mjs';
 import * as rootApi from '../src/index.mjs';
+
+/** What `sampleCamera` adds to a camera that is neither tilted nor fading. */
+const LEVEL = { pitch: 0, yaw: 0, fadeOpacity: 1 };
 
 function makeFixtureEventTrack(overrides = {}) {
   return {
@@ -287,24 +293,24 @@ test('projectViewportToScreen and sampleCamera match exact geometry under zoom, 
   // +100px right, +50px down in viewport -> +200px right, +100px down on screen at 2x zoom
   assert.deepEqual(projectViewportToScreen(500, 350, timeline, 2), { x: 1160, y: 640 });
 
-  // t = 1: halfway linearly between (960, 540, 1) and (640, 435, 2) -> (800, 487.5, 1.5)
+  // t = 1: halfway between (960, 540, 1) and (640, 435, 2); position is linear, zoom is geometric (sqrt(1 * 2))
   const mid = sampleCamera(timeline.camera, 1);
-  assert.deepEqual(mid, { x: 800, y: 487.5, zoom: 1.5 });
+  assert.deepEqual(mid, { x: 800, y: 487.5, zoom: Math.SQRT2, ...LEVEL });
   const projectedMid = projectViewportToScreen(400, 300, timeline, 1);
-  assert.equal(projectedMid.x, (640 - 800) * 1.5 + 960);
-  assert.equal(projectedMid.y, (435 - 487.5) * 1.5 + 540);
+  assert.equal(projectedMid.x, (640 - 800) * Math.SQRT2 + 960);
+  assert.equal(projectedMid.y, (435 - 487.5) * Math.SQRT2 + 540);
 
   // Instant cut at t = 3 is right-continuous
-  assert.deepEqual(sampleCamera(timeline.camera, 2.999), { x: 640, y: 435, zoom: 2 });
-  assert.deepEqual(sampleCamera(timeline.camera, 3), { x: 1200, y: 600, zoom: 2 });
+  assert.deepEqual(sampleCamera(timeline.camera, 2.999), { x: 640, y: 435, zoom: 2, ...LEVEL });
+  assert.deepEqual(sampleCamera(timeline.camera, 3), { x: 1200, y: 600, zoom: 2, ...LEVEL });
 
   // Midpoint of ease-in-out at t = 3.5 has factor 0.5
   assert.equal(applyEasing('ease-in-out', 0.5), 0.5);
-  assert.deepEqual(sampleCamera(timeline.camera, 3.5), { x: 1080, y: 570, zoom: 1.5 });
+  assert.deepEqual(sampleCamera(timeline.camera, 3.5), { x: 1080, y: 570, zoom: Math.SQRT2, ...LEVEL });
 
   // Clamping before first and after last keyframe
-  assert.deepEqual(sampleCamera(timeline.camera, -1), { x: 960, y: 540, zoom: 1 });
-  assert.deepEqual(sampleCamera(timeline.camera, 99), { x: 960, y: 540, zoom: 1 });
+  assert.deepEqual(sampleCamera(timeline.camera, -1), { x: 960, y: 540, zoom: 1, ...LEVEL });
+  assert.deepEqual(sampleCamera(timeline.camera, 99), { x: 960, y: 540, zoom: 1, ...LEVEL });
 
   // Cursor interpolation helper (2.3 is midpoint of drag 2.0..2.6 from [200,300] to [600,420])
   const cursorMid = sampleCursor(timeline.overlays.cursor, 2.3);
@@ -695,7 +701,7 @@ test('compileTimeline supports declarative camera target (pointer, window, [vx, 
   assert.deepEqual(validateTimeline(timeline), { ok: true, errors: [] });
 
   // t=0: centered on window (960, 540)
-  assert.deepEqual(sampleCamera(timeline.camera, 0), { x: 960, y: 540, zoom: 1 });
+  assert.deepEqual(sampleCamera(timeline.camera, 0), { x: 960, y: 540, zoom: 1, ...LEVEL });
 
   // t=1.0: clamped to window top-left [240..1080, 135..607.5] -> zero dark stage margin!
   const rectAt1 = cameraViewportRect(timeline.camera, 1.0);
@@ -735,7 +741,7 @@ test('compileTimeline supports declarative camera target (pointer, window, [vx, 
   );
 });
 
-test('compileTimeline compiles per-step camera hints (wide, focus target/pointer/window/[vx,vy], lead, hold, clampToWindow) and preserves explicit keyframe precedence', () => {
+test('compileTimeline compiles per-step camera hints (wide, target target/pointer/window/[vx,vy], lead, hold, clampToWindow) and preserves explicit keyframe precedence', () => {
   const track = makeFixtureEventTrack({
     viewport: { width: 1440, height: 810, deviceScaleFactor: 2 },
     video: { file: 'take.mp4', width: 2880, height: 1620, fps: 60, duration: 4.5, frames: 270 },
@@ -748,7 +754,7 @@ test('compileTimeline compiles per-step camera hints (wide, focus target/pointer
         index: 0,
         label: 'Open Gallery',
         target: [30, 20],
-        camera: { zoom: 2.0, focus: 'target', lead: 0.2, hold: 0.4, easing: 'ease-in-out' },
+        camera: { zoom: 2.0, target: 'target', lead: 0.2, hold: 0.4, easing: 'ease-in-out' },
       },
       { t: 1.0, type: 'pointerdown', x: 30, y: 20, button: 'left' },
       { t: 1.07, type: 'pointerup', x: 30, y: 20, button: 'left' },
@@ -759,7 +765,7 @@ test('compileTimeline compiles per-step camera hints (wide, focus target/pointer
         type: 'step',
         index: 1,
         label: 'Filter Corner',
-        camera: { zoom: 1.75, focus: 'pointer', lead: 0.15, hold: 0.35 },
+        camera: { zoom: 1.75, target: 'pointer', lead: 0.15, hold: 0.35 },
       },
       // Step 2 at t=2.45 (tight gap 0.25s < hold 0.35 + lead 0.15): explicit [vx, vy] focus
       {
@@ -767,7 +773,7 @@ test('compileTimeline compiles per-step camera hints (wide, focus target/pointer
         type: 'step',
         index: 2,
         label: 'Center Detail',
-        camera: { zoom: 1.5, focus: [720, 405], lead: 0.15, hold: 0.4 },
+        camera: { zoom: 1.5, target: [720, 405], lead: 0.15, hold: 0.4 },
       },
       // Step 3 at t=3.6: reset wide
       {
@@ -798,8 +804,8 @@ test('compileTimeline compiles per-step camera hints (wide, focus target/pointer
   assert.equal(timeline.window.title, 'Gallery Demo');
 
   // At t=0 and t=0.6 (0.8 - lead 0.2), camera holds wide (960, 540, zoom 1)
-  assert.deepEqual(sampleCamera(timeline.camera, 0), { x: 960, y: 540, zoom: 1 });
-  assert.deepEqual(sampleCamera(timeline.camera, 0.6), { x: 960, y: 540, zoom: 1 });
+  assert.deepEqual(sampleCamera(timeline.camera, 0), { x: 960, y: 540, zoom: 1, ...LEVEL });
+  assert.deepEqual(sampleCamera(timeline.camera, 0.6), { x: 960, y: 540, zoom: 1, ...LEVEL });
 
   // At t=0.8 (Step 0) and through hold t=1.2, camera is at zoom 2.0 clamped flush to window top-left [240, 135]
   const atStep0 = sampleCamera(timeline.camera, 0.8);
@@ -817,10 +823,10 @@ test('compileTimeline compiles per-step camera hints (wide, focus target/pointer
   assert.ok(Math.abs(rect1.bottom - (timeline.window.y + timeline.window.height)) < 1e-6);
 
   // At t=2.45 (Step 2, tight interval), camera cleanly reaches zoom 1.5 centered at stage (960, 540)
-  assert.deepEqual(sampleCamera(timeline.camera, 2.45), { x: 960, y: 540, zoom: 1.5 });
+  assert.deepEqual(sampleCamera(timeline.camera, 2.45), { x: 960, y: 540, zoom: 1.5, ...LEVEL });
 
   // At t=3.6 (Step 3 'wide'), camera returns to zoom 1.0 centered on window
-  assert.deepEqual(sampleCamera(timeline.camera, 3.6), { x: 960, y: 540, zoom: 1 });
+  assert.deepEqual(sampleCamera(timeline.camera, 3.6), { x: 960, y: 540, zoom: 1, ...LEVEL });
 
   // Explicit recipe.camera.keyframes overrides step camera hints (100% backwards compatible)
   const explicitOverride = compileTimeline({
@@ -838,7 +844,7 @@ test('compileTimeline compiles per-step camera hints (wide, focus target/pointer
     },
   });
   assert.equal(explicitOverride.camera.keyframes.length, 2);
-  assert.ok(Math.abs(sampleCamera(explicitOverride.camera, 0.8).zoom - 1.196) < 1e-6);
+  assert.ok(Math.abs(sampleCamera(explicitOverride.camera, 0.8).zoom - 1.25 ** 0.784) < 1e-6);
   assert.notEqual(sampleCamera(explicitOverride.camera, 0.8).zoom, 2);
 
   // Opt-out via fromSteps: false keeps static wide camera
@@ -854,12 +860,13 @@ test('compileTimeline compiles per-step camera hints (wide, focus target/pointer
 
   // Malformed step camera hint is rejected by validateEventTrack
   const invalidTrack = makeFixtureEventTrack({
-    events: [{ t: 0.5, type: 'step', index: 0, label: 'bad', camera: { zoom: -1, focus: 'mars' } }],
+    events: [{ t: 0.5, type: 'step', index: 0, label: 'bad', camera: { zoom: -1, target: 'mars', focus: 'window' } }],
   });
   const check = validateEventTrack(invalidTrack);
   assert.equal(check.ok, false);
   assert.ok(check.errors.some((e) => /\.zoom/.test(e)));
-  assert.ok(check.errors.some((e) => /\.focus/.test(e)));
+  assert.ok(check.errors.some((e) => /\.target must be/.test(e)));
+  assert.ok(check.errors.some((e) => /\.focus is not supported; use .*\.target/.test(e)));
 });
 
 test('sine-in-out easing, smooth 1.3s / sine-in-out default step camera glides (with quint-in-out still supported), and optional colorSpace validation', () => {
@@ -882,7 +889,7 @@ test('sine-in-out easing, smooth 1.3s / sine-in-out default step camera glides (
     video: { file: 'take.mp4', width: 2880, height: 1620, fps: 60, duration: 5.0, frames: 300, colorSpace: 'p3' },
     events: [
       { t: 0.0, type: 'pointermove', x: 720, y: 405 },
-      { t: 2.0, type: 'step', index: 0, label: 'Zoom in', target: [500, 350], camera: { zoom: 1.6, focus: 'target' } },
+      { t: 2.0, type: 'step', index: 0, label: 'Zoom in', target: [500, 350], camera: { zoom: 1.6, target: 'target' } },
       { t: 4.2, type: 'step', index: 1, label: 'Back wide', camera: 'wide' },
     ],
   });
@@ -994,4 +1001,298 @@ test('validateTimeline validates optional narrationSegments metadata on master a
     assert.equal(res.ok, false, `expected invalid narrationSegments to fail: ${JSON.stringify(narrationSegments)}`);
     assert.ok(res.errors.some((e) => /narrationSegments/.test(e)));
   }
+});
+
+/** A 1440x810 take centred on a 4000x3000 solid stage: room for a tilted camera on every side. */
+function makeCinematicTimeline(camera = {}, recipe = {}) {
+  return compileTimeline({
+    eventTrack: makeFixtureEventTrack(),
+    recipe: {
+      stage: { width: 4000, height: 3000, background: { type: 'solid', color: '#0f172a' } },
+      camera: { outputWidth: 1600, outputHeight: 900, ...camera },
+      ...recipe,
+    },
+  });
+}
+
+const closeTo = (actual, expected, message, tolerance = 1e-6) =>
+  assert.ok(Math.abs(actual - expected) < tolerance, `${message}: expected ${expected}, got ${actual}`);
+
+test('zoom interpolates geometrically: equal times multiply the zoom by equal factors', () => {
+  const camera = {
+    outputWidth: 1600,
+    outputHeight: 900,
+    keyframes: [
+      { t: 0, x: 0, y: 0, zoom: 0.5, easing: 'linear' },
+      { t: 3, x: 0, y: 0, zoom: 4, easing: 'linear' },
+    ],
+  };
+  closeTo(sampleCamera(camera, 1).zoom, 1, 'one third');
+  closeTo(sampleCamera(camera, 2).zoom, 2, 'two thirds');
+});
+
+test('a tilted camera projects points through yaw then pitch, identically for screen and render space', () => {
+  // 90 degrees of yaw sends stage +x to screen +y, foreshortened by cos(60) = 0.5, and stage +y to screen -x.
+  const [a, b, c, d] = cameraAffineMatrix({ zoom: 2, pitch: 60, yaw: 90 });
+  [[a, 0], [b, 1], [c, -2], [d, 0]].forEach(([actual, expected], i) => closeTo(actual, expected, `matrix[${i}]`));
+  assert.deepEqual(cameraAffineMatrix({ zoom: 2 }), [2, 0, 0, 2]);
+
+  const timeline = makeCinematicTimeline({ keyframes: [{ t: 0, x: 2000, y: 1500, zoom: 2, pitch: 60, yaw: 90 }] });
+  // The viewport centre (720, 405) is the camera centre; 100 px to its right lands 100 px below the frame centre.
+  const screen = projectViewportToScreen(820, 405, timeline, 0);
+  closeTo(screen.x, 800, 'screen x');
+  closeTo(screen.y, 550, 'screen y');
+
+  // At twice the output size the CSS matrix, the projected cursor and the screen point agree.
+  const scene = computeFrameScene(timeline, { frame: 0, width: 3200, height: 1800 });
+  const css = /^matrix\((.+)\)$/.exec(scene.camera.cssTransform)[1].split(',').map(Number);
+  const stagePoint = projectViewportToStage(820, 405, timeline);
+  const render = projectViewportToRender(820, 405, timeline, 0, 3200, 1800);
+  closeTo(css[0] * stagePoint.x + css[2] * stagePoint.y + css[4], render.x, 'css x', 0.01);
+  closeTo(css[1] * stagePoint.x + css[3] * stagePoint.y + css[5], render.y, 'css y', 0.01);
+  closeTo(render.x, screen.x * 2, 'render x');
+  closeTo(render.y, screen.y * 2, 'render y');
+
+  // A level camera keeps the translate/scale form.
+  const level = computeFrameScene(makeCinematicTimeline(), { frame: 0 });
+  assert.equal(level.camera.cssTransform, 'translate(-1200px, -1050px) scale(1)');
+});
+
+test('camera bounds check all four corners of a tilted frame', () => {
+  // Level, a 1600x900 frame at (900, 600) shows [100..1700, 150..1050]. Pitched 60 degrees it sees twice as far up
+  // and down (y from -300); turned 45 degrees its corners reach 884 px to each side (x from 16, y from -284).
+  const at = (extra, y = 600) =>
+    makeCinematicTimeline({ keyframes: [{ t: 0, x: 900, y, zoom: 1, ...extra }] });
+  assert.doesNotThrow(() => at({}));
+  assert.throws(() => at({ pitch: 60 }), /leaves stage/);
+  assert.throws(() => at({ yaw: 45 }), /leaves stage/);
+  assert.doesNotThrow(() => at({ pitch: 60 }, 900));
+  assert.doesNotThrow(() => at({ yaw: 45 }, 900));
+
+  // The rectangle is the box around the corners, so each edge of it is touched by one.
+  const rect = cameraViewportRect(at({ yaw: 45 }, 900).camera, 0);
+  closeTo(rect.left, 900 - 1250 / Math.SQRT2, 'left corner');
+  closeTo(rect.bottom, 900 + 1250 / Math.SQRT2, 'bottom corner');
+
+  // Between two frames that fit, the turn itself can leave the stage.
+  assert.throws(
+    () =>
+      makeCinematicTimeline({
+        keyframes: [
+          { t: 0, x: 810, y: 1500, zoom: 1 },
+          { t: 1, x: 810, y: 1500, zoom: 1, yaw: 180, easing: 'linear' },
+        ],
+      }),
+    /segment 0->1 .*leaves stage/
+  );
+});
+
+test('tilt needs a solid ground and landscape outputs, and stays within its angle limits', () => {
+  const tilted = { keyframes: [{ t: 0, x: 2000, y: 1500, zoom: 1, pitch: 45 }] };
+  const valid = makeCinematicTimeline(tilted);
+  const issuesAfter = (edit) => {
+    const copy = structuredClone(valid);
+    edit(copy);
+    return validateTimeline(copy).issues.map((issue) => issue.message);
+  };
+  assert.deepEqual(issuesAfter(() => {}), []);
+  assert.match(
+    issuesAfter((t) => { t.stage.background = { type: 'image', src: 'a.png' }; }).join(),
+    /need timeline\.stage\.background\.type "solid"/
+  );
+  assert.match(
+    issuesAfter((t) => { t.outputs.push({ id: 'tall', format: 'mp4', width: 1080, height: 1920, fps: 60 }); }).join(),
+    /not supported on portrait outputs \(tall/
+  );
+  assert.match(
+    issuesAfter((t) => { t.camera.verticalKeyframes = [{ t: 0, x: 2000, y: 1500, zoom: 1, easing: 'linear' }]; }).join(),
+    /verticalKeyframes/
+  );
+  assert.match(issuesAfter((t) => { t.camera.keyframes[0].pitch = 81; }).join(), /pitch must be between -80 and 80/);
+  assert.match(issuesAfter((t) => { t.camera.keyframes[0].yaw = -181; }).join(), /yaw must be between -180 and 180/);
+  assert.match(issuesAfter((t) => { t.stage.color = 'sepia'; }).join(), /stage\.color must be one of source, mono/);
+});
+
+test('fadeIn and fadeOut dip to the ground around a cut and only fit the edges of a shot', () => {
+  const at = { x: 2000, y: 1500, zoom: 1, easing: 'linear' };
+  const { camera } = makeCinematicTimeline({
+    keyframes: [
+      { t: 0, ...at },
+      { t: 1, ...at },
+      { t: 2, ...at, fadeOut: 0.5 },
+      { t: 2, ...at, x: 1800, fadeIn: 0.4 },
+      { t: 4, ...at, x: 1800 },
+    ],
+  });
+  const opacity = (t) => sampleCamera(camera, t).fadeOpacity;
+  assert.equal(opacity(0), 1);
+  assert.equal(opacity(1.5), 1);
+  closeTo(opacity(1.75), 0.5, 'half of an ease-in-out fade out');
+  assert.ok(opacity(1.999) < 0.001);
+  // The cut belongs to the new shot, which starts from the ground.
+  assert.equal(opacity(2), 0);
+  assert.equal(sampleCamera(camera, 2).x, 1800);
+  closeTo(opacity(2.2), 0.875, 'half of an ease-out fade in');
+  assert.equal(opacity(2.4), 1);
+  assert.equal(opacity(9), 1);
+
+  const withFade = (fades) =>
+    makeCinematicTimeline({ keyframes: [0, 1, 2].map((t) => ({ t, ...at, ...fades[t] })) });
+  assert.throws(() => withFade({ 1: { fadeIn: 0.2 } }), /fadeIn is only allowed on the keyframe that opens a shot/);
+  assert.throws(() => withFade({ 1: { fadeOut: 0.2 } }), /fadeOut is only allowed on the keyframe that closes a shot/);
+  assert.throws(() => withFade({ 0: { fadeIn: -1 } }), /fadeIn must be a non-negative/);
+});
+
+test('fades also reach portrait outputs, with and without vertical keyframes', () => {
+  const at = { x: 2000, y: 1500, zoom: 1 };
+  const keyframes = [{ t: 0, ...at, fadeIn: 1 }, { t: 2, ...at }];
+  for (const camera of [{ keyframes }, { keyframes: [{ t: 0, ...at }], verticalKeyframes: keyframes }]) {
+    const timeline = makeCinematicTimeline(camera, { outputs: ['shorts'] });
+    const scene = computeFrameScene(timeline, { frame: 30, fps: 60, width: 1080, height: 1920 });
+    closeTo(scene.camera.fadeOpacity, 0.875, scene.camera.mode);
+  }
+});
+
+test('the lens focus follows the pointer, racks to a point and cuts on coincident times', () => {
+  const timeline = makeCinematicTimeline({
+    lens: {
+      focus: [
+        { t: 0, target: 'pointer' },
+        { t: 1, target: 'pointer' },
+        { t: 2, target: [100, 200], easing: 'linear' },
+        { t: 3, target: [100, 200] },
+        { t: 3, target: [900, 700] },
+      ],
+    },
+  });
+  const focus = (t, source = timeline) => sampleLensFocus(source, t);
+  assert.deepEqual(focus(0), { x: 720, y: 405 });
+  // The pointer moves (720, 405) -> (400, 300) over 0..0.5 s.
+  assert.deepEqual(focus(0.25), { x: 560, y: 352.5 });
+  // Halfway through the rack the start is still the live pointer.
+  const live = sampleCursor(timeline.overlays.cursor, 1.5);
+  assert.deepEqual(focus(1.5), { x: (live.x + 100) / 2, y: (live.y + 200) / 2 });
+  assert.deepEqual(focus(2.9), { x: 100, y: 200 });
+  assert.deepEqual(focus(3), { x: 900, y: 700 });
+
+  const hiddenCursor = structuredClone(timeline);
+  hiddenCursor.overlays.cursor.enabled = false;
+  assert.deepEqual(focus(0.25, hiddenCursor), { x: 560, y: 352.5 });
+  hiddenCursor.overlays.cursor.samples = [];
+  assert.deepEqual(focus(0.25, hiddenCursor), { x: 720, y: 405 });
+});
+
+test('the lens keeps the band around the focus sharp and scales with the output', () => {
+  const lens = { blur: 0.1, band: 100, near: 0.5, focus: [{ t: 0, target: [720, 505] }] };
+  const timeline = makeCinematicTimeline({ lens });
+  // The focus is 100 px below the centre of a 900 px frame: 350 px up from the bottom, where a 0 degree gradient starts.
+  const scene = computeFrameScene(timeline, { frame: 0 }).lens;
+  closeTo(scene.at, 350, 'focus on the gradient line');
+  assert.equal(scene.layers.length, 12);
+  // Second layer (radius 0.5 -> 1): far side starts at 350 + 100 + 0.5 / 0.1, near side needs twice the distance.
+  assert.equal(
+    scene.layers[1].mask,
+    'linear-gradient(0deg, #000 230.00px, transparent 240.00px, transparent 455.00px, #000 460.00px)'
+  );
+  // Widths add up as squares to the widest radius.
+  closeTo(Math.sqrt(scene.layers.reduce((sum, layer) => sum + layer.ownBlur ** 2, 0)), 23, 'total blur');
+  assert.match(scene.haze, /rgb\(15 23 42 \/ 0\.82\) 1110\.00px\)$/);
+
+  const doubled = computeFrameScene(timeline, { frame: 0, width: 3200, height: 1800 }).lens;
+  closeTo(doubled.at, 700, 'focus at 2x');
+  closeTo(doubled.layers[11].radius, 46, 'radius at 2x');
+
+  // At 90 degrees depth runs left to right: the focus is at the frame centre.
+  const sideways = structuredClone(timeline);
+  sideways.camera.lens.angle = 90;
+  closeTo(computeFrameScene(sideways, { frame: 0 }).lens.at, 800, 'focus on a horizontal axis');
+
+  // Ground colours outside hex and rgb() still tint the haze.
+  const named = structuredClone(timeline);
+  named.stage.background.color = 'white';
+  assert.match(computeFrameScene(named, { frame: 0 }).lens.vignette, /color-mix\(in srgb, white 90%, transparent\)/);
+
+  for (const off of [{ blur: 0 }, { enabled: false }]) {
+    assert.equal(computeFrameScene(makeCinematicTimeline({ lens: { ...lens, ...off } }), { frame: 0 }).lens, null);
+  }
+  assert.equal(computeFrameScene(makeCinematicTimeline(), { frame: 0 }).lens, null);
+});
+
+test('camera.lens is validated only as far as it is used', () => {
+  const focus = [{ t: 0, target: 'pointer' }];
+  const build = (lens, recipe) => () => makeCinematicTimeline({ lens }, recipe);
+  assert.throws(build({}), /lens\.focus must be a non-empty array/);
+  assert.throws(build({ focus: [] }), /lens\.focus must be a non-empty array/);
+  assert.doesNotThrow(build({ blur: 0 }));
+  assert.throws(build({ focus: [{ t: 0, target: 'window' }] }), /target must be "pointer" or \[vx, vy\]/);
+  assert.throws(build({ focus: [{ t: 2, target: 'pointer' }, { t: 1, target: 'pointer' }] }), /non-decreasing/);
+  assert.throws(build({ focus: [{ t: 0, target: 'pointer', easing: 'bounce' }] }), /easing must be one of/);
+  assert.throws(build({ focus, blur: -1 }), /lens\.blur/);
+  assert.throws(build({ focus, near: 0.01 }), /lens\.near/);
+  const gradient = { type: 'gradient', stops: [{ color: '#000', offset: 0 }, { color: '#fff', offset: 1 }] };
+  const onGradient = { stage: { width: 4000, height: 3000, background: gradient } };
+  assert.throws(build({ focus }, onGradient), /lens needs timeline\.stage\.background\.type "solid"/);
+  assert.doesNotThrow(build({ focus, enabled: false }, onGradient));
+});
+
+test('compileAudioCues scores typed characters, navigation keys and clicks, with step sounds on the action', () => {
+  const track = makeFixtureEventTrack({
+    events: [
+      { t: 0.1, type: 'step', index: 0, label: 'open', sound: 'open' },
+      { t: 0.4, type: 'pointerdown', x: 10, y: 10, button: 'left' },
+      { t: 0.5, type: 'pointerup', x: 10, y: 10, button: 'left' },
+      { t: 0.8, type: 'pointerdown', x: 10, y: 10, button: 'left' },
+      { t: 1.0, type: 'step', index: 1, label: 'type' },
+      ...[...'hello'].map((key, i) => ({ t: 1.1 + i / 10, type: 'key', key, action: 'press', typing: true })),
+      { t: 2.0, type: 'key', key: 'Enter', action: 'down' },
+      { t: 2.1, type: 'key', key: 'Enter', action: 'up' },
+      { t: 2.2, type: 'key', key: 'k', modifiers: ['Meta'], action: 'press' },
+      { t: 3.0, type: 'step', index: 2, label: 'done', sound: { cue: 'success', volume: 0.6 } },
+      { t: 3.5, type: 'step', index: 3, label: 'end' },
+      { t: 6.0, type: 'pointerdown', x: 10, y: 10, button: 'left' }, // after the 5.2 s take
+    ],
+  });
+  const emphasis = 'subtle';
+  assert.deepEqual(compileAudioCues(track), [
+    { t: 0.4, cue: 'open', emphasis },
+    { t: 0.8, cue: 'tap', emphasis },
+    { t: 1.1, cue: 'type', emphasis, pitch: 0, pan: -0.1 },
+    { t: 1.2, cue: 'type', emphasis, pitch: 0.7, pan: 0.06 },
+    { t: 1.3, cue: 'type', emphasis, pitch: -0.5, pan: -0.04 },
+    { t: 1.4, cue: 'type', emphasis, pitch: 0.4, pan: 0.1 },
+    { t: 1.5, cue: 'type', emphasis, pitch: 0, pan: -0.1 },
+    { t: 2, cue: 'select', emphasis },
+    { t: 3, cue: 'success', emphasis, volume: 0.6 },
+  ]);
+
+  const bad = (sound) =>
+    validateEventTrack(makeFixtureEventTrack({ events: [{ t: 0, type: 'step', index: 0, sound }] })).errors.join();
+  assert.equal(bad('close'), '');
+  assert.match(bad('boom'), /sound must be one of/);
+  assert.match(bad({ cue: 'tap', volume: 3 }), /sound\.volume/);
+  assert.match(bad({ cue: 'tap', emphasis: 'loud' }), /sound\.emphasis/);
+  assert.match(bad(4), /sound must be a cue name/);
+});
+
+test('compileTimeline scores the take only when asked, and an explicit cue list is the whole score', () => {
+  const eventTrack = makeFixtureEventTrack();
+  const audio = (recipeAudio) => compileTimeline({ eventTrack, recipe: { audio: recipeAudio } }).audio;
+  const compiled = compileAudioCues(eventTrack);
+  assert.equal(compiled.length, 1);
+
+  assert.deepEqual(audio({}), { tracks: [] });
+  assert.deepEqual(audio({ timbre: 'glass' }), { tracks: [], timbre: 'glass', cues: compiled });
+  assert.deepEqual(audio({ sfx: 'ruido' }), { tracks: [], cues: compiled });
+  assert.deepEqual(audio({ cues: true }), { tracks: [], cues: compiled });
+  assert.deepEqual(audio({ timbre: 'wood', cues: false }), { tracks: [], timbre: 'wood' });
+  assert.deepEqual(audio({ timbre: 'synth', cues: [{ t: 2, cue: 'notify' }, { t: 1, cue: 'loading', pan: -1 }] }).cues, [
+    { t: 1, cue: 'loading', pan: -1 },
+    { t: 2, cue: 'notify' },
+  ]);
+
+  assert.throws(() => audio({ timbre: 'brass' }), /audio\.timbre must be one of/);
+  assert.throws(() => audio({ cues: 'all' }), /audio\.cues must be an array/);
+  assert.throws(() => audio({ cues: [{ t: 0, cue: 'boom' }] }), /cues\[0\]\.cue must be one of/);
+  assert.throws(() => audio({ cues: [{ t: -1, cue: 'tap' }] }), /cues\[0\]\.t/);
+  assert.throws(() => audio({ cues: [{ t: 0, cue: 'tap', pan: 2, emphasis: 'loud' }] }), /emphasis[\s\S]*pan/);
 });

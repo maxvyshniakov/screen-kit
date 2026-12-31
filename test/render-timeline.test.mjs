@@ -16,6 +16,7 @@ import {
   projectViewportToRender,
   renderTimeline,
   renderTimelinePreview,
+  renderTimelineStills,
   resolvePreviewTargets,
   resolveRenderTargets,
   screenToRender,
@@ -1086,7 +1087,7 @@ test('renderTimelinePreview, screen-kit preview CLI, and unified screen-kit run 
           index: 1,
           label: 'Zoom Emerald',
           target: [40, 90],
-          camera: { zoom: 2.0, focus: 'target', lead: 0.15, hold: 0.2 },
+          camera: { zoom: 2.0, target: 'target', lead: 0.15, hold: 0.2 },
         },
         { t: 0.9, type: 'step', index: 2, label: 'Wide Outro', camera: 'wide' },
       ],
@@ -1214,7 +1215,7 @@ test('renderTimelinePreview, screen-kit preview CLI, and unified screen-kit run 
               moveDuration: 0.05,
               hold: 0.02,
               label: 'Focus Gallery',
-              camera: { zoom: 1.8, focus: 'target', lead: 0.1, hold: 0.2 },
+              camera: { zoom: 1.8, target: 'target', lead: 0.1, hold: 0.2 },
             },
             {
               type: 'key',
@@ -1479,4 +1480,117 @@ test('computeStageBackground updates cached gradient when a middle stop is mutat
     updated.style.backgroundImage,
     'linear-gradient(135deg, #0f172a 0.00%, #ef4444 60.00%, #334155 100.00%)'
   );
+});
+
+test('headless Remotion renders a tilted shot with a depth-of-field lens, cut fade, sharp HUD and mono colour', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'screen-kit-lens-e2e-'));
+  try {
+    // A 16 px red/white checkerboard: any blur shows as lost contrast.
+    const [width, height] = [640, 360];
+    const pixels = Buffer.alloc(width * height * 3, 255);
+    for (let i = 0; i < width * height; i += 1) {
+      if (((i % width) >> 4) + (Math.floor(i / width) >> 4) & 1) pixels.set([200, 0, 0], i * 3);
+    }
+    await sharp(pixels, { raw: { width, height, channels: 3 } }).png().toFile(join(workDir, 'frame-0.png'));
+    const takeFile = join(workDir, 'take.mp4');
+    await renderVideo({ input: join(workDir, 'frame-%d.png'), output: takeFile, fps: 5 });
+
+    const ground = [18, 52, 86];
+    const lensTimeline = compileTimeline({
+      take: { video: takeFile, eventTrack: 'event-track.json' },
+      eventTrack: makeSyntheticEventTrack({
+        viewport: { width, height, deviceScaleFactor: 1 },
+        video: { file: takeFile, width, height, fps: 5, duration: 0.8, frames: 4 },
+        events: [
+          { t: 0, type: 'pointermove', x: 320, y: 110 },
+          { t: 0.2, type: 'key', key: 'k', modifiers: ['Meta'], action: 'press' },
+        ],
+      }),
+      recipe: {
+        stage: { width: 3000, height: 3000, background: { type: 'solid', color: '#123456' } },
+        window: { width: 1280, height: 720 },
+        camera: {
+          outputWidth: 640,
+          outputHeight: 360,
+          keyframes: [
+            { t: 0, x: 1500, y: 1500, zoom: 1, pitch: 50, yaw: -30, fadeIn: 0.4 },
+            { t: 0.8, x: 1500, y: 1500, zoom: 1, pitch: 50, yaw: -30 },
+          ],
+          lens: { blur: 0.12, band: 40, focus: [{ t: 0, target: 'pointer' }] },
+        },
+        overlays: { cursor: { style: 'dot', color: '#00ff00', shadow: false } },
+        outputs: [{ id: 'tilt', format: 'mp4', width: 640, height: 360, fps: 5 }],
+      },
+    });
+    const plainTimeline = structuredClone(lensTimeline);
+    plainTimeline.camera.lens.enabled = false;
+    const monoTimeline = structuredClone(lensTimeline);
+    monoTimeline.stage.color = 'mono';
+
+    const { stills } = await renderTimelineStills({
+      timeline: lensTimeline,
+      variants: { lens: lensTimeline, plain: plainTimeline, mono: monoTimeline },
+      requests: [
+        { variant: 'lens', frame: 3, filename: 'lens.png' },
+        { variant: 'lens', frame: 3, filename: 'lens-again.png' },
+        { variant: 'plain', frame: 3, filename: 'plain.png' },
+        { variant: 'mono', frame: 3, filename: 'mono.png' },
+        { variant: 'lens', frame: 0, filename: 'cut.png' },
+      ],
+      outDir: join(workDir, 'stills'),
+    });
+    const [lens, lensAgain, plain, mono, cut] = stills;
+    assert.equal(lens.sha256, lensAgain.sha256, 'a lens frame renders identically twice');
+
+    const region = async (still, cx, cy, size = 48) => {
+      const { channels } = await sharp(
+        await sharp(still.file)
+          .removeAlpha()
+          .extract({ left: Math.round(cx - size / 2), top: Math.round(cy - size / 2), width: size, height: size })
+          .toBuffer()
+      ).stats();
+      return { mean: channels.map((c) => c.mean), contrast: channels[1].stdev };
+    };
+
+    // The cursor sits on the projected point of the tilted page.
+    const cursor = projectViewportToRender(320, 110, lensTimeline, 0.6, 640, 360);
+    const cursorColor = (await region(plain, cursor.x, cursor.y, 6)).mean;
+    assert.ok(cursorColor[1] > 240 && cursorColor[0] < 15, `cursor missing at its projected point: ${cursorColor}`);
+    // The page centre line leans with the yaw, so this point is off the frame centre on both axes.
+    assert.ok(Math.abs(cursor.x - 320) > 20 && Math.abs(cursor.y - 180) > 20);
+
+    // Beside the focus the lens keeps the contrast; at the bottom of the frame it removes most of it.
+    const [sharpX, farX, farY] = [cursor.x - 60, 320, 330];
+    const nearFocus = (await region(lens, sharpX, cursor.y)).contrast / (await region(plain, sharpX, cursor.y)).contrast;
+    const farAway = (await region(lens, farX, farY)).contrast / (await region(plain, farX, farY)).contrast;
+    assert.ok(nearFocus > 0.8, `focus lost contrast: ${nearFocus}`);
+    assert.ok(farAway < 0.35, `the far point stayed sharp: ${farAway}`);
+
+    // The keystroke pill lies in the blurred zone but above the lens, so its text stays as sharp.
+    const pill = { left: 285, top: 212, width: 70, height: 30 };
+    const pillPixels = (still) => sharp(still.file).removeAlpha().extract(pill).raw().toBuffer();
+    const [pillLens, pillPlain] = await Promise.all([pillPixels(lens), pillPixels(plain)]);
+    assert.ok(pillPlain.some((value) => value > 240) && pillPlain.some((value) => value < 40), 'expected pill text in the sample');
+    const maxDrift = pillLens.reduce((max, value, i) => Math.max(max, Math.abs(value - pillPlain[i])), 0);
+    assert.ok(maxDrift < 30, `HUD changed under the lens by ${maxDrift}`);
+
+    // Mono removes the colour of the whole frame.
+    const monoPixels = await sharp(mono.file).removeAlpha().raw().toBuffer();
+    for (let i = 0; i < monoPixels.length; i += 3) {
+      assert.ok(Math.abs(monoPixels[i] - monoPixels[i + 1]) <= 2 && Math.abs(monoPixels[i + 1] - monoPixels[i + 2]) <= 2);
+    }
+
+    // The first frame after a cut with a fade is the bare ground, cursor included.
+    const cutPixels = await sharp(cut.file).removeAlpha().raw().toBuffer();
+    assert.ok(cutPixels.every((value, i) => Math.abs(value - ground[i % 3]) <= 1), 'cut frame is not the flat ground');
+
+    // The same timeline encodes as video.
+    const video = await renderTimeline({ timeline: lensTimeline, out: join(workDir, 'tilt.mp4') });
+    const probe = await probeVideo(video.outputs[0].file);
+    assert.equal(probe.frames, 4);
+    const [r, g, b] = decodePixelRgb(video.outputs[0].file, 0, 320, 180);
+    assert.ok(Math.abs(r - ground[0]) < 6 && Math.abs(g - ground[1]) < 6 && Math.abs(b - ground[2]) < 6, `${[r, g, b]}`);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
 });
