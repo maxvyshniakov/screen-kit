@@ -53,10 +53,10 @@ export const RUIDO_EMPHASES = ['subtle', 'normal', 'strong'];
 export const DEFAULT_RUIDO_TIMBRE = 'wood';
 export const DEFAULT_RUIDO_SEED = 1337;
 /**
- * Linear gain of the cue stem (+8 dB), measured with ruido 0.2.4: a subtle `success` peaks near -8 dBFS and the
- * loudest cue at normal emphasis near -4. Fixed, never derived from the mix, so one loud cue cannot duck the others.
+ * Linear gain of the cue stem (+4.6 dB), measured with ruido 0.2.4 over every timbre, cue and emphasis: the loudest,
+ * a strong `error` in `synth`, peaks near -0.9 dBFS, and a subtle `success` in `wood` near -12. Fixed, never derived from the mix, so one loud cue cannot duck the others.
  */
-export const DEFAULT_RUIDO_STEM_GAIN = 2.5;
+export const DEFAULT_RUIDO_STEM_GAIN = 1.7;
 /** Id of the track `mixTimelineAudio` attaches: its file already holds the narration, music and cues. */
 export const AUDIO_MIX_TRACK_ID = 'audio-mix';
 
@@ -208,10 +208,10 @@ export function collectUiSfxEvents(
 ) {
   const semanticCues = cues ?? timeline?.audio?.cues;
   if (Array.isArray(semanticCues) && semanticCues.length > 0) {
-    const cueLimit = duration ?? timeline?.take?.duration ?? Infinity;
+    const cueLimit = [duration, timeline?.take?.duration].find(isFiniteNumber) ?? Infinity;
     return semanticCues
-      .filter((cue) => !isFiniteNumber(cue?.t) || cue.t < cueLimit)
-      .map((cue) => ({ ...cue, kind: 'cue', variant: cue?.cue }))
+      .filter((cue) => isObject(cue) && isFiniteNumber(cue.t) && cue.t >= 0 && cue.t < cueLimit)
+      .map((cue) => ({ ...cue, kind: 'cue', variant: cue.cue }))
       .sort((a, b) => a.t - b.t);
   }
   if (!isObject(timeline)) return [];
@@ -406,7 +406,8 @@ async function renderCuesInChromium({ cues, timbre, sampleRate, seed, executable
     throw error;
   } finally {
     signal?.removeEventListener('abort', onAbort);
-    await browser.close();
+    // A failed close must not replace the error that ended the render.
+    await browser.close().catch(() => {});
   }
 }
 
@@ -473,9 +474,10 @@ export async function renderRuidoCuesToWav({
   if (!Number.isInteger(seed)) throw Error('seed must be an integer');
   assertRuidoTimbre(timbre);
 
+  const totalFrames = Math.max(1, Math.round(duration * sampleRate));
   const audible = cues
     .map(normalizeRuidoCue)
-    .filter((cue) => cue.t < duration)
+    .filter((cue) => Math.round(cue.t * sampleRate) < totalFrames)
     .sort((a, b) => a.t - b.t);
   const rendered = audible.length > 0
     ? await cueRenderer({ cues: audible, timbre, sampleRate, seed, executablePath, signal })
@@ -484,21 +486,19 @@ export async function renderRuidoCuesToWav({
     throw Error(`cueRenderer returned ${rendered.length} buffers for ${audible.length} cues`);
   }
 
-  const totalFrames = Math.max(1, Math.round(duration * sampleRate));
   const mix = new Float32Array(totalFrames * 2);
   const cuesReport = audible.map((cue, index) => {
     const { left, right } = rendered[index];
     const startFrame = Math.round(cue.t * sampleRate);
     let peak = 0;
     let onset = -1;
-    for (let f = 0; f < left.length; f += 1) {
+    const heardFrames = Math.min(left.length, totalFrames - startFrame);
+    for (let f = 0; f < heardFrames; f += 1) {
       const level = Math.max(Math.abs(left[f]), Math.abs(right[f]));
       if (level > peak) peak = level;
       if (onset < 0 && level > RUIDO_ONSET_THRESHOLD) onset = f;
-      if (startFrame + f < totalFrames) {
-        mix[(startFrame + f) * 2] += left[f] * gain;
-        mix[(startFrame + f) * 2 + 1] += right[f] * gain;
-      }
+      mix[(startFrame + f) * 2] += left[f] * gain;
+      mix[(startFrame + f) * 2 + 1] += right[f] * gain;
     }
     return {
       t: cue.t,
@@ -1240,13 +1240,15 @@ async function buildNarrationStemWav({
 }
 
 /** Length of the picture in seconds, read from the container without decoding a frame. */
-async function probePictureDuration(videoFile) {
-  const { stdout } = await exec('ffprobe', [
+async function probePictureDuration(videoFile, signal) {
+  const args = [
     '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=duration:format=duration', '-of', 'json', videoFile,
-  ]);
+  ];
+  const { stdout } = await exec('ffprobe', args, { timeout: 30000, ...(signal ? { signal } : {}) });
   const { streams, format } = JSON.parse(stdout);
   if (!streams?.length) throw Error(`${videoFile}: no video stream`);
-  const duration = Number(streams[0].duration ?? format?.duration);
+  // WebM streams carry no duration of their own, or "N/A".
+  const duration = [streams[0].duration, format?.duration].map(Number).find((seconds) => seconds > 0);
   if (!(duration > 0)) throw Error(`${videoFile}: unknown video duration`);
   return duration;
 }
@@ -1271,7 +1273,7 @@ export async function muxAudioIntoVideo({
   await mkdir(dirname(resolvedOut), { recursive: true });
 
   const ext = extname(resolvedOut).toLowerCase();
-  const videoDuration = await probePictureDuration(resolvedVideo);
+  const videoDuration = await probePictureDuration(resolvedVideo, signal);
   const audioCodecArgs =
     ext === '.webm'
       ? ['-c:a', 'libopus', '-b:a', audioBitrate]
@@ -1303,7 +1305,7 @@ export async function muxAudioIntoVideo({
     { timeout: 120000, maxBuffer: 10e6, ...(signal ? { signal } : {}) }
   );
 
-  const audioInfo = await probeAudio(resolvedOut);
+  const audioInfo = await probeAudio(resolvedOut, { signal });
   return {
     file: resolvedOut,
     videoFile: resolvedVideo,
@@ -1318,7 +1320,7 @@ export async function muxAudioIntoVideo({
  * nor ducks it. Returns `null` when the timeline has neither tracks nor cues.
  *
  * A track attached by `mixTimelineAudio` already contains the cues, so they are not added again, and
- * asking for another `timbre` or other `cues` on top of it is an error.
+ * asking for other `cues`, `timbre`, `gain` or `seed` on top of it is an error.
  */
 export async function renderTimelineSoundtrack({
   timeline,
@@ -1339,9 +1341,9 @@ export async function renderTimelineSoundtrack({
   const { tracks } = timeline.audio;
   const { duration } = timeline.take;
   const alreadyMixed = tracks.some((track) => track.id === AUDIO_MIX_TRACK_ID);
-  if (alreadyMixed && (timbre !== undefined || cues !== undefined)) {
+  if (alreadyMixed && [timbre, cues, gain, seed].some((change) => change !== undefined)) {
     throw Error(
-      `timeline.audio already holds a finished mix (track "${AUDIO_MIX_TRACK_ID}"): change its cues or timbre from the timeline it was mixed from`
+      `timeline.audio already holds a finished mix (track "${AUDIO_MIX_TRACK_ID}"): change its cues, timbre, gain or seed from the timeline it was mixed from`
     );
   }
   const activeCues = alreadyMixed ? [] : (cues ?? timeline.audio.cues ?? []);

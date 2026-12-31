@@ -14,6 +14,7 @@ import {
   DEFAULT_RUIDO_STEM_GAIN,
   DEFAULT_SPEECH_MUSIC_LUFS,
   RUIDO_CUES,
+  RUIDO_EMPHASES,
   RUIDO_TIMBRES,
   buildDuckingVolumeExpression,
   collectUiSfxEvents,
@@ -736,6 +737,31 @@ test('ruido cues land on their exact sample at a fixed gain that no louder cue c
   }
 });
 
+test('collectUiSfxEvents leaves out cues that are malformed or outside the film', () => {
+  const cues = [null, { t: -0.1, cue: 'tap' }, { t: Number.NaN, cue: 'tap' }, { cue: 'tap' }, { t: 5, cue: 'tap' }, { t: 0, cue: 'open' }];
+  assert.deepEqual(collectUiSfxEvents({ take: { duration: 5 } }, { cues }), [{ t: 0, cue: 'open', kind: 'cue', variant: 'open' }]);
+});
+
+test('a cue that rounds past the last sample is left out, and a cut cue reports only what is heard', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'screen-kit-ruido-end-'));
+  try {
+    const render = (cues, cueRenderer) =>
+      renderRuidoCuesToWav({ cues, duration: 1, gain: 1, outputFile: join(dir, 'end.wav'), cueRenderer });
+    const past = await render([{ t: 0.999995, cue: 'tap' }], fakeCueRenderer);
+    assert.deepEqual([past.cueCount, past.cuesReport, past.peakDb], [0, [], -180]);
+
+    // Quiet for 5 ms, then loud: with 5 ms left in the film the loud part is never written.
+    const late = ({ sampleRate }) => {
+      const pcm = new Float32Array(0.01 * sampleRate).fill(0.9, 0.005 * sampleRate).fill(0.1, 0, 0.005 * sampleRate);
+      return [{ left: pcm, right: pcm }];
+    };
+    const cut = await render([{ t: 0.995, cue: 'tap' }], late);
+    assert.deepEqual([cut.cuesReport[0].peakDb, cut.peakDb], [-20, -20]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('renderRuidoCuesToWav names the bad field instead of rendering a wrong sound', async () => {
   const base = { cues: [{ t: 0, cue: 'tap' }], duration: 1, outputFile: '/nonexistent/x.wav', cueRenderer: fakeCueRenderer };
   const rejects = (change, message) => assert.rejects(renderRuidoCuesToWav({ ...base, ...change }), message);
@@ -773,8 +799,10 @@ test('mixTimelineAudio uses audio.cues over procedural SFX, under narration, and
     // The finished mix is not given its cues a second time, and cannot change timbre any more.
     const again = { timeline: mixed.timeline, outputFile: join(dir, 'again.wav'), cueRenderer: () => assert.fail('cues rendered twice') };
     const replayed = await readPcm((await renderTimelineSoundtrack(again)).file);
-    near(replayed.stereo[Math.round(0.405 * 48000) * 2], 0.125, 0.005);
-    await assert.rejects(renderTimelineSoundtrack({ ...again, timbre: 'wood' }), new RegExp(`finished mix \\(track "${AUDIO_MIX_TRACK_ID}"\\)`));
+    near(replayed.stereo[Math.round(0.405 * 48000) * 2], 0.05 * DEFAULT_RUIDO_STEM_GAIN, 0.005);
+    for (const change of [{ timbre: 'wood' }, { cues: [] }, { gain: 1 }, { seed: 7 }]) {
+      await assert.rejects(renderTimelineSoundtrack({ ...again, ...change }), new RegExp(`finished mix \\(track "${AUDIO_MIX_TRACK_ID}"\\)`));
+    }
 
     // Options win over the timeline; an empty list brings the procedural clicks back.
     const other = await mixTimelineAudio({
@@ -833,6 +861,28 @@ test('rescore swaps the soundtrack of a silent picture without touching its fram
 
     const rescore = { video: silent, out: silent };
     await assert.rejects(renderTimeline({ timeline, rescore }), /must differ/);
+
+    // Refused before any sound is made: a codec the container cannot hold, and an aborted run.
+    const cueRenderer = () => assert.fail('must not synthesize');
+    await assert.rejects(
+      renderTimeline({ timeline, rescore: { video: silent, out: join(dir, 'x.webm') }, cueRenderer }),
+      /h264.*\.webm/
+    );
+    const signal = AbortSignal.abort(Error('stopped by the caller'));
+    await assert.rejects(renderTimeline({ timeline, rescore, cueRenderer, signal }), /stopped by the caller/);
+
+    // The browser the caller chose also renders the cues.
+    let chosen;
+    await renderTimeline({
+      timeline,
+      rescore: { video: silent, out: join(dir, 'chosen.mp4') },
+      browserExecutable: '/chosen/chromium',
+      cueRenderer: (input) => {
+        chosen = input.executablePath;
+        return fakeCueRenderer(input);
+      },
+    });
+    assert.equal(chosen, '/chosen/chromium');
     timeline.audio = { tracks: [] };
     await assert.rejects(renderTimeline({ timeline, rescore: { video: silent, out: join(dir, 'x.mp4') } }), /Nothing to rescore/);
   } finally {
@@ -845,10 +895,11 @@ const browserTests = process.env.SCREEN_KIT_BROWSER_TESTS === '1';
 test('real ruido in headless Chromium: every cue sounds in every timbre, on time and repeatably', { skip: !browserTests }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'screen-kit-ruido-real-'));
   try {
-    const cues = RUIDO_CUES.map((cue, i) => ({ t: 0.25 + i * 4, cue, pitch: i % 3, pan: i % 2 ? 0.3 : -0.3 }));
+    const cues = RUIDO_EMPHASES.flatMap((emphasis) => RUIDO_CUES.map((cue) => ({ cue, emphasis })))
+      .map((cue, i) => ({ t: 0.25 + i * 4, ...cue, pan: i % 2 ? 0.3 : 0 }));
     const files = await Promise.all(RUIDO_TIMBRES.map(async (timbre) => {
       const run = (name, options) =>
-        renderRuidoCuesToWav({ cues, duration: 45, timbre, outputFile: join(dir, `${timbre}-${name}.wav`), ...options });
+        renderRuidoCuesToWav({ cues, duration: cues.length * 4 + 1, timbre, outputFile: join(dir, `${timbre}-${name}.wav`), ...options });
       const first = await run('a');
       const second = await run('b');
       const bytes = await readFile(first.file);
@@ -858,7 +909,7 @@ test('real ruido in headless Chromium: every cue sounds in every timbre, on time
 
       const pcm = await readPcm(first.file);
       for (const [i, entry] of first.cuesReport.entries()) {
-        assert.ok(entry.peakDb > -32 && entry.peakDb < -3, `${timbre} ${entry.cue} peaks at ${entry.peakDb} dBFS`);
+        assert.ok(entry.peakDb > -32 && entry.peakDb <= -0.5, `${timbre} ${entry.cue} ${entry.emphasis} peaks at ${entry.peakDb} dBFS`);
         assert.ok(entry.onsetMs >= 0 && entry.onsetMs < 20, `${timbre} ${entry.cue} starts ${entry.onsetMs} ms late`);
         const from = cues[i].t - 0.05;
         const heard = onsetFrame(pcm, from, 0.0005 * DEFAULT_RUIDO_STEM_GAIN) / pcm.sampleRate;

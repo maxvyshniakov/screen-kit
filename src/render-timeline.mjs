@@ -827,6 +827,8 @@ async function withRemotionSession(
 }
 
 const RENDER_AUDIO_BITRATE = '256k';
+/** Video codecs (ffprobe names) each container takes as a stream copy. */
+const CONTAINER_VIDEO_CODECS = { mp4: ['h264', 'hevc', 'av1', 'vp9'], webm: ['vp8', 'vp9', 'av1'] };
 
 /** `demo.mp4` -> `demo.silent.mp4`: where `keepSilent` leaves the picture without its sound. */
 function silentVideoPath(file) {
@@ -838,11 +840,11 @@ function silentVideoPath(file) {
  * `probeVideo` for a file whose video stream was copied from a known picture: packets are counted instead of decoding
  * every frame, which would take most of the time of a rescore.
  */
-async function probeCopiedVideo(file) {
+async function probeCopiedVideo(file, signal) {
   const { stdout } = await exec(
     'ffprobe',
     ['-v', 'error', '-count_packets', '-show_streams', '-show_format', '-of', 'json', file],
-    { maxBuffer: 5e6 }
+    { timeout: 60000, maxBuffer: 5e6, ...(signal ? { signal } : {}) }
   );
   const { streams = [], format } = JSON.parse(stdout);
   const stream = streams.find((entry) => entry.codec_type === 'video');
@@ -861,6 +863,15 @@ async function probeCopiedVideo(file) {
     colorSpace: stream.color_space ?? null,
     colorRange: stream.color_range ?? null,
   };
+}
+
+/** Probe a muxed file and make sure it still holds every frame of its picture. */
+async function probeMuxedVideo(file, pictureFrames, label, signal) {
+  const info = await probeCopiedVideo(file, signal);
+  if (info.frames !== pictureFrames) {
+    throw Error(`Adding sound changed the frame count of ${label}: ${pictureFrames} to ${info.frames}`);
+  }
+  return info;
 }
 
 async function describeVideoOutput(measuredFile, info, { id, role, format, file, loop }) {
@@ -894,7 +905,10 @@ async function describeVideoOutput(measuredFile, info, { id, role, format, file,
  * Put a new soundtrack on an already rendered picture (`rescore.video`, normally the `.silent` file
  * `keepSilent` left): the video stream is copied, so nothing is rendered again.
  */
-async function rescoreTimelineVideo({ timeline, timelineFile, baseDir, rescore, cwd, cueRenderer, signal, scratchDir }) {
+async function rescoreTimelineVideo({
+  timeline, timelineFile, baseDir, rescore, cwd, browserExecutable, cueRenderer, signal, scratchDir,
+}) {
+  signal?.throwIfAborted();
   const { video, out, timbre, cues, gain, seed } = rescore;
   if (!video || !out) throw Error('rescore requires video and out');
   const root = cwd ?? process.cwd();
@@ -902,9 +916,14 @@ async function rescoreTimelineVideo({ timeline, timelineFile, baseDir, rescore, 
   const outFile = resolve(root, out);
   if (videoFile === outFile) throw Error('rescore.out must differ from rescore.video: the silent picture is the source to keep');
   const format = extname(outFile).toLowerCase().slice(1);
-  if (format !== 'mp4' && format !== 'webm') throw Error('rescore.out must be an .mp4 or .webm file');
+  const codecs = CONTAINER_VIDEO_CODECS[format];
+  if (!codecs) throw Error('rescore.out must be an .mp4 or .webm file');
   assertValidTimeline(timeline);
   await access(videoFile);
+  const picture = await probeCopiedVideo(videoFile, signal);
+  if (!codecs.includes(picture.codec)) {
+    throw Error(`rescore copies the picture, and ${picture.codec} video does not fit in .${format} (${codecs.join(', ')}): ${videoFile}`);
+  }
 
   const scratchBase = scratchDir ? resolve(scratchDir) : tmpdir();
   await mkdir(scratchBase, { recursive: true });
@@ -919,6 +938,7 @@ async function rescoreTimelineVideo({ timeline, timelineFile, baseDir, rescore, 
       gain,
       seed,
       cueRenderer,
+      executablePath: browserExecutable ?? undefined,
       signal,
     });
     if (!soundtrack) throw Error('Nothing to rescore: the timeline has no audio.cues and no audio.tracks');
@@ -930,7 +950,7 @@ async function rescoreTimelineVideo({ timeline, timelineFile, baseDir, rescore, 
       audioBitrate: RENDER_AUDIO_BITRATE,
       signal,
     });
-    const record = await describeVideoOutput(tempFile, await probeCopiedVideo(tempFile), {
+    const record = await describeVideoOutput(tempFile, await probeMuxedVideo(tempFile, picture.frames, videoFile, signal), {
       id: basename(outFile, extname(outFile)),
       role: 'video',
       format,
@@ -993,6 +1013,7 @@ export async function renderTimeline({
       baseDir,
       rescore: { ...rescore, timbre: rescore.timbre ?? timbre },
       cwd,
+      browserExecutable,
       cueRenderer,
       signal,
       scratchDir,
@@ -1046,6 +1067,7 @@ export async function renderTimeline({
             outputFile: join(tempOutputsDir, 'soundtrack.wav'),
             timbre,
             cueRenderer,
+            executablePath: browserExecutable ?? undefined,
             signal,
           })
         : null;
@@ -1182,11 +1204,7 @@ export async function renderTimeline({
               audioBitrate: RENDER_AUDIO_BITRATE,
               signal,
             });
-            const { frames } = info;
-            info = await probeCopiedVideo(finishedFile);
-            if (info.frames !== frames) {
-              throw Error(`Adding sound changed the frame count of ${target.id} (${target.format}): ${frames} to ${info.frames}`);
-            }
+            info = await probeMuxedVideo(finishedFile, info.frames, `${target.id} (${target.format})`, signal);
           }
           const record = await describeVideoOutput(finishedFile, info, target);
           if (keepSilent) {
