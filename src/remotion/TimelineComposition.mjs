@@ -976,8 +976,9 @@ export function TimelineComposition({ timeline, output, renderVideoElement = tru
       ...overlays.ripples.map(renderRippleOverlay),
       renderCursorOverlay(overlays.cursor)
     ),
-    // Layer 3: Optional depth-of-field lens
-    renderLens(lens),
+    // Layer 3: Optional depth-of-field lens (skip when shot is fully faded to bare ground so
+    // software compositors do not accumulate rounding drift over an empty solid ground).
+    camera.fadeOpacity > 0.001 ? renderLens(lens) : null,
     // Layer 4: Screen-space HUD, always sharp and above the lens
     h(
       AbsoluteFill,
