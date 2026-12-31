@@ -268,7 +268,7 @@ test('quality mode configures Retina 2x headful occlusion flags, hands back focu
   const dir = await mkdtemp(join(tmpdir(), 'screen-kit-quality-unit-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  const dummyFrame = await sharp({ create: { width: 8, height: 6, channels: 3, background: '#112233' } }).jpeg().toBuffer();
+  const dummyFrame = await sharp({ create: { width: 2880, height: 1620, channels: 3, background: '#112233' } }).jpeg().toBuffer();
   const base64Frame = dummyFrame.toString('base64');
 
   const trace = [];
@@ -3516,6 +3516,13 @@ test('a take of the wrong size fails before the export and names both sizes (#35
       assert.equal(small.state.sizeAtStart, null);
       assert.deepEqual(refused.exports, []);
     })(),
+    (async () => {
+      // The tab changes size for a moment in the middle of the take, recorded by MediaRecorder.
+      const resized = createFakeChromeWindow({ resizes: [[300, 98], [600, 0]] });
+      const stretched = await takeInFakeWindow(t, resized, { viewport: [1440, 810], deviceScaleFactor: 2, duration: 0.1 });
+      await assert.rejects(stretched.result, /recorded 2880x1424, expected 2880x1620/);
+      assert.deepEqual(stretched.exports, []);
+    })(),
   ]);
 });
 
@@ -3707,4 +3714,47 @@ test('WebCodecs frames that change size in the middle of a take fail it with the
   };
   await takeWebCodecsFrames(t, [[640, 360], [642, 362]], odd, options);
   await assert.rejects(takeWebCodecsFrames(t, [[640, 360], [641, 360], [640, 300]], odd, options), /recorded 640x300, expected 641x361/);
+});
+
+test('a quality screencast with one frame of another size fails before the export (#35)', async (t) => {
+  const jpeg = async (width, height) =>
+    (await sharp({ create: { width, height, channels: 3, background: '#112233' } }).jpeg().toBuffer()).toString('base64');
+  const [good, short] = await Promise.all([jpeg(640, 360), jpeg(640, 310)]);
+  const exported = [];
+  const take = async (captureMode, frames) => {
+    const dir = await mkdtemp(join(tmpdir(), 'sk-screencast-size-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const listeners = {};
+    const cdp = {
+      on(name, fn) { listeners[name] = fn; },
+      async send(method) {
+        if (method === 'Page.captureScreenshot') return { data: good };
+        if (method === 'Page.startScreencast') {
+          frames.forEach((data, i) => listeners['Page.screencastFrame']({ data, metadata: { timestamp: 100 + i / 60 }, sessionId: i }));
+        }
+        return {};
+      },
+      async detach() {},
+    };
+    const page = { async goto() {}, async evaluate() { return true; }, mouse: { async move() {} }, keyboard: {} };
+    const context = { newPage: async () => page, newCDPSession: async () => cdp, async close() {} };
+    return captureBrowserTake({
+      out: join(dir, 'take'),
+      captureMode,
+      captureBackend: 'screencast',
+      playwright: { chromium: { launch: async () => ({ newContext: async () => context, async close() {} }) } },
+      focusController: { async captureFrontmost() { return null; }, async restoreFrontmost() { return false; } },
+      encodeFrames: async ({ outputFile }) => {
+        exported.push(captureMode);
+        await writeFile(outputFile, 'mp4');
+        return { width: 640, height: 360, fps: 60, duration: 0.1, frames: 6, codec: 'h264', audio: false };
+      },
+      recipe: { url: 'http://127.0.0.1:6021/', viewport: [640, 360], deviceScaleFactor: 1, duration: 0.03, steps: [] },
+    });
+  };
+  await take('quality', [good, good]);
+  await assert.rejects(take('quality', [good, short, good]), /recorded 640x310, expected 640x360/);
+  // A headless take is exempt: its frames may be smaller than the scale asks for.
+  await take('headless', [good, short, good]);
+  assert.deepEqual(exported, ['quality', 'headless']);
 });

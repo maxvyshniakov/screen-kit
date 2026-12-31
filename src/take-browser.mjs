@@ -4,6 +4,7 @@ import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
+import sharp from 'sharp';
 import { helpers, storyUrl } from './browser.mjs';
 import { resolveChromiumExecutable } from './internal/chromium.mjs';
 import { assertPathInsideDir, moveFileAtomic, sha256, writeFileAtomic } from './internal/fs-paths.mjs';
@@ -1180,6 +1181,14 @@ function assertTakeSize(size, viewport) {
   );
 }
 
+/** Refuse a screencast with a frame of the wrong size: FFmpeg would stretch it to the first frame's size. */
+async function assertScreencastFrameSizes(files, viewport) {
+  for (const file of files) {
+    const { width, height } = await sharp(file).metadata();
+    assertTakeSize({ width, height }, viewport);
+  }
+}
+
 /** Chrome keeps a window with tabs at least about 500 px wide, wider than a phone viewport; a popup has no such limit. */
 async function isWindowTooWide(context, page, viewportWidth) {
   const cdp = await context.newCDPSession(page);
@@ -2308,8 +2317,24 @@ async function startTabCaptureInPage({
       chunks.push(event.data);
     }
   };
+  // MediaRecorder shows no frames, so watch the track: a resize shorter than the polling interval can still slip by.
+  let wrongFrameSize = null;
+  let sizeTimer = null;
+  const checkFrameSize = () => {
+    const size = readFrameSize();
+    if (!wrongFrameSize && size && !isExpectedSize(size)) wrongFrameSize = size;
+  };
+  const watchFrameSize = () => {
+    checkFrameSize();
+    sizeTimer = setTimeout(watchFrameSize, 50);
+  };
   window.__screenKitTabCapture = {
     mode: 'mediarecorder',
+    finishFrameSizeWatch: () => {
+      clearTimeout(sizeTimer);
+      checkFrameSize();
+      return wrongFrameSize;
+    },
     stream,
     recorder,
     chunks,
@@ -2328,6 +2353,7 @@ async function startTabCaptureInPage({
     // the asynchronous 'start' event is still counted (matching the WebCodecs path).
     window.__screenKitTabCapture.statsAtStart = readStats();
     recorder.start(250);
+    watchFrameSize();
     window.__screenKitTabCaptureStart(mimeType);
   });
 }
@@ -2454,6 +2480,8 @@ async function stopTabCaptureInPage() {
 
   // MediaRecorder fallback: read track.stats inside the 'stop' handler AFTER final dataavailable flushes (#28).
   let atStop = null;
+  // Read the size while the track is live; a stopped one no longer reports it.
+  const wrongFrameSize = state.finishFrameSizeWatch?.() ?? null;
   try {
     if (state.recorder && state.recorder.state !== 'inactive') {
       await new Promise((done) => {
@@ -2497,7 +2525,7 @@ async function stopTabCaptureInPage() {
       }
     }
   }
-  return { frameStats: computeFrameStats(atStop) };
+  return { frameStats: computeFrameStats(atStop), wrongFrameSize };
 }
 
 /** Best-effort in-page abort cleanup: frees spill queue, cancels reader, closes encoder, stops tracks. */
@@ -2509,6 +2537,7 @@ function abortTabCaptureInPage() {
     state.abortResources();
     return;
   }
+  state.finishFrameSizeWatch?.();
   if (state.recorder && state.recorder.state !== 'inactive') {
     try { state.recorder.stop(); } catch {}
   }
@@ -3826,12 +3855,6 @@ export async function createBrowserTakeCapture({
           colorSpace,
           signal: effectiveSignal,
         });
-        try {
-          assertTakeSize(encoded, viewport);
-        } catch (error) {
-          await rm(videoPath, { force: true });
-          throw error;
-        }
       } else {
         preEncodeCapture = computeRawCaptureStats({
           rawFrames,
@@ -3841,6 +3864,10 @@ export async function createBrowserTakeCapture({
           durationExceeded,
           events,
         });
+        // A headless screencast is exempt: its frames are 1x unless the browser itself is scaled.
+        if (mode === 'quality') {
+          await assertScreencastFrameSizes([initialFrameFile, ...rawFrames.map((frame) => frame.file)], viewport);
+        }
         encoded = await encodeFrames({
           initialFrameFile,
           rawFrames,
@@ -3852,6 +3879,15 @@ export async function createBrowserTakeCapture({
           colorSpace,
           signal: effectiveSignal,
         });
+      }
+
+      if (mode === 'quality') {
+        try {
+          assertTakeSize(encoded, viewport);
+        } catch (error) {
+          await rm(videoPath, { force: true });
+          throw error;
+        }
       }
 
       const rawCapture = {
