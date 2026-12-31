@@ -4,6 +4,7 @@ import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
+import sharp from 'sharp';
 import { helpers, storyUrl } from './browser.mjs';
 import { resolveChromiumExecutable } from './internal/chromium.mjs';
 import { assertPathInsideDir, moveFileAtomic, sha256, writeFileAtomic } from './internal/fs-paths.mjs';
@@ -98,6 +99,8 @@ const MOUSE_STEPS = new Set([
 export const PATH_EASINGS = Object.freeze([
   'minimum-jerk', 'linear', 'ease-in', 'ease-out', 'ease-in-out', 'sine-in-out', 'quint-in-out', 'expo-out', 'smoothstep',
 ]);
+/** Widest window border (left plus right, CSS px) Playwright adds around a viewport, on Windows. */
+const WINDOW_FRAME_ALLOWANCE = 16;
 /** Contact radius of a fingertip in CSS px, sent with every touch point. */
 const TOUCH_RADIUS = 11.5;
 
@@ -138,6 +141,13 @@ export function validateCaptureBackend(backend) {
   return backend;
 }
 
+function validateWindowless(windowless) {
+  if (typeof windowless !== 'boolean') {
+    throw Error(`Invalid windowless: ${JSON.stringify(windowless)}; expected true or false`);
+  }
+  return windowless;
+}
+
 export function resolveCaptureBackend({ captureBackend = 'auto', captureMode = 'headless' } = {}) {
   const mode = validateCaptureMode(captureMode);
   const requested = validateCaptureBackend(captureBackend);
@@ -172,9 +182,16 @@ export function buildBrowserLaunchArgs({
   url,
   titleToken,
   input = 'mouse',
+  windowless = false,
+  deviceScaleFactor = 1,
   browserArgs = [],
 } = {}) {
   const args = [];
+  if (windowless) {
+    // Chrome's own windowless mode, unlike the headless shell, still captures tabs at 60 fps. It has no Retina display,
+    // and a capture enlarges a 1x tab at most twice, so the scale is set for the whole browser.
+    args.push('--headless=new', '--hide-scrollbars', `--force-device-scale-factor=${deviceScaleFactor}`);
+  }
   if (input === 'touch') {
     // Expose the Touch Events API ('ontouchstart' in window) as a phone browser does.
     args.push('--touch-events=enabled');
@@ -551,6 +568,8 @@ export async function startCdpScreencastCapture({
   };
 }
 
+const CAPTURE_BROWSER_BUNDLE_ID = 'com.google.Chrome.for.testing';
+
 /** macOS JXA focus handback per docs/research/retina-spike.md so headful Retina capture stays behind the owner's windows. */
 export function createMacFocusController({ platform = process.platform, runExec = exec } = {}) {
   if (platform !== 'darwin') {
@@ -573,14 +592,15 @@ export function createMacFocusController({ platform = process.platform, runExec 
       }
     },
     async restoreFrontmost(bundleId) {
-      if (!bundleId || bundleId === 'com.google.Chrome.for.testing') return false;
+      if (!bundleId || bundleId === CAPTURE_BROWSER_BUNDLE_ID) return false;
       try {
-        await runExec('osascript', [
+        const { stdout } = await runExec('osascript', [
           '-l', 'JavaScript',
           '-e', 'function run(argv) { ObjC.import("AppKit"); const a = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(argv[0]); return a.count ? Boolean(a.objectAtIndex(0).activateWithOptions(0)) : false; }',
           bundleId,
         ], { timeout: 5000 });
-        return true;
+        // osascript exits cleanly even when macOS refuses; the script prints whether the app was activated.
+        return String(stdout).trim() === 'true';
       } catch {
         return false;
       }
@@ -1141,6 +1161,64 @@ export function tabCaptureDropStats(frameStats, encodedFrames) {
   };
 }
 
+/**
+ * The picture a take must have: the viewport times its scale. Chrome captures and FFmpeg encodes in even dimensions, so
+ * an odd side, and only an odd one, may be one pixel off.
+ */
+function expectedTakeSize(viewport) {
+  const width = Math.round(viewport.width * viewport.deviceScaleFactor);
+  const height = Math.round(viewport.height * viewport.deviceScaleFactor);
+  return { width, height, widthSlack: width % 2, heightSlack: height % 2 };
+}
+
+/** Refuse a take of any other size: the export would stretch it to the expected one and hide the fault. */
+function assertTakeSize(size, viewport) {
+  const { width, height, widthSlack, heightSlack } = expectedTakeSize(viewport);
+  if (Math.abs(size.width - width) <= widthSlack && Math.abs(size.height - height) <= heightSlack) return;
+  throw Error(
+    `Take recorded ${size.width}x${size.height}, expected ${width}x${height} ` +
+      `(viewport ${viewport.width}x${viewport.height} at scale ${viewport.deviceScaleFactor})`,
+  );
+}
+
+/** Refuse a screencast with a frame of the wrong size: FFmpeg would stretch it to the first frame's size. */
+async function assertScreencastFrameSizes(files, viewport) {
+  for (const file of files) {
+    const { width, height } = await sharp(file).metadata();
+    assertTakeSize({ width, height }, viewport);
+  }
+}
+
+/** Chrome keeps a window with tabs at least about 500 px wide, wider than a phone viewport; a popup has no such limit. */
+async function isWindowTooWide(context, page, viewportWidth) {
+  const cdp = await context.newCDPSession(page);
+  try {
+    const { bounds } = await cdp.send('Browser.getWindowForTarget');
+    return bounds?.width - viewportWidth > WINDOW_FRAME_ALLOWANCE;
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+async function reopenAsPopup(context, page) {
+  // Awaited together, so a failed call cannot leave the other one to reject unhandled.
+  const [popup] = await Promise.all([
+    context.waitForEvent('page'),
+    page.evaluate(() => { window.open('about:blank', '_blank', 'popup,noopener'); }),
+  ]);
+  await page.close();
+  return popup;
+}
+
+/** Make the browser window taller (or shorter) by `extraHeight` CSS px, keeping its width. */
+async function growCaptureWindow(cdp, extraHeight) {
+  const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
+  const width = bounds?.width;
+  const height = bounds?.height + extraHeight;
+  if (!(width > 0 && height > 0)) throw Error(`Cannot resize the capture window to ${width}x${height}`);
+  await cdp.send('Browser.setWindowBounds', { windowId, bounds: { width, height } });
+}
+
 function escapeConcatPath(filePath) {
   return filePath.replaceAll("'", "'\\''");
 }
@@ -1288,7 +1366,9 @@ export async function transcodeCapturedStream({
     '-i', resolve(inputFile),
     '-t', targetDuration.toFixed(6),
     '-an',
-    '-vf', `fps=${fps},tpad=stop_mode=clone:stop_duration=${stopPadSec},${colorPadVf}`,
+    // The page's stream gives its last frame no duration, and `fps` drops such a frame unless told to pass it on: a
+    // page that paints once would leave nothing for `tpad` to hold.
+    '-vf', `fps=${fps}:eof_action=pass,tpad=stop_mode=clone:stop_duration=${stopPadSec},${colorPadVf}`,
     '-pix_fmt', 'yuv420p',
     ...codec,
     ...colorFlags,
@@ -1304,13 +1384,20 @@ export async function transcodeCapturedStream({
   return { ...info, truncated: false };
 }
 
+/** The captured tab counts as settled once its frame size has held still this long; give up waiting at the limit. */
+const TAB_SIZE_SETTLE_MS = 600;
+const TAB_SIZE_SETTLE_LIMIT_MS = 5000;
+
 /**
  * Self-contained page-side tab-capture starter passed to `page.evaluate`.
  * Uses WebCodecs `VideoEncoder` (`latencyMode: 'quality'`) + `MediaStreamTrackProcessor` + a RAM spill queue
  * and streaming Matroska muxer whenever available to avoid `MediaRecorder` real-time encoder drops (#30),
  * falling back to `MediaRecorder` when WebCodecs is unavailable.
  */
-async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpace }) {
+async function startTabCaptureInPage({
+  token, expected, viewport, settleMs, settleLimitMs, fps, bps, colorSpace,
+}) {
+  const { width, height } = expected;
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
     throw Error('navigator.mediaDevices.getDisplayMedia is unavailable in this browsing context');
   }
@@ -1329,6 +1416,52 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
     });
   } finally {
     document.title = prevTitle;
+  }
+
+  // Chrome's toolbar and its "sharing this tab" bar take height from the captured tab, and the sharing bar slides in
+  // after getDisplayMedia resolves. Wait until the frame size holds still, then grow the window by exactly what is
+  // missing. A frame keeps the tab's proportions, so its sides give the tab's real height at any capture scale.
+  const videoTrack = stream.getVideoTracks()[0];
+  const readFrameSize = () => {
+    const settings = videoTrack?.getSettings?.();
+    return settings?.width > 0 && settings?.height > 0 ? { width: settings.width, height: settings.height } : null;
+  };
+  const isExpectedSize = (size) =>
+    Math.abs(size.width - width) <= expected.widthSlack && Math.abs(size.height - height) <= expected.heightSlack;
+  const settledFrameSize = async () => {
+    // A track that cannot tell its size at all has nothing to wait for.
+    if (typeof videoTrack?.getSettings !== 'function') return null;
+    const deadline = Date.now() + settleLimitMs;
+    let size = readFrameSize();
+    let since = Date.now();
+    while ((!size || Date.now() - since < settleMs) && Date.now() < deadline) {
+      await new Promise((done) => setTimeout(done, 50));
+      const next = readFrameSize();
+      // Until the first frame arrives the track reports the size it was asked for, not the tab's.
+      const noFrameYet = videoTrack.stats?.totalFrames === 0;
+      if (next && (noFrameYet || next.width !== size?.width || next.height !== size?.height)) {
+        size = next;
+        since = Date.now();
+      }
+    }
+    return size;
+  };
+  let settled = await settledFrameSize();
+  for (let attempt = 0; settled && !isExpectedSize(settled) && attempt < 3; attempt += 1) {
+    const missing = Math.round(viewport.height - (viewport.width * settled.height) / settled.width);
+    if (missing === 0) break;
+    try {
+      await window.__screenKitTabCaptureGrow(missing);
+    } catch (error) {
+      for (const track of stream.getTracks()) track.stop();
+      throw error;
+    }
+    settled = await settledFrameSize();
+  }
+  if (settled && !isExpectedSize(settled)) {
+    // Nothing is recorded yet: hand the size to the caller, which refuses the take.
+    for (const track of stream.getTracks()) track.stop();
+    return { wrongFrameSize: settled };
   }
 
   const readStats = () => {
@@ -1687,6 +1820,7 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
     let chosenCodecId = null;
     let encodedWidth = width;
     let encodedHeight = height;
+    let wrongFrameSize = null;
     let streamColorSpace = null;
     let headerWritten = false;
     let muxedFrames = 0;
@@ -1829,9 +1963,14 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
       }
     };
 
+    // The visible part is the picture; the coded size may be padded to whole macroblocks.
+    const pictureSize = (frame) => ({
+      width: Math.max(1, Math.round(frame.visibleRect?.width || frame.codedWidth || width)),
+      height: Math.max(1, Math.round(frame.visibleRect?.height || frame.codedHeight || height)),
+    });
+
     const initEncoder = async (firstFrame) => {
-      const w = Math.max(1, Math.round(firstFrame.visibleRect?.width || firstFrame.codedWidth || width));
-      const h = Math.max(1, Math.round(firstFrame.visibleRect?.height || firstFrame.codedHeight || height));
+      const { width: w, height: h } = pictureSize(firstFrame);
       encodedWidth = w;
       encodedHeight = h;
       const baseCfg = {
@@ -2006,6 +2145,9 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
                 streamColorSpace = resolveInitialColorSpace(frame);
               }
             }
+            // The encoder stretches every frame to the first one's size, so a later resize must fail the take too.
+            const frameSize = pictureSize(frame);
+            if (!wrongFrameSize && !isExpectedSize(frameSize)) wrongFrameSize = frameSize;
             const rawTs = Number.isFinite(frame.timestamp) ? Math.round(frame.timestamp) : 0;
             if (frameIndex === 0) {
               baseUs = rawTs;
@@ -2139,6 +2281,7 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
       getReadEpoch: () => readEpoch,
       getEncoder: () => encoder,
       getError: () => pipelineError,
+      getWrongFrameSize: () => wrongFrameSize,
       clearSpill: () => {
         spill.length = 0;
         spillBytes = 0;
@@ -2183,8 +2326,24 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
       chunks.push(event.data);
     }
   };
+  // MediaRecorder shows no frames, so watch the track: a resize shorter than the polling interval can still slip by.
+  let wrongFrameSize = null;
+  let sizeTimer = null;
+  const checkFrameSize = () => {
+    const size = readFrameSize();
+    if (!wrongFrameSize && size && !isExpectedSize(size)) wrongFrameSize = size;
+  };
+  const watchFrameSize = () => {
+    checkFrameSize();
+    sizeTimer = setTimeout(watchFrameSize, 50);
+  };
   window.__screenKitTabCapture = {
     mode: 'mediarecorder',
+    finishFrameSizeWatch: () => {
+      clearTimeout(sizeTimer);
+      checkFrameSize();
+      return wrongFrameSize;
+    },
     stream,
     recorder,
     chunks,
@@ -2203,6 +2362,7 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
     // the asynchronous 'start' event is still counted (matching the WebCodecs path).
     window.__screenKitTabCapture.statsAtStart = readStats();
     recorder.start(250);
+    watchFrameSize();
     window.__screenKitTabCaptureStart(mimeType);
   });
 }
@@ -2323,11 +2483,14 @@ async function stopTabCaptureInPage() {
       }
     }
     const err = state.getError() || stopError;
-    return err ? { frameStats, error: err.message || String(err) } : { frameStats };
+    const wrongFrameSize = state.getWrongFrameSize?.() ?? null;
+    return err ? { frameStats, wrongFrameSize, error: err.message || String(err) } : { frameStats, wrongFrameSize };
   }
 
   // MediaRecorder fallback: read track.stats inside the 'stop' handler AFTER final dataavailable flushes (#28).
   let atStop = null;
+  // Read the size while the track is live; a stopped one no longer reports it.
+  const wrongFrameSize = state.finishFrameSizeWatch?.() ?? null;
   try {
     if (state.recorder && state.recorder.state !== 'inactive') {
       await new Promise((done) => {
@@ -2371,7 +2534,7 @@ async function stopTabCaptureInPage() {
       }
     }
   }
-  return { frameStats: computeFrameStats(atStop) };
+  return { frameStats: computeFrameStats(atStop), wrongFrameSize };
 }
 
 /** Best-effort in-page abort cleanup: frees spill queue, cancels reader, closes encoder, stops tracks. */
@@ -2383,6 +2546,7 @@ function abortTabCaptureInPage() {
     state.abortResources();
     return;
   }
+  state.finishFrameSizeWatch?.();
   if (state.recorder && state.recorder.state !== 'inactive') {
     try { state.recorder.stop(); } catch {}
   }
@@ -2396,6 +2560,7 @@ export async function createBrowserTakeCapture({
   out,
   captureMode,
   captureBackend,
+  windowless,
   scale,
   executablePath,
   playwright,
@@ -2411,6 +2576,7 @@ export async function createBrowserTakeCapture({
   if (!out) throw Error('Browser take capture needs an output directory');
   if (captureMode !== undefined) validateCaptureMode(captureMode);
   if (captureBackend !== undefined) validateCaptureBackend(captureBackend);
+  if (windowless !== undefined) validateWindowless(windowless);
   cwd = resolve(cwd);
   out = resolve(cwd, out);
 
@@ -2478,6 +2644,11 @@ export async function createBrowserTakeCapture({
         ? recipe.captureBackend
         : process.env.SCREEN_KIT_CAPTURE_BACKEND || 'auto';
     const backend = resolveCaptureBackend({ captureBackend: requestedBackend, captureMode: mode });
+    // A headless take has no window either way, so `windowless` only changes a quality one.
+    const noWindow = validateWindowless(windowless ?? recipe.windowless ?? false) && mode === 'quality';
+    if (noWindow && backend !== 'tab-capture') {
+      throw Error(`A windowless quality take needs captureBackend "tab-capture" (received "${backend}")`);
+    }
 
     const format = recipe.format ?? recipe.output?.format ?? 'mp4';
     if (!['mp4', 'webm'].includes(format)) {
@@ -2512,12 +2683,24 @@ export async function createBrowserTakeCapture({
 
     let framesDir = null;
     let previousFrontmost = null;
+    const warnings = [];
+    const handBackFocus = async (bundleId, { browserClosed = false } = {}) => {
+      const returned = await focus.restoreFrontmost(bundleId);
+      if (returned !== false || bundleId === CAPTURE_BROWSER_BUNDLE_ID || warnings.length > 0) return;
+      const warning = browserClosed
+        ? `Focus was not returned to ${bundleId} after the take. The capture browser has closed, so the take is not affected.`
+        : `Focus was not returned to ${bundleId}: the capture browser may be in front, and clicks can land in the take. ` +
+          'Record with windowless: true to keep it off the screen.';
+      warnings.push(warning);
+      console.error(`screen-kit: ${name ? `${name}: ` : ''}${warning}`);
+    };
     let screencastSession = null;
     let tabCaptureActive = false;
     let tabCapturePage = null;
     let rawStreamFile = null;
     let rawStreamBytes = 0;
     let tabCaptureFrameStats = null;
+    let wrongFrameSize = null;
     let chunkWriteChain = Promise.resolve();
     const pendingWrites = [];
     let drained = false;
@@ -2569,6 +2752,7 @@ export async function createBrowserTakeCapture({
       }
       if (stopResult && typeof stopResult === 'object' && 'frameStats' in stopResult) {
         tabCaptureFrameStats = stopResult.frameStats;
+        wrongFrameSize = stopResult.wrongFrameSize ?? null;
         if (checkErrors && stopResult.error) {
           throw Error(`Tab capture encoder failed: ${stopResult.error}`);
         }
@@ -2592,7 +2776,7 @@ export async function createBrowserTakeCapture({
       if (previousFrontmost) {
         const frontmostToRestore = previousFrontmost;
         previousFrontmost = null;
-        await focus.restoreFrontmost(frontmostToRestore);
+        await handBackFocus(frontmostToRestore, { browserClosed: true });
       }
       if (checkWriteErrors) {
         const rejectedWrite = writeResults.find((entry) => entry.status === 'rejected');
@@ -2622,11 +2806,13 @@ export async function createBrowserTakeCapture({
         url,
         titleToken,
         input,
+        windowless: noWindow,
+        deviceScaleFactor: viewport.deviceScaleFactor,
         browserArgs: recipe.browserArgs,
       });
 
       throwIfAborted(effectiveSignal);
-      previousFrontmost = mode === 'quality' ? await focus.captureFrontmost() : null;
+      previousFrontmost = mode === 'quality' && !noWindow ? await focus.captureFrontmost() : null;
       throwIfAborted(effectiveSignal);
       activeBrowser = await chromium.launch({
         headless: mode === 'headless',
@@ -2650,17 +2836,20 @@ export async function createBrowserTakeCapture({
         // Touch emulation: (pointer: coarse), (hover: none), navigator.maxTouchPoints, mobile viewport.
         ...(touch ? { hasTouch: true, isMobile: true } : {}),
       });
-      const page = await activeContext.newPage();
+      let page = await activeContext.newPage();
+      if (backend === 'tab-capture' && await isWindowTooWide(activeContext, page, viewport.width)) {
+        page = await reopenAsPopup(activeContext, page);
+      }
 
       if (mode === 'quality' && previousFrontmost) {
-        await focus.restoreFrontmost(previousFrontmost);
+        await handBackFocus(previousFrontmost);
       }
 
       setPhase('preparing');
       throwIfAborted(effectiveSignal);
       await page.goto(url, { waitUntil: 'load', timeout: recipe.readyTimeout ?? 30000 });
       if (mode === 'quality' && previousFrontmost) {
-        await focus.restoreFrontmost(previousFrontmost);
+        await handBackFocus(previousFrontmost);
         await sleep(150, effectiveSignal);
       }
 
@@ -2696,8 +2885,6 @@ export async function createBrowserTakeCapture({
 
       if (backend === 'tab-capture') {
         rawStreamFile = join(framesDir, 'raw-capture.webm');
-        const targetWidth = Math.round(viewport.width * viewport.deviceScaleFactor);
-        const targetHeight = Math.round(viewport.height * viewport.deviceScaleFactor);
         const videoBitsPerSecond = recipe.captureBitrate ?? 35_000_000;
 
         await page.exposeFunction('__screenKitTabCaptureStart', (chosenMimeType) => {
@@ -2723,19 +2910,26 @@ export async function createBrowserTakeCapture({
           pendingWrites.push(writeOp);
         });
 
+        await page.exposeFunction('__screenKitTabCaptureGrow', (extraHeight) =>
+          growCaptureWindow(activeCdp, extraHeight)
+        );
+
         setPhase('recording');
         throwIfAborted(effectiveSignal);
 
         tabCapturePage = page;
         tabCaptureActive = true;
-        await page.evaluate(startTabCaptureInPage, {
+        const refused = await page.evaluate(startTabCaptureInPage, {
           token: titleToken,
-          width: targetWidth,
-          height: targetHeight,
+          expected: expectedTakeSize(viewport),
+          viewport: { width: viewport.width, height: viewport.height },
+          settleMs: TAB_SIZE_SETTLE_MS,
+          settleLimitMs: TAB_SIZE_SETTLE_LIMIT_MS,
           fps: requestedFps,
           bps: videoBitsPerSecond,
           colorSpace,
         });
+        if (refused?.wrongFrameSize) assertTakeSize(refused.wrongFrameSize, viewport);
         if (!startedAt) {
           startedAt = new Date().toISOString();
           takeStartMs = performance.now();
@@ -3649,6 +3843,7 @@ export async function createBrowserTakeCapture({
         if (!rawStreamFile || rawStreamBytes <= 0) {
           throw Error('Tab capture produced no video chunks');
         }
+        if (wrongFrameSize) assertTakeSize(wrongFrameSize, viewport);
         const packetTimes = await probePacketTimes(rawStreamFile, { signal: effectiveSignal });
         const streamRawFrames = packetTimes.map((t, idx) => ({ index: idx + 1, elapsed: t }));
         preEncodeCapture = computeRawCaptureStats({
@@ -3679,6 +3874,10 @@ export async function createBrowserTakeCapture({
           durationExceeded,
           events,
         });
+        // A headless screencast is exempt: its frames are 1x unless the browser itself is scaled.
+        if (mode === 'quality') {
+          await assertScreencastFrameSizes([initialFrameFile, ...rawFrames.map((frame) => frame.file)], viewport);
+        }
         encoded = await encodeFrames({
           initialFrameFile,
           rawFrames,
@@ -3692,6 +3891,15 @@ export async function createBrowserTakeCapture({
         });
       }
 
+      if (mode === 'quality') {
+        try {
+          assertTakeSize(encoded, viewport);
+        } catch (error) {
+          await rm(videoPath, { force: true });
+          throw error;
+        }
+      }
+
       const rawCapture = {
         ...preEncodeCapture,
         backend,
@@ -3703,6 +3911,7 @@ export async function createBrowserTakeCapture({
         version: 1,
         captureMode: mode,
         captureBackend: backend,
+        ...(noWindow ? { windowless: true } : {}),
         ...(touch ? { input } : {}),
         viewport,
         video: {
@@ -3717,6 +3926,7 @@ export async function createBrowserTakeCapture({
           capture: rawCapture,
         },
         startedAt,
+        ...(warnings.length > 0 ? { warnings } : {}),
         events,
       };
       const serializedTrack = serializeEventTrack(eventTrackData);
@@ -3737,6 +3947,7 @@ export async function createBrowserTakeCapture({
         eventTrackData,
         captureMode: mode,
         captureBackend: backend,
+        ...(noWindow ? { windowless: true } : {}),
         viewport,
         width: encoded.width,
         height: encoded.height,
@@ -3759,11 +3970,13 @@ export async function createBrowserTakeCapture({
         ...(encoded.colorTransfer ? { colorTransfer: encoded.colorTransfer } : {}),
         ...(encoded.colorRange ? { colorRange: encoded.colorRange } : {}),
         startedAt,
+        ...(warnings.length > 0 ? { warnings } : {}),
         source: {
           url,
           format,
           captureMode: mode,
           captureBackend: backend,
+          ...(noWindow ? { windowless: true } : {}),
           colorSpace,
           deviceScaleFactor: viewport.deviceScaleFactor,
           ...(touch ? { input } : {}),
@@ -3795,7 +4008,7 @@ export async function createBrowserTakeCapture({
       if (previousFrontmost) {
         const frontmostToRestore = previousFrontmost;
         previousFrontmost = null;
-        await focus.restoreFrontmost(frontmostToRestore);
+        await handBackFocus(frontmostToRestore, { browserClosed: true });
       }
       if (framesDir) {
         await rm(framesDir, { recursive: true, force: true });

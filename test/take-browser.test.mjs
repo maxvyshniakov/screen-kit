@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import vm from 'node:vm';
 import test from 'node:test';
 import sharp from 'sharp';
@@ -245,15 +246,19 @@ test('macOS Chromium paths: the Playwright cache in ~/Library/Caches first, then
 
 test('macOS focus handback trims osascript output, never activates the capture browser and survives a refusal', async () => {
   const calls = [];
+  let answer = '\n';
   const focus = createMacFocusController({ platform: 'darwin', runExec: async (file, args) => {
     calls.push([file, args.at(-1)]);
-    return { stdout: '\n' };
+    return { stdout: answer };
   } });
   assert.equal(await focus.captureFrontmost(), null, 'no frontmost application prints an empty line');
   assert.equal(await focus.restoreFrontmost('com.google.Chrome.for.testing'), false);
   assert.equal(calls.length, 1);
+  answer = 'true\n';
   assert.equal(await focus.restoreFrontmost('com.example.Editor'), true);
   assert.deepEqual(calls[1], ['osascript', 'com.example.Editor']);
+  answer = 'false\n';
+  assert.equal(await focus.restoreFrontmost('com.example.Editor'), false, 'osascript exits cleanly when macOS refuses');
   const refused = createMacFocusController({ platform: 'darwin', runExec: async () => { throw Error('osascript: not authorized'); } });
   assert.equal(await refused.captureFrontmost(), null);
   assert.equal(await refused.restoreFrontmost('com.example.Editor'), false);
@@ -263,7 +268,7 @@ test('quality mode configures Retina 2x headful occlusion flags, hands back focu
   const dir = await mkdtemp(join(tmpdir(), 'screen-kit-quality-unit-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  const dummyFrame = await sharp({ create: { width: 8, height: 6, channels: 3, background: '#112233' } }).jpeg().toBuffer();
+  const dummyFrame = await sharp({ create: { width: 2880, height: 1620, channels: 3, background: '#112233' } }).jpeg().toBuffer();
   const base64Frame = dummyFrame.toString('base64');
 
   const trace = [];
@@ -2337,7 +2342,7 @@ test('tab-capture reads frame counters after stop/flush in both MediaRecorder fa
       await writeFile(outputFile, Buffer.from('mp4'));
       return { width: 640, height: 360, fps: 60, duration: 0.2, frames: 12, codec: 'h264', audio: false, truncated: false };
     },
-    recipe: { url: 'http://127.0.0.1:6021/', duration: 0.05, steps: [{ type: 'pause', duration: 0.03 }] },
+    recipe: { url: 'http://127.0.0.1:6021/', viewport: [640, 360], deviceScaleFactor: 1, duration: 0.05, steps: [{ type: 'pause', duration: 0.03 }] },
   });
 
   assert.equal(mrTrackStopped, true);
@@ -3289,11 +3294,507 @@ test('tab-capture MediaRecorder fallback snapshots statsAtStart synchronously be
       await writeFile(outputFile, Buffer.from('mp4'));
       return { width: 640, height: 360, fps: 60, duration: 0.2, frames: 9, codec: 'h264', audio: false, truncated: false };
     },
-    recipe: { url: 'http://127.0.0.1:6021/', duration: 0.04, steps: [{ type: 'pause', duration: 0.02 }] },
+    recipe: { url: 'http://127.0.0.1:6021/', viewport: [640, 360], deviceScaleFactor: 1, duration: 0.04, steps: [{ type: 'pause', duration: 0.02 }] },
   });
 
   assert.equal(mrResult.rawCapture.sourceFrames, 10);
   assert.equal(mrResult.rawCapture.deliveredFrames, 10);
   assert.equal(mrResult.rawCapture.encodedFrames, 9);
   assert.equal(mrResult.rawCapture.droppedFrames, 1);
+});
+
+/**
+ * A clock for page code: its timers fire in order as soon as the event loop is free, and `now` jumps to each one. The
+ * page's waits then take no real time, and which of two timers fires first never depends on how busy the machine is.
+ */
+function createVirtualClock() {
+  let now = 1_000_000;
+  let lastId = 0;
+  let running = false;
+  const timers = [];
+  const runNext = () => {
+    timers.sort((a, b) => a.at - b.at || a.id - b.id);
+    const next = timers.shift();
+    running = Boolean(next);
+    if (!next) return;
+    now = next.at;
+    next.fn();
+    setImmediate(runNext);
+  };
+  return {
+    Date: { now: () => now },
+    setTimeout(fn, ms = 0) {
+      lastId += 1;
+      timers.push({ id: lastId, at: now + ms, fn });
+      if (!running) {
+        running = true;
+        setImmediate(runNext);
+      }
+      return lastId;
+    },
+    clearTimeout(id) {
+      const index = timers.findIndex((timer) => timer.id === id);
+      if (index >= 0) timers.splice(index, 1);
+    },
+  };
+}
+
+/**
+ * A fake Chrome window around a captured tab: its bars take height from the tab, and the sharing bar arrives only
+ * `sharingBarDelay` ms of the page's virtual time after the capture starts. Frames keep the tab's proportions inside the requested size, as
+ * Chrome's do. `sizeDelay` keeps the track without any size at first, `resizes` ([ms, bar height]) moves the bars while
+ * the take records, `windowHeight` is what the browser reports instead of the real height, `growError` and `popupError`
+ * make those calls fail.
+ */
+function createFakeChromeWindow({
+  toolbar = 80, sharingBar = 63, sharingBarDelay = 150, firstFrameDelay = 0, minWidth = 0, maxHeight = Infinity,
+  sizeDelay = 0, resizes = [], windowHeight = null, growError = null, popupError = null,
+} = {}) {
+  const state = { bounds: null, tabs: 0, popups: 0, closed: 0, stopped: 0, browserClosed: false, capturing: false, barShown: false, sizeAtStart: null };
+  const makePlaywright = () => {
+    const exposed = {};
+    const openPage = (viewport, scale, kind) => {
+      state.bounds = {
+        width: Math.max(kind === 'popup' ? 0 : minWidth, viewport.width),
+        height: Math.min(maxHeight, viewport.height + 80),
+      };
+      const frameSize = () => {
+        const tabHeight = state.bounds.height - toolbar - (state.barShown ? sharingBar : 0) - movedBar;
+        const [w, h] = [viewport.width * scale, viewport.height * scale];
+        const fit = Math.min(w / state.bounds.width, h / tabHeight);
+        return { width: Math.round(state.bounds.width * fit), height: Math.round(tabHeight * fit) };
+      };
+      const stats = { totalFrames: 0, discardedFrames: 0, deliveredFrames: 0 };
+      let sized = sizeDelay === 0;
+      let movedBar = 0;
+      // Before its first frame a real track reports the requested size.
+      const requested = { width: viewport.width * scale, height: viewport.height * scale };
+      const track = { stats, getSettings: () => {
+        if (!sized) return {};
+        return stats.totalFrames === 0 ? requested : frameSize();
+      }, stop() { state.stopped += 1; } };
+      const stream = { getVideoTracks: () => [track], getTracks: () => [track] };
+      class Recorder {
+        static isTypeSupported() { return true; }
+        constructor() { this.state = 'inactive'; this.on = {}; }
+        addEventListener(name, fn) { this.on[name] = fn; }
+        start() {
+          state.sizeAtStart = frameSize();
+          for (const [ms, bar] of resizes) clock.setTimeout(() => { movedBar = bar; }, ms);
+          this.state = 'recording';
+          this.ondataavailable({ data: { size: 1, arrayBuffer: async () => new Uint8Array([1]).buffer } });
+          this.on.start();
+        }
+        stop() { this.state = 'inactive'; this.on.stop(); }
+      }
+      const clock = createVirtualClock();
+      const sandbox = vm.createContext({
+        Promise, Error, Math, Number, Uint8Array, String, ...clock, MediaRecorder: Recorder,
+        btoa: (binary) => Buffer.from(binary, 'binary').toString('base64'),
+        document: { title: 'page' },
+        navigator: { mediaDevices: { async getDisplayMedia() {
+          state.capturing = true;
+          clock.setTimeout(() => { state.barShown = true; }, sharingBarDelay);
+          clock.setTimeout(() => { sized = true; }, sizeDelay);
+          clock.setTimeout(() => { stats.totalFrames = 1; }, firstFrameDelay);
+          return stream;
+        } } },
+      });
+      sandbox.window = sandbox;
+      return {
+        kind,
+        async goto() {},
+        async close() { state.closed += 1; },
+        async exposeFunction(name, fn) { exposed[name] = fn; sandbox[name] = fn; },
+        async evaluate(fn, arg) {
+          if (arg && 'sel' in arg) return true;
+          if (String(fn).includes('window.open')) {
+            if (popupError) throw popupError;
+            state.openPopup();
+            return undefined;
+          }
+          return vm.runInContext(`(${fn})`, sandbox)(arg);
+        },
+        mouse: { async move() {} },
+        keyboard: {},
+      };
+    };
+    return { chromium: { async launch(options) {
+      state.launch = options;
+      return {
+        async newContext({ viewport, deviceScaleFactor }) {
+          return {
+            async newPage() { state.tabs += 1; return openPage(viewport, deviceScaleFactor, 'tab'); },
+            waitForEvent: () => new Promise((done, fail) => {
+              state.failWaiting = fail;
+              state.openPopup = () => { state.popups += 1; done(openPage(viewport, deviceScaleFactor, 'popup')); };
+            }),
+            async newCDPSession() {
+              return {
+                async send(method, params) {
+                  if (method === 'Browser.getWindowForTarget') {
+                    return { windowId: 7, bounds: { ...state.bounds, ...(windowHeight ? { height: windowHeight } : {}) } };
+                  }
+                  if (method === 'Browser.setWindowBounds') {
+                    if (growError) throw growError;
+                    assert.equal(params.windowId, 7);
+                    state.bounds = { ...params.bounds, height: Math.min(maxHeight, params.bounds.height) };
+                  }
+                  return {};
+                },
+                async detach() {},
+              };
+            },
+            // Playwright rejects a pending wait when its context closes.
+            async close() { state.failWaiting?.(Error('Target page, context or browser has been closed')); },
+          };
+        },
+        async close() { state.browserClosed = true; },
+      };
+    } } };
+  };
+  return { state, playwright: makePlaywright() };
+}
+
+async function takeInFakeWindow(t, window, recipe, options = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'sk-take-size-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const exports = [];
+  const result = captureBrowserTake({
+    out: join(dir, 'take'),
+    captureMode: 'quality',
+    playwright: window.playwright,
+    focusController: { async captureFrontmost() { return null; }, async restoreFrontmost() { return false; } },
+    probePacketTimes: async () => [0],
+    transcodeStream: async ({ outputFile }) => {
+      exports.push(outputFile);
+      await writeFile(outputFile, 'mp4');
+      return { ...window.state.sizeAtStart, fps: 60, duration: 0.1, frames: 6, codec: 'h264', audio: false, truncated: false };
+    },
+    recipe: { url: 'http://127.0.0.1:6021/', duration: 0.03, steps: [], ...recipe },
+    ...options,
+  });
+  return { result, exports };
+}
+
+test('tab-capture grows the window by the measured height of Chrome bars, once the late sharing bar has settled (#35)', async (t) => {
+  // Two bar heights: a constant for one Chromium build would fail the other.
+  // The second window paints its first frame late, as on a loaded machine.
+  await Promise.all([[80, 63, 0], [101, 37, 900]].map(async ([toolbar, sharingBar, firstFrameDelay]) => {
+    const window = createFakeChromeWindow({ toolbar, sharingBar, firstFrameDelay });
+    const { result } = await takeInFakeWindow(t, window, { viewport: [1440, 810], deviceScaleFactor: 2 });
+    const take = await result;
+    assert.deepEqual([take.width, take.height], [2880, 1620]);
+    assert.deepEqual(window.state.bounds, { width: 1440, height: 810 + toolbar + sharingBar });
+    assert.equal(window.state.popups, 0);
+  }));
+});
+
+test('tab-capture leaves a window alone when its frames already have the exact size (#35)', async (t) => {
+  const window = createFakeChromeWindow({ toolbar: 80, sharingBar: 0 });
+  const { result } = await takeInFakeWindow(t, window, { viewport: [1000, 600], deviceScaleFactor: 3 });
+  const take = await result;
+  assert.deepEqual([take.width, take.height], [3000, 1800]);
+  assert.deepEqual(window.state.bounds, { width: 1000, height: 680 });
+});
+
+test('tab-capture records a phone viewport in a popup when Chrome refuses so narrow a window (#35)', async (t) => {
+  const window = createFakeChromeWindow({ minWidth: 500 });
+  const { result } = await takeInFakeWindow(t, window, { viewport: [390, 844], deviceScaleFactor: 2 });
+  const take = await result;
+  assert.deepEqual([take.width, take.height], [780, 1688]);
+  assert.deepEqual([window.state.popups, window.state.closed], [1, 1]);
+});
+
+test('tab-capture waits for a track that has no size yet (#35)', async (t) => {
+  const window = createFakeChromeWindow({ toolbar: 101, sizeDelay: 900 });
+  const { result } = await takeInFakeWindow(t, window, { viewport: [1440, 810], deviceScaleFactor: 2 });
+  await result;
+  assert.deepEqual(window.state.sizeAtStart, { width: 2880, height: 1620 });
+});
+
+test('a failed popup or window resize fails the take cleanly (#35)', async (t) => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  const popup = createFakeChromeWindow({ minWidth: 500, popupError: Error('popup refused') });
+  await assert.rejects((await takeInFakeWindow(t, popup, { viewport: [390, 844] })).result, /popup refused/);
+  await new Promise((done) => setImmediate(done));
+  assert.deepEqual(unhandled, []);
+
+  const stuck = createFakeChromeWindow({ growError: Error('window is gone') });
+  await assert.rejects((await takeInFakeWindow(t, stuck, { viewport: [1440, 810] })).result, /window is gone/);
+  assert.ok(stuck.state.stopped > 0, 'the captured tab is released');
+
+  // The reported window is smaller than the height to take away from it.
+  const tiny = createFakeChromeWindow({ toolbar: -120, sharingBar: 0, windowHeight: 100 });
+  await assert.rejects((await takeInFakeWindow(t, tiny, { viewport: [1440, 810] })).result, /Cannot resize the capture window to 1440x-100/);
+});
+
+test('a take of the wrong size fails before the export and names both sizes (#35)', async (t) => {
+  await Promise.all([
+    (async () => {
+      // The window cannot grow, as on a display too small for it: refused before anything is recorded.
+      const small = createFakeChromeWindow({ maxHeight: 853 });
+      const refused = await takeInFakeWindow(t, small, { viewport: [1440, 810], deviceScaleFactor: 2 });
+      await assert.rejects(refused.result, /recorded 2880x1420, expected 2880x1620 \(viewport 1440x810 at scale 2\)/);
+      assert.equal(small.state.sizeAtStart, null);
+      assert.deepEqual(refused.exports, []);
+    })(),
+    (async () => {
+      // The tab changes size for a moment in the middle of the take, recorded by MediaRecorder.
+      const resized = createFakeChromeWindow({ resizes: [[300, 98], [600, 0]] });
+      const stretched = await takeInFakeWindow(t, resized, { viewport: [1440, 810], deviceScaleFactor: 2, duration: 0.1 });
+      await assert.rejects(stretched.result, /recorded 2880x1424, expected 2880x1620/);
+      assert.deepEqual(stretched.exports, []);
+    })(),
+  ]);
+});
+
+test('a windowless quality take launches Chrome without a window at full scale and never touches focus (#36)', async (t) => {
+  const focusCalls = [];
+  const focusController = {
+    async captureFrontmost() { focusCalls.push('capture'); return 'com.example.Editor'; },
+    async restoreFrontmost() { focusCalls.push('restore'); return true; },
+  };
+  const recipe = { viewport: [1000, 600], deviceScaleFactor: 3 };
+  const [fromRecipe, fromOption, windowed] = [createFakeChromeWindow(), createFakeChromeWindow(), createFakeChromeWindow()];
+  const takes = await Promise.all([
+    takeInFakeWindow(t, fromRecipe, { ...recipe, windowless: true }, { focusController }),
+    takeInFakeWindow(t, fromOption, { ...recipe, windowless: false }, { focusController, windowless: true }),
+  ]);
+  for (const { result } of takes) {
+    const take = await result;
+    assert.equal(take.captureMode, 'quality');
+    assert.equal(take.captureBackend, 'tab-capture');
+    assert.equal(take.eventTrackData.windowless, true);
+    assert.equal(take.warnings, undefined);
+  }
+  assert.deepEqual(focusCalls, []);
+  for (const { state } of [fromRecipe, fromOption]) {
+    assert.ok(state.launch.args.includes('--headless=new'));
+    assert.ok(state.launch.args.includes('--force-device-scale-factor=3'));
+  }
+
+  // The default keeps a real window and hands focus back.
+  const take = await (await takeInFakeWindow(t, windowed, recipe, { focusController })).result;
+  assert.ok(!windowed.state.launch.args.some((arg) => /headless|force-device-scale-factor/.test(arg)));
+  assert.equal(take.eventTrackData.windowless, undefined);
+  assert.equal(focusCalls[0], 'capture');
+  assert.equal(focusCalls.at(-1), 'restore');
+});
+
+test('a windowless take refuses a screencast and a value that is not a boolean (#36)', async (t) => {
+  const take = async (recipe) => (await takeInFakeWindow(t, createFakeChromeWindow(), recipe)).result;
+  await assert.rejects(take({ windowless: true, captureBackend: 'screencast' }), /windowless quality take needs captureBackend "tab-capture"/);
+  await assert.rejects(take({ windowless: 'yes' }), /Invalid windowless: "yes"/);
+});
+
+test('a refused focus handback is reported once on stderr and in the take warnings (#36)', async (t) => {
+  const printed = t.mock.method(console, 'error', () => {});
+  const focusController = createMacFocusController({ platform: 'darwin', runExec: async (_file, args) => (
+    { stdout: args.some((arg) => arg.includes('frontmostApplication')) ? 'com.example.Editor\n' : 'false\n' }
+  ) });
+  const { result } = await takeInFakeWindow(t, createFakeChromeWindow(), { viewport: [1000, 600] }, { focusController });
+  const take = await result;
+  assert.equal(take.warnings.length, 1);
+  assert.deepEqual(take.eventTrackData.warnings, take.warnings);
+  assert.match(take.warnings[0], /Focus was not returned to com\.example\.Editor/);
+  assert.equal(printed.mock.callCount(), 1);
+  assert.match(printed.mock.calls[0].arguments[0], /^screen-kit: Focus was not returned to com\.example\.Editor/);
+});
+
+test('--windowless reaches the browser launch from capture and run (#36)', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'sk-windowless-cli-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  // Stands in for Chrome: writes down its arguments and exits, so no browser starts.
+  const browser = join(dir, 'fake-chrome.sh');
+  await writeFile(browser, '#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGV_FILE"\nexit 1\n', { mode: 0o755 });
+  const config = join(dir, 'config.mjs');
+  await writeFile(config, `export default { recipes: { demo: {
+    source: 'browser', url: 'http://127.0.0.1:9/', captureMode: 'quality', format: 'mp4', scale: 3, steps: [],
+  } } };`);
+  const cli = join(import.meta.dirname, '..', 'src', 'cli.mjs');
+  await Promise.all(['capture', 'run'].map(async (command) => {
+    const argvFile = join(dir, `${command}.txt`);
+    const env = { ...process.env, SCREEN_KIT_CHROMIUM_PATH: browser, ARGV_FILE: argvFile };
+    const args = [cli, command, '--config', config, '--out', join(dir, command), '--windowless'];
+    await assert.rejects(promisify(execFile)(process.execPath, args, { env, timeout: 30_000 }));
+    const argv = (await readFile(argvFile, 'utf8')).split('\n');
+    assert.ok(argv.includes('--headless=new'), `${command}: ${argv}`);
+    assert.ok(argv.includes('--force-device-scale-factor=3'), command);
+  }));
+});
+
+/**
+ * A page whose tab capture delivers `sizes` as WebCodecs frames to the real page code and its muxer. Each chunk is the
+ * 32x32 H.264 sample, or the next of `vp9` (VP9 carries no frame rate, like the stream Chrome's own encoder writes).
+ */
+function createWebCodecsPage(sizes, vp9) {
+  return createTabCaptureVmPlaywright({
+    setupSandbox(sb) {
+      let controller = null;
+      const stats = { totalFrames: 0, discardedFrames: 0, deliveredFrames: 0 };
+      class Frame {
+        constructor(source, init) {
+          Object.assign(this, { format: 'I420', visibleRect: source.visibleRect, timestamp: init.timestamp });
+          this.codedWidth = source.codedWidth;
+          this.codedHeight = source.codedHeight;
+        }
+        close() {}
+      }
+      sb.VideoFrame = Frame;
+      sb.MediaStreamTrackProcessor = class {
+        constructor() {
+          this.readable = new ReadableStream({ start(c) {
+            controller = c;
+            sizes.forEach(([width, height], i) => {
+              stats.totalFrames += 1;
+              stats.deliveredFrames += 1;
+              // Chrome pads the coded size to whole macroblocks; only the visible part is the picture.
+              c.enqueue(new Frame({ visibleRect: { x: 0, y: 0, width, height }, codedWidth: width, codedHeight: height + 16 },
+                { timestamp: 5_000_000 + i * 16_000 }));
+            });
+          } });
+        }
+      };
+      sb.VideoEncoder = class {
+        static async isConfigSupported({ codec }) { return { supported: codec.startsWith('vp09') === Boolean(vp9) }; }
+        constructor({ output }) { this.output = output; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.count = 0; }
+        configure() { this.state = 'configured'; }
+        encode(frame) {
+          const index = this.count++;
+          const data = vp9 ? vp9[index] : SAMPLE_H264_IDR;
+          const description = vp9 ? {} : { description: new Uint8Array(SAMPLE_H264_AVCC) };
+          this.output(
+            { type: 'key', timestamp: frame.timestamp, byteLength: data.length, copyTo: (buf) => buf.set(data) },
+            index === 0 ? { decoderConfig: { codedWidth: 32, codedHeight: 32, ...description } } : undefined,
+          );
+        }
+        async flush() {}
+        close() { this.state = 'closed'; }
+      };
+      const track = { stats, stop() { try { controller?.close(); } catch {} } };
+      sb.navigator = { mediaDevices: { async getDisplayMedia() {
+        return { getVideoTracks: () => [track], getTracks: () => [track] };
+      } } };
+    },
+  }).playwright;
+}
+
+async function takeWebCodecsFrames(t, sizes, recipe, { vp9, ...options } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'sk-webcodecs-size-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return captureBrowserTake({
+    out: join(dir, 'take'),
+    captureMode: 'quality',
+    playwright: createWebCodecsPage(sizes, vp9),
+    focusController: { async captureFrontmost() { return null; }, async restoreFrontmost() { return false; } },
+    recipe: { url: 'http://127.0.0.1:6021/', duration: 0.05, steps: [], ...recipe },
+    ...options,
+  });
+}
+
+/** One 32x32 VP9 key frame of a plain colour, taken out of the IVF file (32-byte header, 12 per frame) FFmpeg writes. */
+function vp9Frame(color) {
+  const ivf = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=32x32`, '-frames:v', '1',
+    '-pix_fmt', 'yuv420p', '-c:v', 'libvpx-vp9', '-f', 'ivf', '-']);
+  return ivf.subarray(44, 44 + ivf.readUInt32LE(32));
+}
+
+test('a page that paints one frame, or stops painting, becomes a take of the full duration that ends on its last frame (#35)', async (t) => {
+  const [red, blue] = [vp9Frame('red'), vp9Frame('blue')];
+  const recipe = { viewport: [16, 16], deviceScaleFactor: 2, duration: 0.4 };
+  await Promise.all([[red], [red, blue]].map(async (vp9) => {
+    const take = await takeWebCodecsFrames(t, vp9.map(() => [32, 32]), recipe, { vp9 });
+    const probed = await probeVideo(take.file);
+    assert.deepEqual([probed.width, probed.height, probed.frames], [32, 32, 24]);
+    const pixels = execFileSync('ffmpeg', ['-v', 'error', '-i', take.file, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']);
+    const [r, , b] = pixels.subarray(-3);
+    assert.equal(b > r, vp9.length === 2, `last pixel ${r}, ${b} after ${vp9.length} frame(s)`);
+  }));
+});
+
+test('WebCodecs frames that change size in the middle of a take fail it with the wrong size (#35)', async (t) => {
+  const exported = [];
+  const options = { transcodeStream: async ({ outputFile }) => {
+    exported.push(outputFile);
+    await writeFile(outputFile, 'mp4');
+    return { width: 2880, height: 1620, fps: 60, duration: 0.1, frames: 6, codec: 'h264', audio: false, truncated: false };
+  }, probePacketTimes: async () => [0] };
+  const recipe = { viewport: [1440, 810], deviceScaleFactor: 2 };
+  const sizes = (...heights) => heights.map((height) => [2880, height]);
+  await takeWebCodecsFrames(t, sizes(1620, 1620), recipe, options);
+  assert.equal(exported.length, 1, 'padding in the coded size is not a wrong size');
+  await assert.rejects(takeWebCodecsFrames(t, sizes(1620, 1420, 1620), recipe, options), /recorded 2880x1420, expected 2880x1620/);
+  // An even side has no rounding to forgive.
+  await assert.rejects(takeWebCodecsFrames(t, [[2879, 1620]], recipe, options), /recorded 2879x1620, expected 2880x1620/);
+  assert.equal(exported.length, 1);
+
+  // An odd side may be one pixel off, and such a frame must not hide a worse one after it.
+  const odd = { viewport: [641, 361], deviceScaleFactor: 1 };
+  options.transcodeStream = async ({ outputFile }) => {
+    await writeFile(outputFile, 'mp4');
+    return { width: 642, height: 362, fps: 60, duration: 0.1, frames: 6, codec: 'h264', audio: false, truncated: false };
+  };
+  await takeWebCodecsFrames(t, [[640, 360], [642, 362]], odd, options);
+  await assert.rejects(takeWebCodecsFrames(t, [[640, 360], [641, 360], [640, 300]], odd, options), /recorded 640x300, expected 641x361/);
+});
+
+test('a quality screencast with one frame of another size fails before the export (#35)', async (t) => {
+  const jpeg = async (width, height) =>
+    (await sharp({ create: { width, height, channels: 3, background: '#112233' } }).jpeg().toBuffer()).toString('base64');
+  const [good, short] = await Promise.all([jpeg(640, 360), jpeg(640, 310)]);
+  const exported = [];
+  const take = async (captureMode, frames) => {
+    const dir = await mkdtemp(join(tmpdir(), 'sk-screencast-size-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const listeners = {};
+    const cdp = {
+      on(name, fn) { listeners[name] = fn; },
+      async send(method) {
+        if (method === 'Page.captureScreenshot') return { data: good };
+        if (method === 'Page.startScreencast') {
+          frames.forEach((data, i) => listeners['Page.screencastFrame']({ data, metadata: { timestamp: 100 + i / 60 }, sessionId: i }));
+        }
+        return {};
+      },
+      async detach() {},
+    };
+    const page = { async goto() {}, async evaluate() { return true; }, mouse: { async move() {} }, keyboard: {} };
+    const context = { newPage: async () => page, newCDPSession: async () => cdp, async close() {} };
+    return captureBrowserTake({
+      out: join(dir, 'take'),
+      captureMode,
+      captureBackend: 'screencast',
+      playwright: { chromium: { launch: async () => ({ newContext: async () => context, async close() {} }) } },
+      focusController: { async captureFrontmost() { return null; }, async restoreFrontmost() { return false; } },
+      encodeFrames: async ({ outputFile }) => {
+        exported.push(captureMode);
+        await writeFile(outputFile, 'mp4');
+        return { width: 640, height: 360, fps: 60, duration: 0.1, frames: 6, codec: 'h264', audio: false };
+      },
+      recipe: { url: 'http://127.0.0.1:6021/', viewport: [640, 360], deviceScaleFactor: 1, duration: 0.03, steps: [] },
+    });
+  };
+  await take('quality', [good, good]);
+  await assert.rejects(take('quality', [good, short, good]), /recorded 640x310, expected 640x360/);
+  // A headless take is exempt: its frames may be smaller than the scale asks for.
+  await take('headless', [good, short, good]);
+  assert.deepEqual(exported, ['quality', 'headless']);
+});
+
+test('a handback refused after the browser closed does not warn about clicks in the take (#36)', async (t) => {
+  const printed = t.mock.method(console, 'error', () => {});
+  const window = createFakeChromeWindow();
+  const focusController = {
+    async captureFrontmost() { return 'com.example.Editor'; },
+    async restoreFrontmost() { return !window.state.browserClosed; },
+  };
+  const take = await (await takeInFakeWindow(t, window, { viewport: [1000, 600] }, { focusController })).result;
+  assert.equal(take.warnings.length, 1);
+  assert.match(take.warnings[0], /^Focus was not returned to com\.example\.Editor after the take/);
+  assert.doesNotMatch(take.warnings[0], /in front|clicks/);
+  assert.equal(printed.mock.callCount(), 1);
 });

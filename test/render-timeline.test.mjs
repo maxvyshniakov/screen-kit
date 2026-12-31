@@ -1261,6 +1261,20 @@ test('renderTimelinePreview, screen-kit preview CLI, and unified screen-kit run 
     const savedTakeSha = sha256(await readFile(savedTakeVideo));
     const savedTakeStat = await stat(savedTakeVideo);
 
+    // What a windowless take with a warning leaves in its event track must reach run.json from both kinds of run (#36).
+    const takeTrackPath = freshPreviewRun.take.eventTrack;
+    const takeFacts = { windowless: true, warnings: ['Focus was not returned to com.example.Editor'] };
+    await writeFile(takeTrackPath, JSON.stringify({ ...JSON.parse(await readFile(takeTrackPath, 'utf8')), ...takeFacts }));
+    const assertTakeFacts = async (result, mode) => {
+      const entry = JSON.parse(await readFile(join(runOutDir, 'run.json'), 'utf8')).recipes.showcase;
+      assert.equal(entry.mode, mode);
+      for (const written of [entry, result.take]) {
+        assert.deepEqual({ windowless: written.windowless, warnings: written.warnings }, takeFacts, mode);
+        assert.equal(written.captureBackend, 'screencast', mode);
+        assert.ok(written.rawCapture, mode);
+      }
+    };
+
     // Step 2b: Write config file with tweaked presentation background & run CLI `screen-kit run --reuse-take --preview-only`
     const configPath = join(workDir, 'demo.config.mjs');
     const updatedConfig = structuredClone(demoConfig);
@@ -1278,6 +1292,7 @@ test('renderTimelinePreview, screen-kit preview CLI, and unified screen-kit run 
     assert.equal(reusePreviewResult.take.reused, true);
     assert.equal(sha256(await readFile(savedTakeVideo)), savedTakeSha);
     assert.equal((await stat(savedTakeVideo)).mtimeMs, savedTakeStat.mtimeMs);
+    await assertTakeFacts(reusePreviewResult, 'preview');
 
     // Step 2c: Run full CLI `screen-kit run --config demo.config.mjs --out <dir> --reuse-take --profiles web-loop`
     const { stdout: fullRunStdout } = await execFile(
@@ -1292,6 +1307,7 @@ test('renderTimelinePreview, screen-kit preview CLI, and unified screen-kit run 
     assert.equal(fullRunResult.render.outputs.length, 3);
     assert.equal(fullRunResult.review.ok, true);
     assert.ok((await stat(fullRunResult.review.contactSheet)).size > 0);
+    await assertTakeFacts(fullRunResult, 'full');
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

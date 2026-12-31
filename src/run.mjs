@@ -197,6 +197,19 @@ export function selectedRecipes(config, only) {
   });
 }
 
+/** How a take was captured, as every run.json entry and run result records it. */
+function describeTakeCapture(eventTrack) {
+  const rawCapture = eventTrack.video?.capture;
+  const captureBackend = eventTrack.captureBackend ?? rawCapture?.backend;
+  return {
+    ...(captureBackend ? { captureBackend } : {}),
+    ...(eventTrack.windowless ? { windowless: true } : {}),
+    ...(eventTrack.warnings?.length > 0 ? { warnings: eventTrack.warnings } : {}),
+    ...(rawCapture?.rawFps !== undefined ? { rawFps: rawCapture.rawFps } : {}),
+    ...(rawCapture ? { rawCapture } : {}),
+  };
+}
+
 export function sourceRevision(cwd) {
   try {
     const git = (...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
@@ -512,6 +525,7 @@ export async function captureRun({
   only,
   changedOnly = false,
   manifest,
+  captureOptions = {},
   signal,
   supervisor,
 } = {}) {
@@ -589,6 +603,7 @@ export async function captureRun({
               ...(recipe.captureBackend !== undefined ? { captureBackend: recipe.captureBackend } : {}),
               ...(signal ? { signal } : {}),
               ...(supervisor ? { supervisor } : {}),
+              ...captureOptions,
             });
             delete artifact.eventTrackData;
             const exportPath = join(out, `${name}.${recipe.format}`);
@@ -989,19 +1004,16 @@ export async function runPipeline({
           await writeFile(timelinePath, JSON.stringify(activeTimeline, null, 2) + '\n');
         }
 
-        const takeCaptureBackend = eventTrack.captureBackend ?? eventTrack.video?.capture?.backend;
-        const takeRawCapture = eventTrack.video?.capture;
+        const takeFacts = describeTakeCapture(eventTrack);
         const takeSummary = {
           reused,
           video: videoPath,
           eventTrack: eventTrackPath,
           captureMode: eventTrack.captureMode,
-          ...(takeCaptureBackend ? { captureBackend: takeCaptureBackend } : {}),
+          ...takeFacts,
           width: eventTrack.video.width,
           height: eventTrack.video.height,
           fps: eventTrack.video.fps,
-          ...(takeRawCapture?.rawFps !== undefined ? { rawFps: takeRawCapture.rawFps } : {}),
-          ...(takeRawCapture ? { rawCapture: takeRawCapture } : {}),
           duration: eventTrack.video.duration,
           frames: eventTrack.video.frames,
         };
@@ -1035,6 +1047,7 @@ export async function runPipeline({
             take: relative(out, videoPath),
             eventTrack: relative(out, activeEventTrackPath),
             timeline: relative(out, timelinePath),
+            ...takeFacts,
             width: preview.contactSheet?.width ?? eventTrack.video.width,
             height: preview.contactSheet?.height ?? eventTrack.video.height,
             bytes: primaryBytes.length,
@@ -1144,9 +1157,7 @@ export async function runPipeline({
               take: relative(out, videoPath),
               eventTrack: relative(out, activeEventTrackPath),
               timeline: relative(out, timelinePath),
-              ...(takeCaptureBackend ? { captureBackend: takeCaptureBackend } : {}),
-              ...(takeRawCapture?.rawFps !== undefined ? { rawFps: takeRawCapture.rawFps } : {}),
-              ...(takeRawCapture ? { rawCapture: takeRawCapture } : {}),
+              ...takeFacts,
               width: primaryOutput.width ?? eventTrack.video.width,
               height: primaryOutput.height ?? eventTrack.video.height,
               ...(primaryOutput.frames !== undefined ? { frames: primaryOutput.frames } : {}),
