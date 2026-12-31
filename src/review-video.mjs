@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -27,6 +27,8 @@ export const DEFAULT_FREEZE_NOISE = 0.001;
 export const DEFAULT_BLACK_DURATION = 0.2;
 export const DEFAULT_BLACK_PIX_THRESHOLD = 0.1;
 export const DEFAULT_BLACK_PIC_THRESHOLD = 0.98;
+/** Mean absolute channel difference (0..255) from which a frame can stand apart from its neighbours. */
+export const DEFAULT_GLITCH_THRESHOLD = 1;
 export const DEFAULT_GAP_FACTOR = 1.75;
 export const DEFAULT_STILL_COUNT = 6;
 export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
@@ -337,6 +339,213 @@ export async function detectFreezeAndBlackFrames(videoPath, options = {}) {
       segments: blackSegments,
       totalBlackSeconds,
     },
+  };
+}
+
+/** Decode with FFmpeg and hand every raw output chunk to `onChunk` as it arrives. */
+async function streamFfmpegOutput(args, onChunk, { signal } = {}) {
+  signal?.throwIfAborted();
+  const child = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args, '-'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 180000,
+    ...(signal ? { signal } : {}),
+  });
+  let stderr = '';
+  child.stdout.on('data', onChunk);
+  child.stderr.on('data', (chunk) => {
+    stderr = (stderr + chunk).slice(-4000);
+  });
+  await new Promise((resolveExit, reject) => {
+    child.on('error', reject);
+    child.on('close', (code, killedBy) => {
+      if (code === 0) resolveExit();
+      else reject(Error(`ffmpeg failed (${killedBy ?? `exit ${code}`}): ${stderr.trim()}`));
+    });
+  });
+}
+
+/** Return an `onChunk` handler that passes on whole records of `size` bytes and carries the remainder over. */
+function wholeRecords(size, onRecords) {
+  let rest = Buffer.alloc(0);
+  return (chunk) => {
+    const bytes = rest.length > 0 ? Buffer.concat([rest, chunk]) : chunk;
+    const end = bytes.length - (bytes.length % size);
+    if (end > 0) onRecords(bytes.subarray(0, end));
+    rest = bytes.subarray(end);
+  };
+}
+
+const GLITCH_THUMB_WIDTH = 64;
+const GLITCH_THUMB_HEIGHT = 36;
+const GLITCH_THUMB_BYTES = GLITCH_THUMB_WIDTH * GLITCH_THUMB_HEIGHT * 3;
+
+function meanAbsoluteDifference(a, b) {
+  let sum = 0;
+  for (let i = 0; i < a.length; i += 1) sum += Math.abs(a[i] - b[i]);
+  return sum / a.length;
+}
+
+/**
+ * Find single broken frames: a frame that stands apart from both neighbours while they agree with each
+ * other. Cuts and motion do not match, because there the neighbours differ from each other too. The first
+ * and last frame have one neighbour and cannot be judged.
+ */
+export async function detectFrameGlitches(videoPath, options = {}) {
+  const { threshold = DEFAULT_GLITCH_THRESHOLD, signal } = options;
+  const file = resolve(videoPath);
+  const fps = options.fps > 0 ? options.fps : (await probeVideoDetails(file, { signal })).fps;
+
+  const glitches = [];
+  let frames = 0;
+  let beforePrevious = null;
+  let previous = null;
+  let previousStep = 0;
+  const onFrame = (current) => {
+    const step = previous ? meanAbsoluteDifference(previous, current) : 0;
+    if (beforePrevious) {
+      const apart = Math.min(previousStep, step);
+      if (apart > threshold) {
+        const around = meanAbsoluteDifference(beforePrevious, current);
+        if (apart > 4 * (around + 0.05)) {
+          const frame = frames - 1;
+          glitches.push({ frame, t: round(frame / fps, 4), apart: round(apart, 3), around: round(around, 3) });
+        }
+      }
+    }
+    beforePrevious = previous;
+    previous = current;
+    previousStep = step;
+    frames += 1;
+  };
+
+  await streamFfmpegOutput(
+    [
+      '-i', file,
+      '-map', '0:v:0',
+      '-vf', `scale=${GLITCH_THUMB_WIDTH}:${GLITCH_THUMB_HEIGHT}:flags=area,format=rgb24`,
+      // One output frame per decoded frame, so an index names the same frame in the file.
+      '-fps_mode', 'passthrough',
+      '-f', 'rawvideo',
+    ],
+    wholeRecords(GLITCH_THUMB_BYTES, (bytes) => {
+      for (let at = 0; at < bytes.length; at += GLITCH_THUMB_BYTES) onFrame(bytes.subarray(at, at + GLITCH_THUMB_BYTES));
+    }),
+    { signal }
+  );
+  return { ok: glitches.length === 0, frames, threshold, glitches };
+}
+
+const ONSET_SAMPLE_RATE = 48000;
+const ONSET_FLOOR = 10 ** (-60 / 20);
+const ONSET_MASKED_DB = -50;
+
+const toDb = (level) => (level > 0 ? 20 * Math.log10(level) : -120);
+
+/** Decode the first audio stream to one peak (the louder of left and right) per 48 kHz sample. */
+async function decodeAudioPeaks(file, { signal } = {}) {
+  const parts = [];
+  let length = 0;
+  await streamFfmpegOutput(
+    [
+      '-i', file,
+      '-map', '0:a:0',
+      '-ac', '2',
+      // Pad a stream that starts late, so sample 0 is always time 0 of the video.
+      '-af', `aresample=${ONSET_SAMPLE_RATE}:async=1:first_pts=0`,
+      '-ar', String(ONSET_SAMPLE_RATE),
+      '-f', 'f32le',
+    ],
+    wholeRecords(8, (bytes) => {
+      const peaks = new Float32Array(bytes.length / 8);
+      for (let i = 0; i < peaks.length; i += 1) {
+        peaks[i] = Math.max(Math.abs(bytes.readFloatLE(i * 8)), Math.abs(bytes.readFloatLE(i * 8 + 4)));
+      }
+      parts.push(peaks);
+      length += peaks.length;
+    }),
+    { signal }
+  );
+  const all = new Float32Array(length);
+  let at = 0;
+  for (const part of parts) {
+    all.set(part, at);
+    at += part.length;
+  }
+  return all;
+}
+
+/**
+ * Check that every sound cue is heard at its time in the encoded audio: its onset lands within
+ * (-5, +40) ms, or it falls in the tail of an earlier sound and the level still rises. A cue with
+ * `volume: 0` is silent on purpose and is left out.
+ */
+export async function verifyAudioCueOnsets(videoPath, cues, options = {}) {
+  const audible = cues.map((cue, index) => ({ ...cue, index })).filter((cue) => cue.volume !== 0);
+  if (audible.length === 0) return { ok: true, cues: [], violations: [] };
+
+  const peaks = await decodeAudioPeaks(resolve(videoPath), options);
+  const ms = (value) => Math.round((value / 1000) * ONSET_SAMPLE_RATE);
+  const loudest = (from, until) => {
+    let top = 0;
+    for (let i = Math.max(0, from); i < Math.min(peaks.length, until); i += 1) top = Math.max(top, peaks[i]);
+    return top;
+  };
+
+  const results = audible.map(({ index, t, cue }) => {
+    const at = Math.round(t * ONSET_SAMPLE_RATE);
+    const before = loudest(at - ms(30), at);
+    const after = loudest(at, at + ms(80));
+    const floor = Math.max(before * 4, ONSET_FLOOR);
+    let onsetMs = null;
+    for (let i = Math.max(0, at - ms(30)); i < Math.min(peaks.length, at + ms(100)); i += 1) {
+      if (peaks[i] > floor) {
+        onsetMs = ((i - at) / ONSET_SAMPLE_RATE) * 1000;
+        break;
+      }
+    }
+    const onTime = onsetMs !== null && onsetMs > -5 && onsetMs < 40;
+    const masked = !onTime && toDb(before) > ONSET_MASKED_DB;
+    return {
+      index,
+      t,
+      cue,
+      ok: onTime || (masked && after > before),
+      onsetMs: onsetMs === null ? null : round(onsetMs, 2),
+      masked,
+      beforeDb: round(toDb(before), 1),
+      afterDb: round(toDb(after), 1),
+    };
+  });
+  const violations = results.filter((result) => !result.ok);
+  return { ok: violations.length === 0, cues: results, violations };
+}
+
+/** Pick the camera track that a render of this size follows. */
+function cameraKeyframesFor(timeline, renderWidth, renderHeight) {
+  const { keyframes, verticalKeyframes } = timeline?.camera ?? {};
+  if (renderHeight > renderWidth && Array.isArray(verticalKeyframes) && verticalKeyframes.length > 0) {
+    return verticalKeyframes;
+  }
+  return Array.isArray(keyframes) ? keyframes : [];
+}
+
+/** Tolerance, in seconds, around a declared fade when it is matched with a detected black segment. */
+const FADE_WINDOW_TOLERANCE = 0.08;
+
+/** Split black segments into the ones a declared `fadeIn` or `fadeOut` explains and the rest. */
+function classifyBlackSegments(segments, keyframes) {
+  const fades = keyframes.flatMap((kf) => {
+    if (!isFiniteNumber(kf?.t)) return [];
+    return [
+      ...(kf.fadeIn > 0 ? [[kf.t, kf.t + kf.fadeIn]] : []),
+      ...(kf.fadeOut > 0 ? [[kf.t - kf.fadeOut, kf.t]] : []),
+    ];
+  });
+  const isFade = (seg) =>
+    fades.some(([start, end]) => seg.start <= end + FADE_WINDOW_TOLERANCE && seg.end >= start - FADE_WINDOW_TOLERANCE);
+  return {
+    unexpectedSegments: segments.filter((seg) => !isFade(seg)),
+    fadeSegments: segments.filter(isFade),
   };
 }
 
@@ -795,12 +1004,7 @@ function selectCursorVerificationTimes({
   renderHeight,
 }) {
   const candidates = [];
-  const kfs =
-    renderHeight > renderWidth && Array.isArray(timeline?.camera?.verticalKeyframes) && timeline.camera.verticalKeyframes.length > 0
-      ? timeline.camera.verticalKeyframes
-      : Array.isArray(timeline?.camera?.keyframes)
-        ? timeline.camera.keyframes
-        : [];
+  const kfs = cameraKeyframesFor(timeline, renderWidth, renderHeight);
   for (let i = 0; i < kfs.length; i += 1) {
     if (isFiniteNumber(kfs[i]?.t)) candidates.push({ t: kfs[i].t, priority: 3 });
     if (i + 1 < kfs.length && isFiniteNumber(kfs[i + 1]?.t) && kfs[i + 1].t > kfs[i].t) {
@@ -889,6 +1093,21 @@ function selectCursorVerificationTimes({
     .sort((a, b) => a - b)
     .slice(0, maxSamples)
     .map((idx) => all[idx].t);
+}
+
+/**
+ * Remove what recolours or blurs the frame but never moves a point (lens, shot fades, mono), so the
+ * verification marker keeps its exact colour and edges.
+ */
+function stripPictureEffects(timeline) {
+  if (timeline.camera) {
+    delete timeline.camera.lens;
+    for (const kf of [...(timeline.camera.keyframes ?? []), ...(timeline.camera.verticalKeyframes ?? [])]) {
+      delete kf.fadeIn;
+      delete kf.fadeOut;
+    }
+  }
+  if (timeline.stage) timeline.stage.color = 'source';
 }
 
 /**
@@ -1042,6 +1261,7 @@ export async function verifyRenderedCursorPixels({
   }
 
   const baseVerificationTimeline = structuredClone(timeline);
+  stripPictureEffects(baseVerificationTimeline);
   baseVerificationTimeline.overlays = {
     cursor: {
       enabled: true,
@@ -1871,6 +2091,7 @@ export async function reviewVideo({
   gaps: gapOptions = {},
   freeze: freezeOptions = {},
   black: blackOptions = {},
+  checkGlitches = true,
   baselineMaxDiff = DEFAULT_BASELINE_MAX_DIFF,
   timestamps,
   stillCount = DEFAULT_STILL_COUNT,
@@ -2159,22 +2380,82 @@ export async function reviewVideo({
     }
   }
 
-  const blackOk = !signalDetection.black.enabled || signalDetection.black.segments.length === 0;
+  const { unexpectedSegments: unexpectedBlack, fadeSegments } = classifyBlackSegments(
+    signalDetection.black.segments,
+    cameraKeyframesFor(timeline, probe.width, probe.height)
+  );
+  signalDetection.black.unexpectedSegments = unexpectedBlack;
+  signalDetection.black.fadeSegments = fadeSegments;
+
+  const blackOk = !signalDetection.black.enabled || unexpectedBlack.length === 0;
   addCheck(
     'black-frames',
     blackOk,
     blackOk
-      ? `no black segments >= ${signalDetection.black.minDuration}s`
-      : `detected ${signalDetection.black.segments.length} black segment(s) totaling ${signalDetection.black.totalBlackSeconds}s`,
+      ? `no ${fadeSegments.length > 0 ? 'unexpected ' : ''}black segments >= ${signalDetection.black.minDuration}s${fadeSegments.length > 0 ? ` (${fadeSegments.length} exempted as declared fade(s))` : ''}`
+      : `detected ${unexpectedBlack.length} black segment(s) totaling ${round(unexpectedBlack.reduce((sum, seg) => sum + seg.duration, 0), 4)}s`,
     { skipped: !signalDetection.black.enabled }
   );
-  if (!blackOk) {
-    for (const seg of signalDetection.black.segments) {
+  for (const seg of unexpectedBlack) {
+    addFinding(
+      'error',
+      'black-frame',
+      `Black frames detected from ${seg.start}s to ${seg.end}s (${seg.duration}s)`,
+      { timestamp: seg.start, details: seg }
+    );
+  }
+  for (const seg of fadeSegments) {
+    addFinding(
+      'info',
+      'black-fade',
+      `Black from ${seg.start}s to ${seg.end}s (${seg.duration}s) belongs to a declared fade`,
+      { timestamp: seg.start, details: seg }
+    );
+  }
+
+  // 3b. Single broken frames
+  let glitchReport = null;
+  if (checkGlitches !== false) {
+    glitchReport = await detectFrameGlitches(videoFile, {
+      ...(isObject(checkGlitches) ? checkGlitches : {}),
+      fps: probe.fps || probe.nominalFps,
+      ...(signal ? { signal } : {}),
+    });
+    addCheck(
+      'frame-glitches',
+      glitchReport.ok,
+      glitchReport.ok
+        ? `no single broken frame in ${glitchReport.frames}`
+        : `${glitchReport.glitches.length} frame(s) stand apart from both neighbours: ${glitchReport.glitches.slice(0, 20).map((g) => g.frame).join(', ')}`
+    );
+    for (const glitch of glitchReport.glitches) {
       addFinding(
         'error',
-        'black-frame',
-        `Black frames detected from ${seg.start}s to ${seg.end}s (${seg.duration}s)`,
-        { timestamp: seg.start, details: seg }
+        'frame-glitch',
+        `Frame ${glitch.frame} (${glitch.t}s) stands apart from both neighbours`,
+        { timestamp: glitch.t, details: glitch }
+      );
+    }
+  }
+
+  // 3c. Sound cues heard at their time
+  let cueReport = null;
+  const soundCues = Array.isArray(timeline?.audio?.cues) ? timeline.audio.cues.filter((c) => isFiniteNumber(c?.t)) : [];
+  if (soundCues.length > 0 && !probe.audio) {
+    addCheck('audio-cues', true, 'video has no audio stream; skipped sound cue check', { skipped: true });
+  } else if (soundCues.length > 0) {
+    cueReport = await verifyAudioCueOnsets(videoFile, soundCues, signal ? { signal } : {});
+    addCheck(
+      'audio-cues',
+      cueReport.ok,
+      `${cueReport.cues.length - cueReport.violations.length} of ${cueReport.cues.length} sound cue(s) heard at their time`
+    );
+    for (const cue of cueReport.violations) {
+      addFinding(
+        'error',
+        'audio-cue',
+        `Sound cue "${cue.cue}" at ${cue.t}s is not heard at its time (${cue.onsetMs === null ? 'no onset' : `onset ${cue.onsetMs} ms`}, ${cue.beforeDb} dB before, ${cue.afterDb} dB after)`,
+        { timestamp: cue.t, details: cue }
       );
     }
   }
@@ -2519,6 +2800,8 @@ export async function reviewVideo({
     frameTiming,
     freeze: signalDetection.freeze,
     black: signalDetection.black,
+    ...(glitchReport ? { glitches: glitchReport } : {}),
+    ...(cueReport ? { audioCues: cueReport } : {}),
     camera: {
       checked: cameraReport.checked,
       keyframes: cameraReport.keyframes,
