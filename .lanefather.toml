@@ -24,6 +24,7 @@ inert = [
   "src/vendor/ruido/VERSION",
   "src/vendor/ruido/update.sh",
   "examples/datepicker.screen-kit.mjs",
+  "examples/sid-kit-datepicker.screen-kit.mjs",
   "test/fixtures/benchmarks/datepicker-fixture.mjs",
 ]
 # The gate's own configuration: a change to it triggers a full run with wave-0 canaries first.
