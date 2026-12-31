@@ -18,6 +18,7 @@
   "ignorePatterns": [
     "node_modules/**",
     "out/**",
+    "src/vendor/ruido/ruido.iife.js",
     "test/fixtures/**"
   ],
   "overrides": [
