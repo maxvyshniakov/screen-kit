@@ -251,12 +251,12 @@ export function extractPcm16SamplesStereo(wavBuffer) {
 /**
  * Probe audio stream metadata of an audio or video file using `ffprobe`.
  */
-export async function probeAudio(mediaPath) {
+export async function probeAudio(mediaPath, { signal } = {}) {
   const file = resolve(mediaPath);
   const { stdout } = await exec(
     'ffprobe',
     ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file],
-    { maxBuffer: 10e6 }
+    { timeout: 30000, maxBuffer: 10e6, ...(signal ? { signal } : {}) }
   );
   const parsed = JSON.parse(stdout);
   const stream = (parsed.streams ?? []).find((s) => s.codec_type === 'audio');
