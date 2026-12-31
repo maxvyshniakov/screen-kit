@@ -154,25 +154,27 @@ test('S1 binary search findUpperBoundIndex, sampleCamera, and sampleCursor prese
   // Reference linear-scan oracles matching pre-S1 implementation
   const linearSampleCamera = (camera, t) => {
     const { keyframes } = camera;
+    const level = { pitch: 0, yaw: 0, fadeOpacity: 1 };
     if (t < keyframes[0].t) {
-      return { x: keyframes[0].x || 0, y: keyframes[0].y || 0, zoom: keyframes[0].zoom };
+      return { x: keyframes[0].x || 0, y: keyframes[0].y || 0, zoom: keyframes[0].zoom, ...level };
     }
     const last = keyframes[keyframes.length - 1];
     if (t >= last.t) {
-      return { x: last.x || 0, y: last.y || 0, zoom: last.zoom };
+      return { x: last.x || 0, y: last.y || 0, zoom: last.zoom, ...level };
     }
     let idx = 0;
     while (idx + 1 < keyframes.length && keyframes[idx + 1].t <= t) idx += 1;
     const from = keyframes[idx];
     const to = keyframes[idx + 1];
     if (!to || from.t === t || to.t === from.t) {
-      return { x: from.x || 0, y: from.y || 0, zoom: from.zoom };
+      return { x: from.x || 0, y: from.y || 0, zoom: from.zoom, ...level };
     }
     const factor = applyEasing(to.easing, (t - from.t) / (to.t - from.t));
     return {
       x: from.x + (to.x - from.x) * factor || 0,
       y: from.y + (to.y - from.y) * factor || 0,
-      zoom: from.zoom + (to.zoom - from.zoom) * factor || 0,
+      zoom: factor === 0 ? from.zoom : from.zoom * (to.zoom / from.zoom) ** factor,
+      ...level,
     };
   };
 

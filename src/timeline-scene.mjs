@@ -1,7 +1,15 @@
 import {
+  DEFAULT_LENS_ANGLE,
+  DEFAULT_LENS_BAND,
+  DEFAULT_LENS_BLUR,
+  DEFAULT_LENS_NEAR,
+  MIN_LENS_NEAR,
   TOUCH_LIFT_DURATION,
+  applyEasing,
+  cameraAffineMatrix,
   cameraViewportRect,
   findUpperBoundIndex,
+  isLensActive,
   portraitBaseDimensions,
   projectViewportToStage,
   sampleCamera,
@@ -606,10 +614,16 @@ export function computeCameraTransform(camera, t, renderWidth, renderHeight, tim
 
     if (Array.isArray(camera.verticalKeyframes) && camera.verticalKeyframes.length > 0) {
       const rawVertical = sampleCamera({ keyframes: camera.verticalKeyframes }, t);
-      sample = clampPortraitSampleToStage(rawVertical, base.width, base.height, stage);
+      sample = {
+        ...clampPortraitSampleToStage(rawVertical, base.width, base.height, stage),
+        fadeOpacity: rawVertical.fadeOpacity,
+      };
       mode = 'portrait-vertical-keyframes';
     } else {
-      sample = samplePortraitSmartFollow(timeline, camera, t, base.width, base.height, stage);
+      sample = {
+        ...samplePortraitSmartFollow(timeline, camera, t, base.width, base.height, stage),
+        fadeOpacity: sampleCamera(camera, t).fadeOpacity,
+      };
       mode = 'portrait-smart-follow';
     }
   } else {
@@ -626,19 +640,17 @@ export function computeCameraTransform(camera, t, renderWidth, renderHeight, tim
   );
   const { scale: outputScale, offsetX, offsetY, logicalWidth, logicalHeight } = frameMap;
   const effectiveScale = sample.zoom * outputScale;
-  const translateX = offsetX + logicalWidth / 2 - sample.x * effectiveScale;
-  const translateY = offsetY + logicalHeight / 2 - sample.y * effectiveScale;
+  // Portrait reframing never tilts, so its samples carry no pitch or yaw.
+  const tilted = Boolean(sample.pitch || sample.yaw);
+  const [a, b, c, d] = cameraAffineMatrix(sample).map((value) => value * outputScale);
+  const translateX = offsetX + logicalWidth / 2 - (a * sample.x + c * sample.y);
+  const translateY = offsetY + logicalHeight / 2 - (b * sample.x + d * sample.y);
+  const matrix = [a, b, c, d, translateX, translateY];
 
-  const visW = effectiveOutputWidth / sample.zoom;
-  const visH = effectiveOutputHeight / sample.zoom;
-  const visibleRect = {
-    left: Object.is(sample.x - visW / 2, -0) ? 0 : sample.x - visW / 2,
-    top: Object.is(sample.y - visH / 2, -0) ? 0 : sample.y - visH / 2,
-    right: Object.is(sample.x + visW / 2, -0) ? 0 : sample.x + visW / 2,
-    bottom: Object.is(sample.y + visH / 2, -0) ? 0 : sample.y + visH / 2,
-    width: visW,
-    height: visH,
-  };
+  const visibleRect = cameraViewportRect(
+    { outputWidth: effectiveOutputWidth, outputHeight: effectiveOutputHeight },
+    sample
+  );
 
   return {
     mode,
@@ -656,7 +668,11 @@ export function computeCameraTransform(camera, t, renderWidth, renderHeight, tim
     effectiveScale,
     translateX,
     translateY,
-    cssTransform: `translate(${translateX}px, ${translateY}px) scale(${effectiveScale})`,
+    matrix,
+    fadeOpacity: sample.fadeOpacity,
+    cssTransform: tilted
+      ? `matrix(${matrix.map((value) => value.toFixed(6)).join(', ')})`
+      : `translate(${translateX}px, ${translateY}px) scale(${effectiveScale})`,
   };
 }
 
@@ -678,10 +694,11 @@ export function projectViewportToRender(
     cameraStateOverride ??
     computeCameraTransform(timeline.camera, t, renderWidth, renderHeight, timeline);
   const stagePoint = projectViewportToStage(vx, vy, timeline);
-  const screenX =
-    (stagePoint.x - cameraState.sample.x) * cameraState.sample.zoom + cameraState.outputWidth / 2;
-  const screenY =
-    (stagePoint.y - cameraState.sample.y) * cameraState.sample.zoom + cameraState.outputHeight / 2;
+  const [a, b, c, d] = cameraAffineMatrix(cameraState.sample);
+  const dx = stagePoint.x - cameraState.sample.x;
+  const dy = stagePoint.y - cameraState.sample.y;
+  const screenX = a * dx + c * dy + cameraState.outputWidth / 2;
+  const screenY = b * dx + d * dy + cameraState.outputHeight / 2;
   const mapped = screenToRender(
     screenX,
     screenY,
@@ -698,6 +715,109 @@ export function projectViewportToRender(
     stageX: stagePoint.x,
     stageY: stagePoint.y,
     cameraState,
+  };
+}
+
+/**
+ * Total blur radius (px at output scale 1) reached after each lens layer. A backdrop blur blurs what
+ * the layers below already blurred, and widths add up as squares, so each layer only adds the rest.
+ */
+const LENS_RADII = [0.5, 1, 1.6, 2.4, 3.4, 4.7, 6.3, 8.3, 10.8, 14, 18, 23];
+/** Haze ramps `[start px, end px, opacity]` measured from the edge of the sharp band, far and near side. */
+const LENS_HAZE_FAR = [70, 610, 0.82];
+const LENS_HAZE_NEAR = [180, 750, 0.6];
+
+/** Return `(alpha) => CSS colour` for the ground colour, whatever notation it is written in. */
+function groundColorWithAlpha(color) {
+  const hex = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(color.trim())?.[1];
+  let rgb = null;
+  if (hex) {
+    const full = hex.length <= 4 ? [...hex].map((ch) => ch + ch).join('') : hex;
+    rgb = [0, 2, 4].map((at) => Number.parseInt(full.slice(at, at + 2), 16));
+  } else {
+    const match = /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)\s*(?:[,/][^)]*)?\)$/i.exec(color.trim());
+    if (match) rgb = match.slice(1, 4).map(Number);
+    if (!rgb?.every(Number.isFinite)) rgb = null;
+  }
+  return rgb
+    ? (alpha) => `rgb(${rgb.join(' ')} / ${alpha})`
+    : (alpha) => `color-mix(in srgb, ${color} ${alpha * 100}%, transparent)`;
+}
+
+/**
+ * Sample the lens focus point in viewport px at `t`. A `pointer` keyframe follows the live cursor,
+ * also while the camera racks to or from it; without cursor samples it is the viewport centre.
+ */
+export function sampleLensFocus(timeline, t) {
+  const { focus } = timeline.camera.lens;
+  const resolveTarget = (target) => {
+    if (target !== 'pointer') return { x: target[0], y: target[1] };
+    // A hidden cursor overlay still has samples to focus on.
+    const cursor = sampleCursor({ ...timeline.overlays?.cursor, enabled: true }, t);
+    const { width, height } = timeline.take.viewport;
+    return cursor ? { x: cursor.x, y: cursor.y } : { x: width / 2, y: height / 2 };
+  };
+  const index = findUpperBoundIndex(focus, t);
+  const from = focus[Math.max(0, index)];
+  const to = index >= 0 ? focus[index + 1] : undefined;
+  const start = resolveTarget(from.target);
+  if (!to || to.t <= from.t) return start;
+  const end = resolveTarget(to.target);
+  const u = applyEasing(to.easing ?? 'ease-in-out', (t - from.t) / (to.t - from.t));
+  return { x: start.x + (end.x - start.x) * u, y: start.y + (end.y - start.y) * u };
+}
+
+/**
+ * Compute the depth-of-field lens at `t`, or `null` when `camera.lens` draws nothing. Depth is the
+ * distance from the focus along the `angle` axis (CSS gradient degrees: 0 puts the far side up).
+ */
+export function computeLensAtTime(timeline, t, renderWidth, renderHeight, cameraState) {
+  const lens = timeline.camera.lens;
+  if (!isLensActive(lens)) return null;
+
+  const scale = cameraState.outputScale;
+  const blur = lens.blur ?? DEFAULT_LENS_BLUR;
+  const band = lens.band ?? DEFAULT_LENS_BAND;
+  const nearBlur = blur * Math.max(MIN_LENS_NEAR, lens.near ?? DEFAULT_LENS_NEAR);
+  const angle = lens.angle ?? DEFAULT_LENS_ANGLE;
+
+  const focus = sampleLensFocus(timeline, t);
+  const point = projectViewportToRender(focus.x, focus.y, timeline, t, renderWidth, renderHeight, cameraState);
+
+  // Where the focus sits on the CSS gradient line, in px from its start.
+  const ux = Math.sin((angle * Math.PI) / 180);
+  const uy = -Math.cos((angle * Math.PI) / 180);
+  const at =
+    (Math.abs(renderWidth * ux) + Math.abs(renderHeight * uy)) / 2 +
+    (point.x - renderWidth / 2) * ux +
+    (point.y - renderHeight / 2) * uy;
+  const stop = (distance) => `${(at + distance * scale).toFixed(2)}px`;
+
+  const layers = LENS_RADII.map((radius, i) => {
+    const inner = i > 0 ? LENS_RADII[i - 1] : 0;
+    return {
+      radius: radius * scale,
+      ownBlur: Math.sqrt(radius ** 2 - inner ** 2) * scale,
+      mask:
+        `linear-gradient(${angle}deg, #000 ${stop(-band - radius / nearBlur)}, ` +
+        `transparent ${stop(-band - inner / nearBlur)}, transparent ${stop(band + inner / blur)}, ` +
+        `#000 ${stop(band + radius / blur)})`,
+    };
+  });
+
+  const ground = groundColorWithAlpha(computeStageBackground(timeline.stage.background).fallbackColor);
+  const [farStart, farEnd, farAlpha] = LENS_HAZE_FAR;
+  const [nearStart, nearEnd, nearAlpha] = LENS_HAZE_NEAR;
+  return {
+    enabled: true,
+    focus: { viewportX: focus.x, viewportY: focus.y, x: point.x, y: point.y },
+    angle,
+    at,
+    layers,
+    haze:
+      `linear-gradient(${angle}deg, ${ground(nearAlpha)} ${stop(-band - nearEnd)}, ${ground(0)} ${stop(-band - nearStart)}, ` +
+      `${ground(0)} ${stop(band + farStart)}, ${ground(farAlpha)} ${stop(band + farEnd)})`,
+    vignette: `radial-gradient(ellipse 100% 100% at 50% 50%, ${ground(0)} 42%, ${ground(0.9)} 80%)`,
   };
 }
 
@@ -1187,6 +1307,7 @@ export function computeFrameScene(timeline, { frame = 0, fps, width, height, map
   const windowChrome = computeWindowChrome(timeline.window);
   const camera = computeCameraTransform(timeline.camera, t, renderWidth, renderHeight, timeline);
   const overlays = computeOverlaysAtTime(timeline, t, renderWidth, renderHeight, camera);
+  const lens = computeLensAtTime(timeline, t, renderWidth, renderHeight, camera);
   const videoSrc = resolveAssetUrl(timeline.take.video, mapAsset);
   const audioTracks = (timeline.audio?.tracks ?? []).map((track) => ({
     ...track,
@@ -1205,10 +1326,12 @@ export function computeFrameScene(timeline, { frame = 0, fps, width, height, map
       height: timeline.stage.height,
       padding: timeline.stage.padding,
       background: stageBackground,
+      color: timeline.stage.color ?? 'source',
     },
     windowChrome,
     videoSrc,
     camera,
+    lens,
     overlays,
     audioTracks,
   };

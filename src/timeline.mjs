@@ -43,6 +43,35 @@ export const GESTURE_KINDS = ['wheel', 'scroll', 'pinch', 'pan', 'swipe', 'drag'
 export const OUTPUT_FORMATS = ['mp4', 'webm', 'png', 'webp'];
 export const SAFE_OUTPUT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 export const AUDIO_TRACK_KINDS = ['narration', 'sfx', 'music', 'master'];
+/** Procedural UI sound timbres (`audio.timbre`). */
+export const AUDIO_TIMBRES = ['wood', 'glass', 'synth'];
+/** Semantic UI sound cues (`audio.cues[].cue`, step-level `sound`). */
+export const AUDIO_CUES = [
+  'tap',
+  'type',
+  'select',
+  'toggle',
+  'open',
+  'close',
+  'success',
+  'warning',
+  'error',
+  'notify',
+  'loading',
+];
+export const AUDIO_CUE_EMPHASES = ['subtle', 'normal', 'strong'];
+/** `source` keeps the take's colours; `mono` renders the whole frame in greyscale. */
+export const STAGE_COLORS = ['source', 'mono'];
+export const MAX_CAMERA_PITCH = 80;
+export const MAX_CAMERA_YAW = 180;
+/** Largest `audio.cues[].pitch` shift, in semitones either way. */
+export const MAX_CUE_PITCH = 24;
+/** Optical lens defaults: blur px per px of distance, sharp half-band (px), near-side factor, axis (deg). */
+export const DEFAULT_LENS_BLUR = 0.05;
+export const DEFAULT_LENS_BAND = 150;
+export const DEFAULT_LENS_NEAR = 0.85;
+export const DEFAULT_LENS_ANGLE = 0;
+export const MIN_LENS_NEAR = 0.05;
 export const STEP_CAMERA_FOCUSES = ['target', 'pointer', 'window'];
 export const DEFAULT_STEP_CAMERA_LEAD = 1.3;
 export const DEFAULT_STEP_CAMERA_HOLD = 0.35;
@@ -117,6 +146,21 @@ const KEY_LABELS = {
   Space: 'Space',
 };
 
+const SELECT_CUE_KEYS = new Set([
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Enter',
+  'Return',
+  'Tab',
+  ' ',
+  'Space',
+]);
+/** Micro-variation cycled over typed characters so a typed word does not sound like one repeated sample. */
+const TYPE_CUE_PITCHES = [0, 0.7, -0.5, 0.4];
+const TYPE_CUE_PANS = [-0.1, 0.06, -0.04, 0.1];
+
 const EPS = 1e-6;
 const BOUND_SAMPLE_SUBDIVISIONS = 16;
 
@@ -127,6 +171,7 @@ const isPositiveNumber = (value) => isFiniteNumber(value) && value > 0;
 const isNonNegativeNumber = (value) => isFiniteNumber(value) && value >= 0;
 const isPositiveInteger = (value) => Number.isInteger(value) && value > 0;
 const isNonNegativeInteger = (value) => Number.isInteger(value) && value >= 0;
+const isCueVolume = (value) => isNonNegativeNumber(value) && value <= 2;
 const normalizeZero = (value) => (Object.is(value, -0) ? 0 : value);
 const roundTime = (value) => normalizeZero(Math.round(value * 1e6) / 1e6);
 
@@ -178,10 +223,33 @@ export function findUpperBoundIndex(items, t) {
   return lo;
 }
 
+const isTilted = (sample) => (sample?.pitch ?? 0) !== 0 || (sample?.yaw ?? 0) !== 0;
+
 /**
- * Sample the camera state `{ x, y, zoom }` at timestamp `t` (seconds).
+ * Opacity of the camera shot (the keyframes between two cuts) active at `t`. `fadeIn` belongs to
+ * the keyframe that opens the shot, `fadeOut` to the keyframe that closes it.
+ */
+function sampleShotFade(keyframes, index, t) {
+  let first = Math.max(0, index);
+  while (first > 0 && keyframes[first - 1].t < keyframes[first].t) first -= 1;
+  let last = Math.max(0, index);
+  while (last + 1 < keyframes.length && keyframes[last + 1].t > keyframes[last].t) last += 1;
+
+  const start = keyframes[first].t;
+  const end = keyframes[last].t;
+  const fadeIn = keyframes[first].fadeIn ?? 0;
+  const fadeOut = keyframes[last].fadeOut ?? 0;
+  const inOpacity = fadeIn > 0 ? applyEasing('ease-out', (t - start) / fadeIn) : 1;
+  const outOpacity =
+    fadeOut > 0 && end > start ? 1 - applyEasing('ease-in-out', (t - (end - fadeOut)) / fadeOut) : 1;
+  return inOpacity * outOpacity;
+}
+
+/**
+ * Sample the camera state `{ x, y, zoom, pitch, yaw, fadeOpacity }` at timestamp `t` (seconds).
  * For segment `[keyframes[i], keyframes[i + 1]]`, `keyframes[i + 1].easing` governs the
  * transition arriving at `keyframes[i + 1]`. Coincident timestamps act as right-continuous cuts.
+ * Zoom interpolates geometrically, so a push-in moves at an even perceived speed.
  */
 export function sampleCamera(camera, t) {
   if (!isObject(camera) || !Array.isArray(camera.keyframes) || camera.keyframes.length === 0) {
@@ -190,49 +258,60 @@ export function sampleCamera(camera, t) {
   if (!isFiniteNumber(t)) throw Error('sampleCamera requires a finite timestamp t');
 
   const { keyframes } = camera;
-  if (t < keyframes[0].t) {
-    return {
-      x: normalizeZero(keyframes[0].x),
-      y: normalizeZero(keyframes[0].y),
-      zoom: keyframes[0].zoom,
-    };
-  }
-  const last = keyframes[keyframes.length - 1];
-  if (t >= last.t) {
-    return {
-      x: normalizeZero(last.x),
-      y: normalizeZero(last.y),
-      zoom: last.zoom,
-    };
-  }
-
   const index = findUpperBoundIndex(keyframes, t);
-  const from = keyframes[index];
-  const to = keyframes[index + 1];
-  if (!to || from.t === t || to.t === from.t) {
-    return {
-      x: normalizeZero(from.x),
-      y: normalizeZero(from.y),
-      zoom: from.zoom,
-    };
-  }
-
-  const progress = (t - from.t) / (to.t - from.t);
-  const factor = applyEasing(to.easing, progress);
+  const from = keyframes[Math.max(0, index)];
+  const to = index >= 0 ? keyframes[index + 1] : undefined;
+  const factor =
+    !to || from.t === t || to.t === from.t ? 0 : applyEasing(to.easing, (t - from.t) / (to.t - from.t));
+  const mix = (a, b) => normalizeZero(factor === 0 ? a : a + (b - a) * factor);
   return {
-    x: normalizeZero(from.x + (to.x - from.x) * factor),
-    y: normalizeZero(from.y + (to.y - from.y) * factor),
-    zoom: normalizeZero(from.zoom + (to.zoom - from.zoom) * factor),
+    x: mix(from.x, to?.x),
+    y: mix(from.y, to?.y),
+    zoom: factor === 0 ? from.zoom : from.zoom * (to.zoom / from.zoom) ** factor,
+    pitch: mix(from.pitch ?? 0, to?.pitch ?? 0),
+    yaw: mix(from.yaw ?? 0, to?.yaw ?? 0),
+    fadeOpacity: sampleShotFade(keyframes, index, t),
   };
 }
 
-/** Compute the visible camera rectangle in stage coordinates at a sample or timestamp `t`. */
+/**
+ * The 2x2 part `[a, b, c, d]` of the camera's CSS `matrix(a, b, c, d, tx, ty)` for a camera sample
+ * or keyframe. The stage plane is turned by `yaw` in its own plane, then tipped back by `pitch`,
+ * without perspective: parallel edges stay parallel and the browser rasterizes at full scale.
+ */
+export function cameraAffineMatrix({ zoom, pitch = 0, yaw = 0 }) {
+  const tip = Math.cos((pitch * Math.PI) / 180);
+  const cg = Math.cos((yaw * Math.PI) / 180);
+  const sg = Math.sin((yaw * Math.PI) / 180);
+  return [zoom * cg, zoom * sg * tip, -zoom * sg, zoom * cg * tip].map(normalizeZero);
+}
+
+/** Half width and height, in stage px, of the box around everything the output frame shows. */
+function cameraVisibleHalfExtents(sample, outputWidth, outputHeight) {
+  if (!isTilted(sample)) {
+    return { halfW: outputWidth / (2 * sample.zoom), halfH: outputHeight / (2 * sample.zoom) };
+  }
+  // The extreme output corners mapped through the inverse matrix.
+  const [a, b, c, d] = cameraAffineMatrix(sample).map(Math.abs);
+  const det = sample.zoom ** 2 * Math.cos((sample.pitch ?? 0) * (Math.PI / 180));
+  return {
+    halfW: (d * outputWidth + c * outputHeight) / (2 * det),
+    halfH: (b * outputWidth + a * outputHeight) / (2 * det),
+  };
+}
+
+/**
+ * Compute the visible camera rectangle in stage coordinates at a sample or timestamp `t`. For a
+ * tilted camera this is the bounding box of the four output corners mapped back onto the stage, so
+ * the box is inside the stage exactly when all four corners are.
+ */
 export function cameraViewportRect(camera, sampleOrTime) {
   const sample = typeof sampleOrTime === 'number' ? sampleCamera(camera, sampleOrTime) : sampleOrTime;
-  const width = camera.outputWidth / sample.zoom;
-  const height = camera.outputHeight / sample.zoom;
-  const left = normalizeZero(sample.x - width / 2);
-  const top = normalizeZero(sample.y - height / 2);
+  const { halfW, halfH } = cameraVisibleHalfExtents(sample, camera.outputWidth, camera.outputHeight);
+  const width = halfW * 2;
+  const height = halfH * 2;
+  const left = normalizeZero(sample.x - halfW);
+  const top = normalizeZero(sample.y - halfH);
   return {
     left,
     top,
@@ -325,9 +404,12 @@ export function projectViewportToScreen(x, y, timeline, t) {
     throw Error('timeline.camera must have positive outputWidth and outputHeight');
   }
   const sample = sampleCamera(camera, t);
+  const [a, b, c, d] = cameraAffineMatrix(sample);
+  const dx = stagePoint.x - sample.x;
+  const dy = stagePoint.y - sample.y;
   return {
-    x: normalizeZero((stagePoint.x - sample.x) * sample.zoom + camera.outputWidth / 2),
-    y: normalizeZero((stagePoint.y - sample.y) * sample.zoom + camera.outputHeight / 2),
+    x: normalizeZero(a * dx + c * dy + camera.outputWidth / 2),
+    y: normalizeZero(b * dx + d * dy + camera.outputHeight / 2),
   };
 }
 
@@ -347,14 +429,154 @@ function checkCameraBounds(pushIssue, path, label, camera, stage, sample) {
   }
 }
 
-function isValidCameraFocusSpec(focus) {
-  if (STEP_CAMERA_FOCUSES.includes(focus)) return true;
-  if (Array.isArray(focus) && focus.length === 2 && focus.every(isFiniteNumber)) return true;
-  if (isObject(focus) && isFiniteNumber(focus.x) && isFiniteNumber(focus.y)) return true;
+/** Check the optional `pitch`, `yaw`, `fadeIn` and `fadeOut` of `keyframes[index]`. */
+function checkKeyframeShotFields(pushIssue, prefix, keyframes, index) {
+  const kf = keyframes[index];
+  let ok = true;
+  const fail = (field, message) => {
+    ok = false;
+    pushIssue('CAMERA_SCHEMA_INVALID', `${prefix}.${field}`, `${prefix}.${field} ${message}`);
+  };
+  for (const [field, limit] of [['pitch', MAX_CAMERA_PITCH], ['yaw', MAX_CAMERA_YAW]]) {
+    if (kf[field] !== undefined && !(isFiniteNumber(kf[field]) && Math.abs(kf[field]) <= limit)) {
+      fail(field, `must be between -${limit} and ${limit} degrees`);
+    }
+  }
+  for (const field of ['fadeIn', 'fadeOut']) {
+    if (kf[field] !== undefined && !isNonNegativeNumber(kf[field])) {
+      fail(field, 'must be a non-negative finite number');
+    }
+  }
+  // A fade anywhere but at the edge of a shot would never be drawn, so it is an authoring mistake.
+  const continuesPrevious = index > 0 && keyframes[index - 1]?.t < kf.t;
+  const continuesNext = keyframes[index + 1]?.t > kf.t;
+  const shadowedByNext = keyframes[index + 1]?.t === kf.t;
+  if (kf.fadeIn > 0 && (continuesPrevious || shadowedByNext)) {
+    fail('fadeIn', 'is only allowed on the keyframe that opens a shot (the first one, or the last one at the time of a cut)');
+  }
+  if (kf.fadeOut > 0 && (continuesNext || !continuesPrevious)) {
+    fail('fadeOut', 'is only allowed on the keyframe that closes a shot (the last one, or the one before a cut) and needs an earlier keyframe in that shot');
+  }
+  return ok;
+}
+
+/** Tilted shots need a flat ground to melt into, and have no portrait reframing in v1. */
+function checkTiltRestrictions(pushIssue, timeline) {
+  const camera = timeline.camera;
+  if (!isObject(camera)) return;
+  for (const list of ['keyframes', 'verticalKeyframes']) {
+    if (!Array.isArray(camera[list])) continue;
+    const index = camera[list].findIndex((kf) => isObject(kf) && isTilted(kf));
+    if (index < 0) continue;
+    const path = `timeline.camera.${list}[${index}]`;
+    if (timeline.stage?.background?.type !== 'solid') {
+      pushIssue('CAMERA_TILT_UNSUPPORTED', path, `${path} is tilted: pitch and yaw need timeline.stage.background.type "solid"`);
+    }
+    if (camera.verticalKeyframes !== undefined) {
+      pushIssue('CAMERA_TILT_UNSUPPORTED', path, `${path} is tilted: pitch and yaw cannot be combined with timeline.camera.verticalKeyframes`);
+    }
+    const portrait = Array.isArray(timeline.outputs)
+      ? timeline.outputs.find((output) => isObject(output) && output.height > output.width)
+      : undefined;
+    if (portrait) {
+      pushIssue('CAMERA_TILT_UNSUPPORTED', path, `${path} is tilted: pitch and yaw are not supported on portrait outputs (${portrait.id} is ${portrait.width}x${portrait.height})`);
+    }
+  }
+}
+
+/** Whether `camera.lens` draws anything: present, not switched off, and with a blur above zero. */
+export function isLensActive(lens) {
+  return isObject(lens) && lens.enabled !== false && (lens.blur ?? DEFAULT_LENS_BLUR) > 0;
+}
+
+function checkCameraLens(pushIssue, lens, stage) {
+  const prefix = 'timeline.camera.lens';
+  const fail = (path, message) => pushIssue('CAMERA_LENS_INVALID', path, `${path} ${message}`);
+  if (!isObject(lens)) {
+    fail(prefix, 'must be an object');
+    return;
+  }
+  if (lens.enabled !== undefined && typeof lens.enabled !== 'boolean') fail(`${prefix}.enabled`, 'must be a boolean');
+  for (const field of ['blur', 'band']) {
+    if (lens[field] !== undefined && !isNonNegativeNumber(lens[field])) {
+      fail(`${prefix}.${field}`, 'must be a non-negative finite number');
+    }
+  }
+  if (lens.near !== undefined && !(isFiniteNumber(lens.near) && lens.near >= MIN_LENS_NEAR)) {
+    fail(`${prefix}.near`, `must be a finite number >= ${MIN_LENS_NEAR}`);
+  }
+  if (lens.angle !== undefined && !isFiniteNumber(lens.angle)) fail(`${prefix}.angle`, 'must be a finite number of degrees');
+
+  const active = isLensActive(lens);
+  if (active && stage?.background?.type !== 'solid') fail(prefix, 'needs timeline.stage.background.type "solid"');
+  if (lens.focus === undefined && !active) return;
+  if (!Array.isArray(lens.focus) || (active && lens.focus.length === 0)) {
+    fail(`${prefix}.focus`, 'must be a non-empty array of { t, target }');
+    return;
+  }
+  let prevT = 0;
+  lens.focus.forEach((kf, i) => {
+    const path = `${prefix}.focus[${i}]`;
+    if (!isObject(kf)) {
+      fail(path, 'must be an object');
+      return;
+    }
+    if (!isNonNegativeNumber(kf.t)) fail(`${path}.t`, 'must be a non-negative finite number');
+    else {
+      if (kf.t < prevT) fail(`${path}.t`, `(${kf.t}) must be monotonically non-decreasing (previous ${prevT})`);
+      prevT = kf.t;
+    }
+    if (kf.target !== 'pointer' && !(Array.isArray(kf.target) && kf.target.length === 2 && kf.target.every(isFiniteNumber))) {
+      fail(`${path}.target`, 'must be "pointer" or [vx, vy]');
+    }
+    if (kf.easing !== undefined && !CAMERA_EASINGS.includes(kf.easing)) {
+      fail(`${path}.easing`, `must be one of ${CAMERA_EASINGS.join(', ')}`);
+    }
+  });
+}
+
+function checkAudioCues(pushIssue, audio) {
+  if (audio.timbre !== undefined && !AUDIO_TIMBRES.includes(audio.timbre)) {
+    pushIssue('SCHEMA_INVALID', 'timeline.audio.timbre', `timeline.audio.timbre must be one of ${AUDIO_TIMBRES.join(', ')}`);
+  }
+  if (audio.cues === undefined) return;
+  if (!Array.isArray(audio.cues)) {
+    pushIssue('SCHEMA_INVALID', 'timeline.audio.cues', 'timeline.audio.cues must be an array');
+    return;
+  }
+  let prevT = 0;
+  audio.cues.forEach((cue, i) => {
+    const prefix = `timeline.audio.cues[${i}]`;
+    const fail = (field, message) => pushIssue('SCHEMA_INVALID', `${prefix}.${field}`, `${prefix}.${field} ${message}`);
+    if (!isObject(cue)) {
+      pushIssue('SCHEMA_INVALID', prefix, `${prefix} must be an object`);
+      return;
+    }
+    if (!isNonNegativeNumber(cue.t)) fail('t', 'must be a non-negative finite number');
+    else {
+      if (cue.t < prevT) fail('t', `(${cue.t}) must be monotonically non-decreasing (previous ${prevT})`);
+      prevT = cue.t;
+    }
+    if (!AUDIO_CUES.includes(cue.cue)) fail('cue', `must be one of ${AUDIO_CUES.join(', ')}`);
+    if (cue.emphasis !== undefined && !AUDIO_CUE_EMPHASES.includes(cue.emphasis)) {
+      fail('emphasis', `must be one of ${AUDIO_CUE_EMPHASES.join(', ')}`);
+    }
+    if (cue.pitch !== undefined && !(isFiniteNumber(cue.pitch) && Math.abs(cue.pitch) <= MAX_CUE_PITCH)) {
+      fail('pitch', `must be between -${MAX_CUE_PITCH} and ${MAX_CUE_PITCH} semitones`);
+    }
+    if (cue.pan !== undefined && !(isFiniteNumber(cue.pan) && Math.abs(cue.pan) <= 1)) fail('pan', 'must be between -1 and 1');
+    if (cue.volume !== undefined && !isCueVolume(cue.volume)) fail('volume', 'must be between 0 and 2');
+  });
+}
+
+function isValidCameraTargetSpec(target) {
+  if (STEP_CAMERA_FOCUSES.includes(target)) return true;
+  if (Array.isArray(target) && target.length === 2 && target.every(isFiniteNumber)) return true;
+  if (isObject(target) && isFiniteNumber(target.x) && isFiniteNumber(target.y)) return true;
   return false;
 }
 
-/** Validate a per-step declarative `camera` hint (`'wide'` or `{ zoom, focus?, easing?, lead?, hold?, clampToWindow? }`). */
+/** Validate a per-step declarative `camera` hint (`'wide'` or `{ zoom, target?, easing?, lead?, hold?, clampToWindow? }`). */
 export function validateStepCameraHint(camera, label = 'camera') {
   const errors = [];
   if (camera === 'wide') {
@@ -364,18 +586,17 @@ export function validateStepCameraHint(camera, label = 'camera') {
     errors.push(`${label} must be "wide" or an object`);
     return { ok: false, errors };
   }
-  const focusVal = camera.focus ?? camera.target;
   if (camera.zoom === undefined) {
-    if (focusVal !== 'window') {
+    if (camera.target !== 'window') {
       errors.push(`${label}.zoom must be a positive finite number`);
     }
   } else if (!isPositiveNumber(camera.zoom)) {
     errors.push(`${label}.zoom must be a positive finite number`);
   }
-  if (camera.focus !== undefined && !isValidCameraFocusSpec(camera.focus)) {
-    errors.push(`${label}.focus must be "target", "pointer", "window", or [vx, vy]`);
+  if (camera.focus !== undefined) {
+    errors.push(`${label}.focus is not supported; use ${label}.target`);
   }
-  if (camera.target !== undefined && !isValidCameraFocusSpec(camera.target)) {
+  if (camera.target !== undefined && !isValidCameraTargetSpec(camera.target)) {
     errors.push(`${label}.target must be "target", "pointer", "window", or [vx, vy]`);
   }
   if (camera.easing !== undefined) {
@@ -410,6 +631,26 @@ export function validateStepNarration(narration, label = 'narration') {
   }
   errors.push(`${label} must be a string or an object mapping language codes to strings`);
   return { ok: false, errors };
+}
+
+/** Validate a per-step `sound` (a semantic cue name or `{ cue, volume?, emphasis? }`). */
+export function validateStepSound(sound, label = 'sound') {
+  const errors = [];
+  if (typeof sound !== 'string' && !isObject(sound)) {
+    errors.push(`${label} must be a cue name or { cue, volume?, emphasis? }`);
+    return { ok: false, errors };
+  }
+  const { cue, volume, emphasis } = typeof sound === 'string' ? { cue: sound } : sound;
+  if (!AUDIO_CUES.includes(cue)) {
+    errors.push(`${label}${isObject(sound) ? '.cue' : ''} must be one of ${AUDIO_CUES.join(', ')}`);
+  }
+  if (volume !== undefined && !isCueVolume(volume)) {
+    errors.push(`${label}.volume must be between 0 and 2`);
+  }
+  if (emphasis !== undefined && !AUDIO_CUE_EMPHASES.includes(emphasis)) {
+    errors.push(`${label}.emphasis must be one of ${AUDIO_CUE_EMPHASES.join(', ')}`);
+  }
+  return { ok: errors.length === 0, errors };
 }
 
 /** Validate an Event Track v1 object and return `{ ok, errors }`. */
@@ -698,6 +939,12 @@ export function validateEventTrack(eventTrack) {
           const narrCheck = validateStepNarration(event.narration, `${prefix}.narration`);
           for (const err of narrCheck.errors) errors.push(err);
         }
+        if (event.sound !== undefined) {
+          errors.push(...validateStepSound(event.sound, `${prefix}.sound`).errors);
+        }
+        if (event.interactive !== undefined && typeof event.interactive !== 'boolean') {
+          errors.push(`${prefix}.interactive must be a boolean`);
+        }
         break;
     }
   });
@@ -780,6 +1027,9 @@ export function validateTimeline(timeline) {
 
     if (!isNonNegativeNumber(stage.padding)) {
       pushIssue('SCHEMA_INVALID', 'timeline.stage.padding', 'timeline.stage.padding must be a non-negative number');
+    }
+    if (stage.color !== undefined && !STAGE_COLORS.includes(stage.color)) {
+      pushIssue('SCHEMA_INVALID', 'timeline.stage.color', `timeline.stage.color must be one of ${STAGE_COLORS.join(', ')}`);
     }
     if (!isObject(stage.background)) {
       pushIssue('SCHEMA_INVALID', 'timeline.stage.background', 'timeline.stage.background must be an object');
@@ -923,7 +1173,9 @@ export function validateTimeline(timeline) {
         if (!zoomOk) pushIssue('CAMERA_SCHEMA_INVALID', `${prefix}.zoom`, `${prefix}.zoom must be a positive finite number`);
         if (!easingOk) pushIssue('CAMERA_SCHEMA_INVALID', `${prefix}.easing`, `${prefix}.easing must be one of ${CAMERA_EASINGS.join(', ')}`);
 
-        if (!(tOk && xOk && yOk && zoomOk && easingOk)) {
+        const shotOk = checkKeyframeShotFields(pushIssue, prefix, camera.keyframes, index);
+
+        if (!(tOk && xOk && yOk && zoomOk && easingOk && shotOk)) {
           keyframesStructurallyValid = false;
           return;
         }
@@ -1005,7 +1257,9 @@ export function validateTimeline(timeline) {
           if (!zoomOk) pushIssue('CAMERA_SCHEMA_INVALID', `${prefix}.zoom`, `${prefix}.zoom must be a positive finite number`);
           if (!easingOk) pushIssue('CAMERA_SCHEMA_INVALID', `${prefix}.easing`, `${prefix}.easing must be one of ${CAMERA_EASINGS.join(', ')}`);
 
-          if (!(tOk && xOk && yOk && zoomOk && easingOk)) {
+          const shotOk = checkKeyframeShotFields(pushIssue, prefix, camera.verticalKeyframes, index);
+
+          if (!(tOk && xOk && yOk && zoomOk && easingOk && shotOk)) {
             verticalStructurallyValid = false;
             return;
           }
@@ -1036,6 +1290,11 @@ export function validateTimeline(timeline) {
         }
       }
     }
+  }
+
+  checkTiltRestrictions(pushIssue, timeline);
+  if (isObject(timeline.camera) && timeline.camera.lens !== undefined) {
+    checkCameraLens(pushIssue, timeline.camera.lens, timeline.stage);
   }
 
   // overlays
@@ -1300,6 +1559,8 @@ export function validateTimeline(timeline) {
       }
     });
   }
+
+  if (isObject(timeline.audio)) checkAudioCues(pushIssue, timeline.audio);
 
   // outputs
   if (!Array.isArray(timeline.outputs) || timeline.outputs.length === 0) {
@@ -1988,8 +2249,7 @@ export function compileStepCameraKeyframes({
 
     const hint = event.camera;
     const zoom = hint.zoom ?? 1;
-    const focusSpec =
-      hint.focus ??
+    const targetSpec =
       hint.target ??
       (zoom <= 1
         ? 'window'
@@ -2001,21 +2261,21 @@ export function compileStepCameraKeyframes({
 
     let vx;
     let vy;
-    if (focusSpec === 'window') {
+    if (targetSpec === 'window') {
       [vx, vy] = [viewportWidth / 2, viewportHeight / 2];
-    } else if (focusSpec === 'target') {
+    } else if (targetSpec === 'target') {
       [vx, vy] = inferStepTargetViewportPoint(events, eventIndex, cursor, viewportWidth, viewportHeight);
-    } else if (focusSpec === 'pointer') {
+    } else if (targetSpec === 'pointer') {
       if (cursor?.samples?.length > 0) {
         const sampled = sampleCursor(cursor, event.t);
         [vx, vy] = sampled ? [sampled.x, sampled.y] : [viewportWidth / 2, viewportHeight / 2];
       } else {
         [vx, vy] = [viewportWidth / 2, viewportHeight / 2];
       }
-    } else if (Array.isArray(focusSpec)) {
-      [vx, vy] = focusSpec;
+    } else if (Array.isArray(targetSpec)) {
+      [vx, vy] = targetSpec;
     } else {
-      [vx, vy] = [focusSpec.x, focusSpec.y];
+      [vx, vy] = [targetSpec.x, targetSpec.y];
     }
 
     const pose = clampPose(vx, vy, zoom, hint.clampToWindow);
@@ -2153,6 +2413,120 @@ export function compileStepCameraKeyframes({
   return keyframes;
 }
 
+/** Fill in lens defaults and normalize its focus track; `validateTimeline` reports what is malformed. */
+function compileLens(lens) {
+  if (!isObject(lens)) return lens;
+  return {
+    ...(lens.enabled !== undefined ? { enabled: lens.enabled } : {}),
+    blur: lens.blur ?? DEFAULT_LENS_BLUR,
+    band: lens.band ?? DEFAULT_LENS_BAND,
+    near: lens.near ?? DEFAULT_LENS_NEAR,
+    angle: lens.angle ?? DEFAULT_LENS_ANGLE,
+    focus: Array.isArray(lens.focus)
+      ? lens.focus.map((kf, index) =>
+          isObject(kf)
+            ? {
+                t: isFiniteNumber(kf.t) ? roundTime(kf.t) : kf.t,
+                target: structuredClone(kf.target),
+                easing: normalizeEasing(kf.easing, index === 0 ? 'linear' : 'ease-in-out'),
+              }
+            : kf
+        )
+      : lens.focus,
+  };
+}
+
+/** Whether an event is an input a step's `sound` can land on: a press of a button, finger or key. */
+export function isStepActionEvent(event) {
+  return event.type === 'pointerdown' || (event.type === 'key' && event.action !== 'up');
+}
+
+function defaultCueForEvent(event, typedCount) {
+  if (event.type === 'pointerdown') return { cue: 'tap', emphasis: 'subtle' };
+  if (!isStepActionEvent(event)) return null;
+  if (event.typing === true) {
+    return {
+      cue: 'type',
+      emphasis: 'subtle',
+      pitch: TYPE_CUE_PITCHES[typedCount % TYPE_CUE_PITCHES.length],
+      pan: TYPE_CUE_PANS[typedCount % TYPE_CUE_PANS.length],
+    };
+  }
+  return SELECT_CUE_KEYS.has(event.key) ? { cue: 'select', emphasis: 'subtle' } : null;
+}
+
+/**
+ * Compile semantic UI sound cues `[{ t, cue, emphasis?, pitch?, pan?, volume? }]` from an Event
+ * Track v1 payload. Typed characters, which the keystroke overlay leaves out, are included.
+ *
+ * A step's `sound` lands on the step's first press (button, finger or key), in place of any default
+ * cue there, and not on the step marker. A step marked `interactive: false` made no press, so its
+ * sound plays at `step.t` and leaves the presses of later, unmarked steps alone. Without that field
+ * the step owns every press up to the next step marker.
+ * `options.duration` (default: the recorded video's) drops cues at or after the end of the take.
+ */
+export function compileAudioCues(eventTrack, { duration = eventTrack?.video?.duration } = {}) {
+  const events = Array.isArray(eventTrack?.events) ? eventTrack.events : [];
+  const cues = [];
+  let typedCount = 0;
+  let pendingSound = null;
+
+  const flushPendingSound = () => {
+    if (pendingSound) cues.push(pendingSound);
+    pendingSound = null;
+  };
+
+  for (const event of events) {
+    if (!isObject(event) || !isFiniteNumber(event.t)) continue;
+    if (event.type === 'step') {
+      flushPendingSound();
+      if (event.sound !== undefined) {
+        const check = validateStepSound(event.sound, 'step.sound');
+        if (!check.ok) throw Error(`Invalid step sound:\n- ${check.errors.join('\n- ')}`);
+        const { cue, emphasis, volume } = typeof event.sound === 'string' ? { cue: event.sound } : event.sound;
+        pendingSound = {
+          t: roundTime(event.t),
+          cue,
+          emphasis: emphasis ?? 'subtle',
+          ...(volume !== undefined ? { volume } : {}),
+        };
+        if (event.interactive === false) flushPendingSound();
+      }
+      continue;
+    }
+    if (pendingSound && isStepActionEvent(event)) {
+      cues.push({ ...pendingSound, t: roundTime(event.t) });
+      pendingSound = null;
+      continue;
+    }
+    const defaultCue = defaultCueForEvent(event, typedCount);
+    if (!defaultCue) continue;
+    if (defaultCue.cue === 'type') typedCount += 1;
+    cues.push({ t: roundTime(event.t), ...defaultCue });
+  }
+  flushPendingSound();
+
+  return cues
+    .filter((cue) => !isPositiveNumber(duration) || cue.t < duration)
+    .sort((a, b) => a.t - b.t);
+}
+
+/** An explicit `audio.cues` array is the whole score; `timbre`, `sfx: 'ruido'` or `cues: true` compile one. */
+function resolveRecipeCues(audio, eventTrack, duration) {
+  if (!isObject(audio) || audio.cues === false) return undefined;
+  if (audio.cues !== undefined && audio.cues !== true) {
+    if (!Array.isArray(audio.cues)) return audio.cues;
+    const cues = audio.cues.map((cue) =>
+      isObject(cue) && isFiniteNumber(cue.t) ? { ...cue, t: roundTime(cue.t) } : cue
+    );
+    return cues.every((cue) => isFiniteNumber(cue?.t)) ? cues.sort((a, b) => a.t - b.t) : cues;
+  }
+  if (audio.cues === true || audio.timbre !== undefined || audio.sfx === 'ruido') {
+    return compileAudioCues(eventTrack, { duration });
+  }
+  return undefined;
+}
+
 /**
  * Compile a take reference, Event Track v1 payload, and recipe presentation options into a
  * deterministic, schema-validated `timeline.json` v1 object.
@@ -2216,6 +2590,7 @@ export function compileTimeline({ take, eventTrack, recipe = {} } = {}) {
     height: normalizeZero(stageHeight),
     background: normalizeBackground(recipeStage.background),
     padding: normalizeZero(padding),
+    ...(recipeStage.color !== undefined ? { color: recipeStage.color } : {}),
   };
 
   const windowX = recipeWindow.x ?? (stage.width - windowWidth) / 2;
@@ -2272,8 +2647,11 @@ export function compileTimeline({ take, eventTrack, recipe = {} } = {}) {
       if (kf.clampToWindow !== undefined && typeof kf.clampToWindow !== 'boolean') {
         throw Error(`${labelPrefix}[${index}].clampToWindow must be a boolean`);
       }
+      if (kf.focus !== undefined) {
+        throw Error(`${labelPrefix}[${index}].focus is not supported; use target`);
+      }
       const zoom = kf.zoom ?? 1;
-      const rawTarget = kf.target ?? kf.focus;
+      const rawTarget = kf.target;
       const hasDeclarativeTarget = rawTarget !== undefined;
       const usesViewportTarget = kf.viewportX !== undefined || kf.viewportY !== undefined;
 
@@ -2304,8 +2682,7 @@ export function compileTimeline({ take, eventTrack, recipe = {} } = {}) {
         isPositiveNumber(stage.width) &&
         isPositiveNumber(stage.height)
       ) {
-        const halfW = refWidth / (2 * zoom);
-        const halfH = refHeight / (2 * zoom);
+        const { halfW, halfH } = cameraVisibleHalfExtents({ ...kf, zoom }, refWidth, refHeight);
         if (shouldClampToWindow && isPositiveNumber(win.width) && isPositiveNumber(win.height)) {
           targetX = clampCameraAxisToBox(targetX, halfW, win.x, win.x + win.width);
           targetY = clampCameraAxisToBox(targetY, halfH, win.y, win.y + win.height);
@@ -2320,6 +2697,10 @@ export function compileTimeline({ take, eventTrack, recipe = {} } = {}) {
         y: isFiniteNumber(targetY) ? normalizeZero(targetY) : targetY,
         zoom,
         easing: normalizeEasing(kf.easing, index === 0 ? 'linear' : 'ease-in-out'),
+        ...(kf.pitch !== undefined ? { pitch: kf.pitch } : {}),
+        ...(kf.yaw !== undefined ? { yaw: kf.yaw } : {}),
+        ...(kf.fadeIn !== undefined ? { fadeIn: kf.fadeIn } : {}),
+        ...(kf.fadeOut !== undefined ? { fadeOut: kf.fadeOut } : {}),
       };
     });
 
@@ -2357,6 +2738,7 @@ export function compileTimeline({ take, eventTrack, recipe = {} } = {}) {
     outputWidth: normalizeZero(outputWidth),
     outputHeight: normalizeZero(outputHeight),
     keyframes,
+    ...(recipeCamera.lens !== undefined ? { lens: compileLens(recipeCamera.lens) } : {}),
   };
 
   const outputs = buildOutputProfiles(effectiveRecipe.outputs, camera, resolvedTake);
@@ -2386,7 +2768,10 @@ export function compileTimeline({ take, eventTrack, recipe = {} } = {}) {
 
   const audio = {
     tracks: Array.isArray(effectiveRecipe.audio?.tracks) ? structuredClone(effectiveRecipe.audio.tracks) : [],
+    ...(effectiveRecipe.audio?.timbre !== undefined ? { timbre: effectiveRecipe.audio.timbre } : {}),
   };
+  const cues = resolveRecipeCues(effectiveRecipe.audio, eventTrack, resolvedTake.duration);
+  if (cues !== undefined) audio.cues = cues;
 
   const timeline = {
     version: TIMELINE_VERSION,
