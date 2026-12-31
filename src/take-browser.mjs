@@ -98,6 +98,8 @@ const MOUSE_STEPS = new Set([
 export const PATH_EASINGS = Object.freeze([
   'minimum-jerk', 'linear', 'ease-in', 'ease-out', 'ease-in-out', 'sine-in-out', 'quint-in-out', 'expo-out', 'smoothstep',
 ]);
+/** Widest window border (left plus right, CSS px) Playwright adds around a viewport, on Windows. */
+const WINDOW_FRAME_ALLOWANCE = 16;
 /** Contact radius of a fingertip in CSS px, sent with every touch point. */
 const TOUCH_RADIUS = 11.5;
 
@@ -1141,6 +1143,48 @@ export function tabCaptureDropStats(frameStats, encodedFrames) {
   };
 }
 
+/**
+ * Refuse a tab capture whose picture is not the viewport times its scale: the export would stretch it to the expected
+ * size and hide the fault. Chrome captures in even dimensions, so an odd expected side may differ by one pixel.
+ */
+export function assertTakeSize(size, viewport) {
+  const width = Math.round(viewport.width * viewport.deviceScaleFactor);
+  const height = Math.round(viewport.height * viewport.deviceScaleFactor);
+  if (Math.abs(size.width - width) < 2 && Math.abs(size.height - height) < 2) return;
+  throw Error(
+    `Tab capture recorded ${size.width}x${size.height}, expected ${width}x${height} ` +
+      `(viewport ${viewport.width}x${viewport.height} at scale ${viewport.deviceScaleFactor})`,
+  );
+}
+
+/** Chrome keeps a window with tabs at least about 500 px wide, wider than a phone viewport; a popup has no such limit. */
+async function isWindowTooWide(context, page, viewportWidth) {
+  const cdp = await context.newCDPSession(page);
+  try {
+    const { bounds } = await cdp.send('Browser.getWindowForTarget');
+    return bounds?.width - viewportWidth > WINDOW_FRAME_ALLOWANCE;
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+async function reopenAsPopup(context, page) {
+  const opened = context.waitForEvent('page');
+  await page.evaluate(() => { window.open('about:blank', '_blank', 'popup,noopener'); });
+  const popup = await opened;
+  await page.close();
+  return popup;
+}
+
+/** Make the browser window taller (or shorter) by `extraHeight` CSS px, keeping its width. */
+async function growCaptureWindow(cdp, extraHeight) {
+  const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
+  await cdp.send('Browser.setWindowBounds', {
+    windowId,
+    bounds: { width: bounds.width, height: bounds.height + extraHeight },
+  });
+}
+
 function escapeConcatPath(filePath) {
   return filePath.replaceAll("'", "'\\''");
 }
@@ -1304,13 +1348,17 @@ export async function transcodeCapturedStream({
   return { ...info, truncated: false };
 }
 
+/** The captured tab counts as settled once its frame size has held still this long; give up waiting at the limit. */
+const TAB_SIZE_SETTLE_MS = 600;
+const TAB_SIZE_SETTLE_LIMIT_MS = 5000;
+
 /**
  * Self-contained page-side tab-capture starter passed to `page.evaluate`.
  * Uses WebCodecs `VideoEncoder` (`latencyMode: 'quality'`) + `MediaStreamTrackProcessor` + a RAM spill queue
  * and streaming Matroska muxer whenever available to avoid `MediaRecorder` real-time encoder drops (#30),
  * falling back to `MediaRecorder` when WebCodecs is unavailable.
  */
-async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpace }) {
+async function startTabCaptureInPage({ token, width, height, viewport, settleMs, settleLimitMs, fps, bps, colorSpace }) {
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
     throw Error('navigator.mediaDevices.getDisplayMedia is unavailable in this browsing context');
   }
@@ -1329,6 +1377,44 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
     });
   } finally {
     document.title = prevTitle;
+  }
+
+  // Chrome's toolbar and its "sharing this tab" bar take height from the captured tab, and the sharing bar slides in
+  // after getDisplayMedia resolves. Wait until the frame size holds still, then grow the window by exactly what is
+  // missing. A frame keeps the tab's proportions, so its sides give the tab's real height at any capture scale.
+  const videoTrack = stream.getVideoTracks()[0];
+  const readFrameSize = () => {
+    const settings = videoTrack?.getSettings?.();
+    return settings?.width > 0 && settings?.height > 0 ? { width: settings.width, height: settings.height } : null;
+  };
+  const isExpectedSize = (size) => Math.abs(size.width - width) < 2 && Math.abs(size.height - height) < 2;
+  const settledFrameSize = async () => {
+    const deadline = Date.now() + settleLimitMs;
+    let size = readFrameSize();
+    let since = Date.now();
+    while (size && Date.now() - since < settleMs && Date.now() < deadline) {
+      await new Promise((done) => setTimeout(done, 50));
+      const next = readFrameSize();
+      // Until the first frame arrives the track reports the size it was asked for, not the tab's.
+      const noFrameYet = videoTrack.stats?.totalFrames === 0;
+      if (next && (noFrameYet || next.width !== size.width || next.height !== size.height)) {
+        size = next;
+        since = Date.now();
+      }
+    }
+    return size;
+  };
+  let settled = await settledFrameSize();
+  for (let attempt = 0; settled && !isExpectedSize(settled) && attempt < 3; attempt += 1) {
+    const missing = Math.round(viewport.height - (viewport.width * settled.height) / settled.width);
+    if (missing === 0) break;
+    await window.__screenKitTabCaptureGrow(missing);
+    settled = await settledFrameSize();
+  }
+  if (settled && !isExpectedSize(settled)) {
+    // Nothing is recorded yet: hand the size to the caller, which refuses the take.
+    for (const track of stream.getTracks()) track.stop();
+    return { frameSize: settled };
   }
 
   const readStats = () => {
@@ -1687,6 +1773,7 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
     let chosenCodecId = null;
     let encodedWidth = width;
     let encodedHeight = height;
+    let strayFrameSize = null;
     let streamColorSpace = null;
     let headerWritten = false;
     let muxedFrames = 0;
@@ -2006,6 +2093,12 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
                 streamColorSpace = resolveInitialColorSpace(frame);
               }
             }
+            // The encoder stretches every frame to the first one's size, so a later resize must fail the take too.
+            const frameWidth = Math.round(frame.visibleRect?.width || encodedWidth);
+            const frameHeight = Math.round(frame.visibleRect?.height || encodedHeight);
+            if (!strayFrameSize && (frameWidth !== encodedWidth || frameHeight !== encodedHeight)) {
+              strayFrameSize = { width: frameWidth, height: frameHeight };
+            }
             const rawTs = Number.isFinite(frame.timestamp) ? Math.round(frame.timestamp) : 0;
             if (frameIndex === 0) {
               baseUs = rawTs;
@@ -2139,6 +2232,7 @@ async function startTabCaptureInPage({ token, width, height, fps, bps, colorSpac
       getReadEpoch: () => readEpoch,
       getEncoder: () => encoder,
       getError: () => pipelineError,
+      getFrameSize: () => strayFrameSize ?? (encoder ? { width: encodedWidth, height: encodedHeight } : null),
       clearSpill: () => {
         spill.length = 0;
         spillBytes = 0;
@@ -2323,7 +2417,8 @@ async function stopTabCaptureInPage() {
       }
     }
     const err = state.getError() || stopError;
-    return err ? { frameStats, error: err.message || String(err) } : { frameStats };
+    const frameSize = state.getFrameSize?.() ?? null;
+    return err ? { frameStats, frameSize, error: err.message || String(err) } : { frameStats, frameSize };
   }
 
   // MediaRecorder fallback: read track.stats inside the 'stop' handler AFTER final dataavailable flushes (#28).
@@ -2518,6 +2613,7 @@ export async function createBrowserTakeCapture({
     let rawStreamFile = null;
     let rawStreamBytes = 0;
     let tabCaptureFrameStats = null;
+    let tabCaptureFrameSize = null;
     let chunkWriteChain = Promise.resolve();
     const pendingWrites = [];
     let drained = false;
@@ -2569,6 +2665,7 @@ export async function createBrowserTakeCapture({
       }
       if (stopResult && typeof stopResult === 'object' && 'frameStats' in stopResult) {
         tabCaptureFrameStats = stopResult.frameStats;
+        tabCaptureFrameSize = stopResult.frameSize ?? null;
         if (checkErrors && stopResult.error) {
           throw Error(`Tab capture encoder failed: ${stopResult.error}`);
         }
@@ -2650,7 +2747,10 @@ export async function createBrowserTakeCapture({
         // Touch emulation: (pointer: coarse), (hover: none), navigator.maxTouchPoints, mobile viewport.
         ...(touch ? { hasTouch: true, isMobile: true } : {}),
       });
-      const page = await activeContext.newPage();
+      let page = await activeContext.newPage();
+      if (backend === 'tab-capture' && await isWindowTooWide(activeContext, page, viewport.width)) {
+        page = await reopenAsPopup(activeContext, page);
+      }
 
       if (mode === 'quality' && previousFrontmost) {
         await focus.restoreFrontmost(previousFrontmost);
@@ -2723,19 +2823,27 @@ export async function createBrowserTakeCapture({
           pendingWrites.push(writeOp);
         });
 
+        await page.exposeFunction('__screenKitTabCaptureGrow', (extraHeight) =>
+          growCaptureWindow(activeCdp, extraHeight)
+        );
+
         setPhase('recording');
         throwIfAborted(effectiveSignal);
 
         tabCapturePage = page;
         tabCaptureActive = true;
-        await page.evaluate(startTabCaptureInPage, {
+        const refused = await page.evaluate(startTabCaptureInPage, {
           token: titleToken,
           width: targetWidth,
           height: targetHeight,
+          viewport: { width: viewport.width, height: viewport.height },
+          settleMs: TAB_SIZE_SETTLE_MS,
+          settleLimitMs: TAB_SIZE_SETTLE_LIMIT_MS,
           fps: requestedFps,
           bps: videoBitsPerSecond,
           colorSpace,
         });
+        if (refused?.frameSize) assertTakeSize(refused.frameSize, viewport);
         if (!startedAt) {
           startedAt = new Date().toISOString();
           takeStartMs = performance.now();
@@ -3649,6 +3757,7 @@ export async function createBrowserTakeCapture({
         if (!rawStreamFile || rawStreamBytes <= 0) {
           throw Error('Tab capture produced no video chunks');
         }
+        if (tabCaptureFrameSize) assertTakeSize(tabCaptureFrameSize, viewport);
         const packetTimes = await probePacketTimes(rawStreamFile, { signal: effectiveSignal });
         const streamRawFrames = packetTimes.map((t, idx) => ({ index: idx + 1, elapsed: t }));
         preEncodeCapture = computeRawCaptureStats({
@@ -3670,6 +3779,12 @@ export async function createBrowserTakeCapture({
           colorSpace,
           signal: effectiveSignal,
         });
+        try {
+          assertTakeSize(encoded, viewport);
+        } catch (error) {
+          await rm(videoPath, { force: true });
+          throw error;
+        }
       } else {
         preEncodeCapture = computeRawCaptureStats({
           rawFrames,

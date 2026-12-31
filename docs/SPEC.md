@@ -91,7 +91,9 @@ Edited product videos ship in explicit increments behind a replaceable renderer 
 
 - **Dual capture modes:** `quality` (headful Chromium behind the owner's windows on a Retina
   display, 2× at 60 fps, with focus handback per [retina-spike.md](research/retina-spike.md))
-  and `headless` (CI and fast checks). Both capture mode and measured duration/frame count/fps
+  and `headless` (CI and fast checks). A tab-capture take is exactly the viewport times the
+  scale: the window grows by the measured height of Chrome's own bars before recording starts,
+  and a take of any other size fails before the export. Both capture mode and measured duration/frame count/fps
   are recorded in `run.json`.
 - **Clean takes and event track:** capture the viewport without a baked-in cursor alongside a
   structured event track (minimum-jerk pointer samples, presses, wheel, CDP trackpad gestures,
