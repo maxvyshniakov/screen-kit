@@ -3506,6 +3506,32 @@ test('tab-capture records a phone viewport in a popup when Chrome refuses so nar
   assert.deepEqual([window.state.popups, window.state.closed], [1, 1]);
 });
 
+test('tab-capture waits for a track that has no size yet (#35)', async (t) => {
+  const window = createFakeChromeWindow({ toolbar: 101, sizeDelay: 900 });
+  const { result } = await takeInFakeWindow(t, window, { viewport: [1440, 810], deviceScaleFactor: 2 });
+  await result;
+  assert.deepEqual(window.state.sizeAtStart, { width: 2880, height: 1620 });
+});
+
+test('a failed popup or window resize fails the take cleanly (#35)', async (t) => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  const popup = createFakeChromeWindow({ minWidth: 500, popupError: Error('popup refused') });
+  await assert.rejects((await takeInFakeWindow(t, popup, { viewport: [390, 844] })).result, /popup refused/);
+  await new Promise((done) => setImmediate(done));
+  assert.deepEqual(unhandled, []);
+
+  const stuck = createFakeChromeWindow({ growError: Error('window is gone') });
+  await assert.rejects((await takeInFakeWindow(t, stuck, { viewport: [1440, 810] })).result, /window is gone/);
+  assert.ok(stuck.state.stopped > 0, 'the captured tab is released');
+
+  // The reported window is smaller than the height to take away from it.
+  const tiny = createFakeChromeWindow({ toolbar: -120, sharingBar: 0, windowHeight: 100 });
+  await assert.rejects((await takeInFakeWindow(t, tiny, { viewport: [1440, 810] })).result, /Cannot resize the capture window to 1440x-100/);
+});
+
 test('a take of the wrong size fails before the export and names both sizes (#35)', async (t) => {
   await Promise.all([
     (async () => {

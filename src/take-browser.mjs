@@ -1201,9 +1201,11 @@ async function isWindowTooWide(context, page, viewportWidth) {
 }
 
 async function reopenAsPopup(context, page) {
-  const opened = context.waitForEvent('page');
-  await page.evaluate(() => { window.open('about:blank', '_blank', 'popup,noopener'); });
-  const popup = await opened;
+  // Awaited together, so a failed call cannot leave the other one to reject unhandled.
+  const [popup] = await Promise.all([
+    context.waitForEvent('page'),
+    page.evaluate(() => { window.open('about:blank', '_blank', 'popup,noopener'); }),
+  ]);
   await page.close();
   return popup;
 }
@@ -1211,10 +1213,10 @@ async function reopenAsPopup(context, page) {
 /** Make the browser window taller (or shorter) by `extraHeight` CSS px, keeping its width. */
 async function growCaptureWindow(cdp, extraHeight) {
   const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
-  await cdp.send('Browser.setWindowBounds', {
-    windowId,
-    bounds: { width: bounds.width, height: bounds.height + extraHeight },
-  });
+  const width = bounds?.width;
+  const height = bounds?.height + extraHeight;
+  if (!(width > 0 && height > 0)) throw Error(`Cannot resize the capture window to ${width}x${height}`);
+  await cdp.send('Browser.setWindowBounds', { windowId, bounds: { width, height } });
 }
 
 function escapeConcatPath(filePath) {
@@ -1427,15 +1429,17 @@ async function startTabCaptureInPage({
   const isExpectedSize = (size) =>
     Math.abs(size.width - width) <= expected.widthSlack && Math.abs(size.height - height) <= expected.heightSlack;
   const settledFrameSize = async () => {
+    // A track that cannot tell its size at all has nothing to wait for.
+    if (typeof videoTrack?.getSettings !== 'function') return null;
     const deadline = Date.now() + settleLimitMs;
     let size = readFrameSize();
     let since = Date.now();
-    while (size && Date.now() - since < settleMs && Date.now() < deadline) {
+    while ((!size || Date.now() - since < settleMs) && Date.now() < deadline) {
       await new Promise((done) => setTimeout(done, 50));
       const next = readFrameSize();
       // Until the first frame arrives the track reports the size it was asked for, not the tab's.
       const noFrameYet = videoTrack.stats?.totalFrames === 0;
-      if (next && (noFrameYet || next.width !== size.width || next.height !== size.height)) {
+      if (next && (noFrameYet || next.width !== size?.width || next.height !== size?.height)) {
         size = next;
         since = Date.now();
       }
@@ -1446,7 +1450,12 @@ async function startTabCaptureInPage({
   for (let attempt = 0; settled && !isExpectedSize(settled) && attempt < 3; attempt += 1) {
     const missing = Math.round(viewport.height - (viewport.width * settled.height) / settled.width);
     if (missing === 0) break;
-    await window.__screenKitTabCaptureGrow(missing);
+    try {
+      await window.__screenKitTabCaptureGrow(missing);
+    } catch (error) {
+      for (const track of stream.getTracks()) track.stop();
+      throw error;
+    }
     settled = await settledFrameSize();
   }
   if (settled && !isExpectedSize(settled)) {
