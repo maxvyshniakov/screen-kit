@@ -3610,6 +3610,7 @@ test('a windowless take refuses a screencast and a value that is not a boolean (
   const take = async (recipe) => (await takeInFakeWindow(t, createFakeChromeWindow(), recipe)).result;
   await assert.rejects(take({ windowless: true, captureBackend: 'screencast' }), /windowless quality take needs captureBackend "tab-capture"/);
   await assert.rejects(take({ windowless: 'yes' }), /Invalid windowless: "yes"/);
+  await assert.rejects(take({ windowless: null }), /Invalid windowless: null/);
 });
 
 test('a refused focus handback is reported once on stderr and in the take warnings (#36)', async (t) => {
@@ -3626,7 +3627,7 @@ test('a refused focus handback is reported once on stderr and in the take warnin
   assert.match(printed.mock.calls[0].arguments[0], /^screen-kit: Focus was not returned to com\.example\.Editor/);
 });
 
-test('--windowless false reaches the browser launch from capture and run (#36)', { skip: process.platform === 'win32' }, async (t) => {
+test('capture and run open no window unless --windowless false or a screencast asks for one (#36)', { skip: process.platform === 'win32' }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'sk-windowless-cli-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   // Stands in for Chrome: writes down its arguments and exits, so no browser starts.
@@ -3637,14 +3638,23 @@ test('--windowless false reaches the browser launch from capture and run (#36)',
     source: 'browser', url: 'http://127.0.0.1:9/', captureMode: 'quality', format: 'mp4', scale: 3, steps: [],
   } } };`);
   const cli = join(import.meta.dirname, '..', 'src', 'cli.mjs');
-  await Promise.all(['capture', 'run'].map(async (command) => {
-    const argvFile = join(dir, `${command}.txt`);
-    const env = { ...process.env, SCREEN_KIT_CHROMIUM_PATH: browser, ARGV_FILE: argvFile };
-    const args = [cli, command, '--config', config, '--out', join(dir, command), '--windowless', 'false'];
+  const cases = [
+    { name: 'default', flags: [], backend: 'auto', windowless: true },
+    { name: 'flag', flags: ['--windowless', 'false'], backend: 'auto', windowless: false },
+    { name: 'screencast', flags: [], backend: 'screencast', windowless: false },
+  ];
+  await Promise.all(['capture', 'run'].flatMap((command) => cases.map((each) => [command, each])).map(async ([command, each]) => {
+    const label = `${command}-${each.name}`;
+    const argvFile = join(dir, `${label}.txt`);
+    const env = {
+      ...process.env, SCREEN_KIT_CHROMIUM_PATH: browser, SCREEN_KIT_CAPTURE_BACKEND: each.backend, ARGV_FILE: argvFile,
+    };
+    const args = [cli, command, '--config', config, '--out', join(dir, label), ...each.flags];
     await assert.rejects(promisify(execFile)(process.execPath, args, { env, timeout: 30_000 }));
     const argv = (await readFile(argvFile, 'utf8')).split('\n');
-    assert.ok(argv.some((arg) => arg.startsWith('--auto-select-tab-capture-source-by-title=')), `${command}: ${argv}`);
-    assert.ok(!argv.some((arg) => /headless|force-device-scale-factor/.test(arg)), `${command}: ${argv}`);
+    assert.ok(argv.includes('--disable-backgrounding-occluded-windows'), `${label}: ${argv}`);
+    assert.equal(argv.includes('--headless=new'), each.windowless, `${label}: ${argv}`);
+    assert.equal(argv.includes('--force-device-scale-factor=3'), each.windowless, label);
   }));
 });
 

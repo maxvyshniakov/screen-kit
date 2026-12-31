@@ -18,7 +18,7 @@
 
 - **Living docs & website screenshots that never go stale** — keeping screenshots and feature clips up to date on a product site or docs portal is a notorious chore every time the UI changes. With `screen-kit`, you drop a declarative capture recipe into the consumer repository **once** and forget about manual screenshotting. Whenever the app evolves, run `screen-kit` (or let an agent run it in CI) to regenerate every screenshot, dark/light theme composite, cropped callout, and demo clip with verifiable provenance (`run.json`) and `--baseline` visual diffs.
 - **Built for AI agents and CI from day one** — every step has a CLI and JSON contract (`capture` → `timeline` → `preview` → `narrate` → `audio-mix` → `render` → `review` → `publish`). No GUI editor required.
-- **100% real UI, reusable takes** — capture once at Retina 2× / 60 fps (`quality` mode behind windows on macOS or headless on Linux/CI), then re-edit camera choreography, overlays, narration languages, or aspect ratios without relaunching your app.
+- **100% real UI, reusable takes** — capture once at Retina 2× / 60 fps (`quality` mode, with no window on the screen), then re-edit camera choreography, overlays, narration languages, or aspect ratios without relaunching your app.
 - **Cinematic motion without manual keyframing** — semantic DOM locators (`selector`, `role`, `text`, `label`), minimum-jerk pointer trajectories, 60 Hz eased wheel/pinch sub-steps, and smooth `sine-in-out` per-step camera glides (`clampToWindow` prevents dark stage edges).
 - **Display P3 wide-gamut end-to-end** — preserves `smpte432` / `iec61966-2-1` color from Chromium capture through frame-hold padding and Remotion 4 MP4/WebM export.
 - **Multi-format & multi-language from one take** — export 16:9 `youtube-master`, `web-loop`, and `shorts` (9:16 `1080×1920 @ 60 fps` with smart-follow camera & safe HUD zones) in any language (`en`, `uk`, etc.).
@@ -153,7 +153,7 @@ export default {
     source: 'browser',
     url: 'http://127.0.0.1:3000',
     captureMode: 'quality', // 'quality' (Retina 2x 60fps) or 'headless' (CI)
-    windowless: true,       // default: quality takes put no window on the screen; false records a real window behind yours
+    // windowless: false,   // record quality takes in a real window behind yours; by default no window opens
     colorSpace: 'p3',       // 'p3' (Display P3) or 'srgb'
     viewport: [1440, 810],
     fps: 60,

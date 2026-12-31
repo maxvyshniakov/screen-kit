@@ -454,7 +454,7 @@ async function isRecipeUnchanged({
   const prevEntry = previous?.recipes?.[name];
   if (!prevEntry || prevEntry.status !== 'complete') return false;
   if (expectedMode && prevEntry.mode !== expectedMode) return false;
-  if (expectedOptionsHash && prevEntry.runOptionsHash !== expectedOptionsHash) return false;
+  if (expectedOptionsHash !== undefined && (prevEntry.runOptionsHash ?? null) !== expectedOptionsHash) return false;
   if (!prevEntry.file || typeof prevEntry.file !== 'string') return false;
 
   if (prevEntry.recipeHash !== hash(JSON.stringify(recipe))) return false;
@@ -539,6 +539,8 @@ export async function captureRun({
   const previous = changedOnly ? await readExistingManifest(manifestPath) : null;
 
   const source = sourceRevision(cwd);
+  // Null without options, as in manifests written before captures recorded them.
+  const captureOptionsHash = Object.keys(captureOptions).length > 0 ? hash(stableSerialize(captureOptions)) : null;
   const report = {
     version: 1,
     status: 'running',
@@ -559,6 +561,7 @@ export async function captureRun({
         outDir: out,
         currentSource: source,
         expectedMode: 'capture',
+        expectedOptionsHash: captureOptionsHash,
       });
       if (unchanged) {
         const { skipped: _prevSkipped, ...cleanPrev } = previous.recipes[name];
@@ -581,7 +584,12 @@ export async function captureRun({
         if (skippedNames.has(name)) continue;
 
         const start = Date.now();
-        report.recipes[name] = { status: 'running', mode: 'capture', recipeHash: hash(JSON.stringify(recipe)) };
+        report.recipes[name] = {
+          status: 'running',
+          mode: 'capture',
+          recipeHash: hash(JSON.stringify(recipe)),
+          ...(captureOptionsHash ? { runOptionsHash: captureOptionsHash } : {}),
+        };
         await save();
         try {
           const video = ['mp4', 'webm'].includes(recipe.format ?? recipe.outputs?.[0]?.format);
