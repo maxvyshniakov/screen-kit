@@ -1349,7 +1349,9 @@ export async function transcodeCapturedStream({
     '-i', resolve(inputFile),
     '-t', targetDuration.toFixed(6),
     '-an',
-    '-vf', `fps=${fps},tpad=stop_mode=clone:stop_duration=${stopPadSec},${colorPadVf}`,
+    // The page's stream gives its last frame no duration, and `fps` drops such a frame unless told to pass it on: a
+    // page that paints once would leave nothing for `tpad` to hold.
+    '-vf', `fps=${fps}:eof_action=pass,tpad=stop_mode=clone:stop_duration=${stopPadSec},${colorPadVf}`,
     '-pix_fmt', 'yuv420p',
     ...codec,
     ...colorFlags,

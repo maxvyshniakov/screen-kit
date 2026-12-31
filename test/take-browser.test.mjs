@@ -3545,3 +3545,92 @@ test('--windowless reaches the browser launch from capture and run (#36)', { ski
     assert.ok(argv.includes('--force-device-scale-factor=3'), command);
   }));
 });
+
+/**
+ * A page whose tab capture delivers `sizes` as WebCodecs frames to the real page code and its muxer. Each chunk is the
+ * 32x32 H.264 sample, or the next of `vp9` (VP9 carries no frame rate, like the stream Chrome's own encoder writes).
+ */
+function createWebCodecsPage(sizes, vp9) {
+  return createTabCaptureVmPlaywright({
+    setupSandbox(sb) {
+      let controller = null;
+      const stats = { totalFrames: 0, discardedFrames: 0, deliveredFrames: 0 };
+      class Frame {
+        constructor(source, init) {
+          Object.assign(this, { format: 'I420', visibleRect: source.visibleRect, timestamp: init.timestamp });
+          this.codedWidth = source.codedWidth;
+          this.codedHeight = source.codedHeight;
+        }
+        close() {}
+      }
+      sb.VideoFrame = Frame;
+      sb.MediaStreamTrackProcessor = class {
+        constructor() {
+          this.readable = new ReadableStream({ start(c) {
+            controller = c;
+            sizes.forEach(([width, height], i) => {
+              stats.totalFrames += 1;
+              stats.deliveredFrames += 1;
+              // Chrome pads the coded size to whole macroblocks; only the visible part is the picture.
+              c.enqueue(new Frame({ visibleRect: { x: 0, y: 0, width, height }, codedWidth: width, codedHeight: height + 16 },
+                { timestamp: 5_000_000 + i * 16_000 }));
+            });
+          } });
+        }
+      };
+      sb.VideoEncoder = class {
+        static async isConfigSupported({ codec }) { return { supported: codec.startsWith('vp09') === Boolean(vp9) }; }
+        constructor({ output }) { this.output = output; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.count = 0; }
+        configure() { this.state = 'configured'; }
+        encode(frame) {
+          const index = this.count++;
+          const data = vp9 ? vp9[index] : SAMPLE_H264_IDR;
+          const description = vp9 ? {} : { description: new Uint8Array(SAMPLE_H264_AVCC) };
+          this.output(
+            { type: 'key', timestamp: frame.timestamp, byteLength: data.length, copyTo: (buf) => buf.set(data) },
+            index === 0 ? { decoderConfig: { codedWidth: 32, codedHeight: 32, ...description } } : undefined,
+          );
+        }
+        async flush() {}
+        close() { this.state = 'closed'; }
+      };
+      const track = { stats, stop() { try { controller?.close(); } catch {} } };
+      sb.navigator = { mediaDevices: { async getDisplayMedia() {
+        return { getVideoTracks: () => [track], getTracks: () => [track] };
+      } } };
+    },
+  }).playwright;
+}
+
+async function takeWebCodecsFrames(t, sizes, recipe, { vp9, ...options } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'sk-webcodecs-size-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return captureBrowserTake({
+    out: join(dir, 'take'),
+    captureMode: 'quality',
+    playwright: createWebCodecsPage(sizes, vp9),
+    focusController: { async captureFrontmost() { return null; }, async restoreFrontmost() { return false; } },
+    recipe: { url: 'http://127.0.0.1:6021/', duration: 0.05, steps: [], ...recipe },
+    ...options,
+  });
+}
+
+/** One 32x32 VP9 key frame of a plain colour, taken out of the IVF file (32-byte header, 12 per frame) FFmpeg writes. */
+function vp9Frame(color) {
+  const ivf = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=32x32`, '-frames:v', '1',
+    '-pix_fmt', 'yuv420p', '-c:v', 'libvpx-vp9', '-f', 'ivf', '-']);
+  return ivf.subarray(44, 44 + ivf.readUInt32LE(32));
+}
+
+test('a page that paints one frame, or stops painting, becomes a take of the full duration that ends on its last frame (#35)', async (t) => {
+  const [red, blue] = [vp9Frame('red'), vp9Frame('blue')];
+  const recipe = { viewport: [16, 16], deviceScaleFactor: 2, duration: 0.4 };
+  await Promise.all([[red], [red, blue]].map(async (vp9) => {
+    const take = await takeWebCodecsFrames(t, vp9.map(() => [32, 32]), recipe, { vp9 });
+    const probed = await probeVideo(take.file);
+    assert.deepEqual([probed.width, probed.height, probed.frames], [32, 32, 24]);
+    const pixels = execFileSync('ffmpeg', ['-v', 'error', '-i', take.file, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']);
+    const [r, , b] = pixels.subarray(-3);
+    assert.equal(b > r, vp9.length === 2, `last pixel ${r}, ${b} after ${vp9.length} frame(s)`);
+  }));
+});
