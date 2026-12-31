@@ -6,6 +6,8 @@ export {
   probeVideoDetails,
   probeFrameTimestamps,
   detectFreezeAndBlackFrames,
+  detectFrameGlitches,
+  verifyAudioCueOnsets,
   verifyCameraBounds,
   verifyCursorAccuracy,
   verifyRenderedCursorPixels,
@@ -17,6 +19,7 @@ export {
   diffStillsAgainstBaseline,
   runMultimodalReview,
 } from './review-video.mjs';
+export { lintTimeline } from './timeline-lint.mjs';
 export { renderVideo, probeVideo } from './video.mjs';
 export { renderTerminalTake } from './terminal.mjs';
 export {
