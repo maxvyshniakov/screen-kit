@@ -116,8 +116,47 @@ Edited product videos ship in explicit increments behind a replaceable renderer 
   (recipe overrides `defaults`, which overrides the built-in default of `0` dropped frames); changes
   invalidate the recipe hash for `--changed` and `status`.
 - **Benchmarks:** Data Grid (Storybook horizontal rubber-band) as the fast smoke benchmark,
-  followed by Straylight Desktop's scenario editor (palette drag, pan/pinch-zoom, marquee and
-  Shift/⌘ selection, shortcuts, macOS window on stage) as final acceptance.
+  Straylight Desktop's scenario editor (palette drag, pan/pinch-zoom, marquee and Shift/⌘
+  selection, shortcuts, macOS window on stage), and the Datepicker with presets and date ranges
+  as the cinematic showcase benchmark (tilted close-ups, DoF lens, hard cuts, `ruido` SFX, and
+  automated grammar/onset review).
+
+### Increment 3: cinematic camera, optical lens, and semantic UI sound
+
+Owner-approved direction, 2026-12-31. Extends the renderer-neutral `timeline.json` and Remotion
+pipeline with editorial camera craft and semantic procedural UI sound without introducing a
+separate motion model or breaking real-video capture:
+
+- **One motion model with orthographic tilt and cuts:** `camera.keyframes` supports optional
+  `pitch` and `yaw` (2D affine `matrix()`, no CSS `perspective` so parallel edges stay parallel
+  and rasterization stays sharp), geometric/exponential zoom interpolation (`a.z * (b.z / a.z) ** u`),
+  and cut transitions (`fadeIn`, `fadeOut` to the stage ground). Coincident timestamps remain cuts;
+  cuts never remap take time (pacing is controlled via recipe `hold`/`pause`). Tilted keyframes
+  require a `solid` stage background and are rejected on portrait 9:16 outputs in v1. The legacy
+  step-camera `focus` alias is removed in favor of `target`, reserving `focus` for the optical lens.
+- **Optical DoF lens:** optional `camera.lens` (`{ blur, band, focus: [{ t, target }] }`, with
+  `target: 'pointer' | [vx, vy]`) renders a 12-layer quadrature `backdrop-filter: blur()` stack
+  plus atmospheric haze and vignette into the solid ground (~2.3× frame cost, 100% deterministic
+  across repeated renders). Cursor and click ripples render below the lens (projected via the 2×2
+  affine camera matrix so screen-space cursor accuracy stays within 2 px); HUD pills and captions
+  render above the lens.
+- **Sharpness budget:** video takes are rasterized at `deviceScaleFactor` (2–4×); upsampling factor
+  `outputWidth / (visibleCssWidth * deviceScaleFactor)` is checked by the linter (warn > 1.25×,
+  error > 2×). Optional `stage.color: 'source' | 'mono'` applies `grayscale(1)` on the outer stage.
+- **Semantic procedural UI SFX (`ruido`) and decoupled muxing:** vendors `@anaarsonist/ruido` (MIT)
+  with loudness-matched timbres (`wood`, `glass`, `synth`) and 11 semantic cues (`type`, `select`,
+  `tap`, `toggle`, `open`, `close`, `success`, `warning`, `error`, `notify`, `loading`) rendered
+  offline via headless Chromium `OfflineAudioContext` with seeded determinism and fixed calibrated
+  gain. `compileTimeline` compiles explicit `audio.cues[]` directly from the event track (including
+  typed characters with pitch/pan micro-variation, step-level `sound` overrides, and quieter
+  interface responses). Picture renders silent and audio is muxed via `-c:v copy` so timbre/cue
+  changes rescore without re-rendering video.
+- **Opt-in grammar lint and post-render checks:** `lintTimeline(timeline, options)` checks held-shot
+  length (2–9 s), drift (< 1.25× zoom, < 30% travel), tilt angle (30–60° and consistent middle-shot
+  angle), required lens focus, upsampling budget, and audio cue spacing (≥ 60 ms except type-to-type;
+  ≥ 100 ms from cuts). `review-video` adds a single-frame glitch spike detector, PCM acoustic onset
+  verification for `audio.cues[]`, fade-window exemptions for `blackdetect`, and strips lens/fade/mono
+  from the cursor-verification render copy.
 
 ### Separate and subsequent tracks
 

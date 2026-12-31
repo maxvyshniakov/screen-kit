@@ -35,7 +35,11 @@ Terms of screen-kit's domain. A term used in code, docs and tickets means what i
   viewport.
 - **Window**: the take placed on the stage inside a frame: browser chrome, macOS window or device bezel.
 - **Overlay**: anything drawn after the camera in screen space at constant size: cursor, click ripple, wheel indicator,
-  finger dots, keystroke pill, caption.
+  finger dots, keystroke pill, caption. Under an optical lens, cursor and ripples sit below the lens while HUD pills
+  and captions sit above it.
+- **Camera shot**: one continuous segment between cuts (coincident keyframes) in `camera.keyframes`, distinct from
+  recipe `shots` (still captures).
+- **Lens**: optional depth-of-field blur, atmospheric haze, and vignette driven by `camera.lens` and its `focus` track.
 - **Render**: one output from a timeline: web loop, YouTube master, Shorts.
 - **Review**: the assertions an agent runs on a render instead of watching it.
 
