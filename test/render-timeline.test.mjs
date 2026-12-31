@@ -1567,11 +1567,44 @@ test('headless Remotion renders a tilted shot with a depth-of-field lens, cut fa
     assert.ok(farAway < 0.35, `the far point stayed sharp: ${farAway}`);
 
     // The keystroke pill lies in the blurred zone but above the lens, so its text stays as sharp.
-    const pill = { left: 285, top: 212, width: 70, height: 30 };
-    const pillPixels = (still) => sharp(still.file).removeAlpha().extract(pill).raw().toBuffer();
+    // Locate the pill's actual dark interior from `plain` so font-metric differences across macOS/Linux
+    // cannot leak blurred background pixels outside the pill into the comparison.
+    const pillBand = { left: 240, top: 190, width: 160, height: 80 };
+    const pillPixels = (still) => sharp(still.file).removeAlpha().extract(pillBand).raw().toBuffer();
     const [pillLens, pillPlain] = await Promise.all([pillPixels(lens), pillPixels(plain)]);
-    assert.ok(pillPlain.some((value) => value > 240) && pillPlain.some((value) => value < 40), 'expected pill text in the sample');
-    const maxDrift = pillLens.reduce((max, value, i) => Math.max(max, Math.abs(value - pillPlain[i])), 0);
+    let minX = pillBand.width;
+    let maxX = -1;
+    let minY = pillBand.height;
+    let maxY = -1;
+    for (let y = 0; y < pillBand.height; y += 1) {
+      for (let x = 0; x < pillBand.width; x += 1) {
+        const idx = (y * pillBand.width + x) * 3;
+        if (pillPlain[idx] < 45 && pillPlain[idx + 1] < 45 && pillPlain[idx + 2] < 45) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    const insetX = Math.max(12, Math.floor((maxX - minX) * 0.2));
+    const insetY = Math.max(6, Math.floor((maxY - minY) * 0.2));
+    assert.ok(maxX - minX > insetX * 2 + 6 && maxY - minY > insetY * 2 + 4, `HUD pill not found in band: x=[${minX}..${maxX}] y=[${minY}..${maxY}]`);
+    let hasBrightGlyph = false;
+    let hasDarkFill = false;
+    let maxDrift = 0;
+    for (let y = minY + insetY; y <= maxY - insetY; y += 1) {
+      for (let x = minX + insetX; x <= maxX - insetX; x += 1) {
+        const idx = (y * pillBand.width + x) * 3;
+        for (let c = 0; c < 3; c += 1) {
+          const p = pillPlain[idx + c];
+          if (p > 240) hasBrightGlyph = true;
+          if (p < 40) hasDarkFill = true;
+          maxDrift = Math.max(maxDrift, Math.abs(pillLens[idx + c] - p));
+        }
+      }
+    }
+    assert.ok(hasBrightGlyph && hasDarkFill, 'expected pill text in the sample');
     assert.ok(maxDrift < 30, `HUD changed under the lens by ${maxDrift}`);
 
     // Mono removes the colour of the whole frame.
