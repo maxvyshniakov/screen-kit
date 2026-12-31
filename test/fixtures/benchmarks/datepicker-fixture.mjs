@@ -111,7 +111,7 @@ export function renderDatepickerFixtureHtml() {
     transition: background-color 140ms var(--ease), color 140ms var(--ease);
   }
   .preset:hover { background: #f8fafc; color: var(--ink); }
-  .preset.is-active { background: var(--hover); color: var(--ink); }
+  .preset.is-active { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
 
   .calendar {
     flex: 1;
@@ -184,10 +184,10 @@ export function renderDatepickerFixtureHtml() {
   .day.is-in-range::before { background: var(--range); }
   .day.is-in-range:hover::after { background: #bae6fd; }
   .day.is-range-start, .day.is-range-end { color: #ffffff; }
-  .day.is-range-start::after, .day.is-range-end::after { background: var(--ink); }
+  .day.is-range-start::after, .day.is-range-end::after { background: #2563eb; }
   .day.is-range-start:not(.is-range-end)::before { left: 50%; background: var(--range); }
   .day.is-range-end:not(.is-range-start)::before { right: 50%; background: var(--range); }
-  .is-picking .day.is-preview-edge::after { background: #334155; }
+  .is-picking .day.is-preview-edge::after { background: #3b82f6; }
   .day.is-band-first::before { border-top-left-radius: 9px; border-bottom-left-radius: 9px; }
   .day.is-band-last::before { border-top-right-radius: 9px; border-bottom-right-radius: 9px; }
   .day.is-today > i {
@@ -231,12 +231,12 @@ export function renderDatepickerFixtureHtml() {
     align-items: center;
     justify-content: center;
     gap: 8px;
-    background: var(--ink);
+    background: #2563eb;
     color: #ffffff;
     transition: background-color 180ms var(--ease), color 180ms var(--ease), box-shadow 180ms var(--ease),
       opacity 140ms var(--ease);
   }
-  .apply:hover { background: #1e293b; }
+  .apply:hover { background: #1d4ed8; }
   .apply:disabled { opacity: 0.4; cursor: default; }
   .apply.is-applied { background: #f0fdf4; color: #166534; box-shadow: inset 0 0 0 1px #bbf7d0; }
   .apply.is-applied .keycap { display: none; }

@@ -776,12 +776,14 @@ export function computeLensAtTime(timeline, t, renderWidth, renderHeight, camera
   if (!isLensActive(lens)) return null;
   const hasTiltedShot = Array.isArray(timeline?.camera?.keyframes)
     && timeline.camera.keyframes.some((kf) => (kf.pitch ?? 0) !== 0 || (kf.yaw ?? 0) !== 0);
-  if (hasTiltedShot && (cameraState?.sample?.pitch ?? 0) === 0 && (cameraState?.sample?.yaw ?? 0) === 0) {
+  const currentTilt = Math.hypot(cameraState?.sample?.pitch ?? 0, cameraState?.sample?.yaw ?? 0);
+  const tiltFactor = hasTiltedShot ? Math.min(1, currentTilt / 18) : 1;
+  if (hasTiltedShot && tiltFactor <= 0.001) {
     return null;
   }
 
   const scale = cameraState.outputScale;
-  const blur = lens.blur ?? DEFAULT_LENS_BLUR;
+  const blur = (lens.blur ?? DEFAULT_LENS_BLUR) * tiltFactor;
   const band = lens.band ?? DEFAULT_LENS_BAND;
   const nearBlur = blur * Math.max(MIN_LENS_NEAR, lens.near ?? DEFAULT_LENS_NEAR);
   const angle = lens.angle ?? DEFAULT_LENS_ANGLE;
@@ -813,6 +815,9 @@ export function computeLensAtTime(timeline, t, renderWidth, renderHeight, camera
   const ground = groundColorWithAlpha(computeStageBackground(timeline.stage.background).fallbackColor);
   const [farStart, farEnd, farAlpha] = LENS_HAZE_FAR;
   const [nearStart, nearEnd, nearAlpha] = LENS_HAZE_NEAR;
+  const fAlpha = Number((farAlpha * tiltFactor).toFixed(4));
+  const nAlpha = Number((nearAlpha * tiltFactor).toFixed(4));
+  const vAlpha = Number((0.9 * tiltFactor).toFixed(4));
   return {
     enabled: true,
     focus: { viewportX: focus.x, viewportY: focus.y, x: point.x, y: point.y },
@@ -820,9 +825,9 @@ export function computeLensAtTime(timeline, t, renderWidth, renderHeight, camera
     at,
     layers,
     haze:
-      `linear-gradient(${angle}deg, ${ground(nearAlpha)} ${stop(-band - nearEnd)}, ${ground(0)} ${stop(-band - nearStart)}, ` +
-      `${ground(0)} ${stop(band + farStart)}, ${ground(farAlpha)} ${stop(band + farEnd)})`,
-    vignette: `radial-gradient(ellipse 100% 100% at 50% 50%, ${ground(0)} 42%, ${ground(0.9)} 80%)`,
+      `linear-gradient(${angle}deg, ${ground(nAlpha)} ${stop(-band - nearEnd)}, ${ground(0)} ${stop(-band - nearStart)}, ` +
+      `${ground(0)} ${stop(band + farStart)}, ${ground(fAlpha)} ${stop(band + farEnd)})`,
+    vignette: `radial-gradient(ellipse 100% 100% at 50% 50%, ${ground(0)} 42%, ${ground(vAlpha)} 80%)`,
   };
 }
 

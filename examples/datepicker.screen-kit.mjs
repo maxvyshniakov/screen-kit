@@ -1,7 +1,8 @@
 /**
- * Cinematic showcase recipe for a datepicker with presets and date ranges.
- * Demonstrates Increment 3: orthographic tilt, hard cuts with ground fades, 12-layer DoF lens,
- * semantic `ruido` UI sound, and flat wide finale.
+ * Cinematic ROI showcase recipe for a datepicker with presets and date ranges.
+ * Demonstrates dynamic camera zoom into each Region of Interest (presets rail → November calendar
+ * range → footer & Apply button → flat wide pullback), shifting orthographic tilt angles,
+ * pointer-tracking DoF optical lens with smooth tilt-coupled bloom/dissolve, and semantic `ruido` SFX.
  *
  * From the repository root, serve the fixture on port 6012 with:
  *   node -e "import('./test/fixtures/benchmarks/datepicker-fixture.mjs').then((m) => m.startDatepickerFixtureServer({ port: 6012 }))"
@@ -9,9 +10,6 @@
  */
 const base = process.env.DATEPICKER_URL ?? 'http://127.0.0.1:6012';
 const captureMode = process.env.SCREEN_KIT_CAPTURE_MODE ?? 'quality';
-
-const ISO = { pitch: 46, yaw: -21 };
-const OPENING = { pitch: 36, yaw: -8 };
 
 export const timelinePresentation = {
   stage: {
@@ -37,25 +35,33 @@ export const timelinePresentation = {
     outputWidth: 1680,
     outputHeight: 945,
     keyframes: [
-      // Shot 1 (0..4.4s): Opening on the presets rail, gentle drift as "Last 30 days" is chosen.
-      { t: 0, x: 1000, y: 720, zoom: 1.48, ...OPENING, easing: 'linear', fadeIn: 0.9 },
-      { t: 4.4, x: 1015, y: 735, zoom: 1.60, ...OPENING, easing: 'linear' },
-      // Shot 2 (4.4..9.8s): Hard cut to November calendar grid, ISO tilt, custom range pick.
-      { t: 4.4, x: 1365, y: 735, zoom: 1.56, ...ISO, easing: 'linear', fadeIn: 0.45 },
-      { t: 9.8, x: 1385, y: 760, zoom: 1.70, ...ISO, easing: 'linear' },
-      // Shot 3 (9.8..12.2s): Hard cut to footer + Apply confirmation, ISO tilt.
-      { t: 9.8, x: 1350, y: 900, zoom: 1.60, ...ISO, easing: 'linear', fadeIn: 0.45 },
-      { t: 12.2, x: 1370, y: 905, zoom: 1.74, ...ISO, easing: 'linear' },
-      // Shot 4 (12.2..end): Flat wide finale (lens auto-disables on flat shot in a tilted film).
-      { t: 12.2, x: 1200, y: 750, zoom: 1.48, pitch: 0, yaw: 0, easing: 'linear', fadeIn: 0.6 },
-      { t: 14.8, x: 1200, y: 750, zoom: 1.28, pitch: 0, yaw: 0, easing: 'ease-out', fadeOut: 0.6 },
+      // 0..1.0s: Establishing flat wide view so the viewer reads the full datepicker.
+      { t: 0, x: 1200, y: 750, zoom: 1.38, pitch: 0, yaw: 0, easing: 'linear', fadeIn: 0.6 },
+      { t: 0.9, x: 1200, y: 750, zoom: 1.40, pitch: 0, yaw: 0, easing: 'linear' },
+
+      // 0.9..3.6s: Smooth cinematic push-in to ROI 1 (left presets rail) with right-leaning tilt.
+      { t: 1.9, x: 965, y: 695, zoom: 2.35, pitch: 28, yaw: 12, easing: 'quint-in-out' },
+      { t: 3.7, x: 980, y: 710, zoom: 2.48, pitch: 30, yaw: 14, easing: 'linear' },
+
+      // 3.7..8.8s: Smooth sweep & angle shift to ROI 2 (November calendar grid) as custom range is picked.
+      { t: 4.8, x: 1385, y: 720, zoom: 2.45, pitch: 36, yaw: -16, easing: 'quint-in-out' },
+      { t: 8.6, x: 1405, y: 755, zoom: 2.62, pitch: 38, yaw: -18, easing: 'linear' },
+
+      // 8.6..11.6s: Smooth glide & angle ease to ROI 3 (footer summary + blue Apply button).
+      { t: 9.6, x: 1345, y: 890, zoom: 2.60, pitch: 24, yaw: -8, easing: 'quint-in-out' },
+      { t: 11.6, x: 1365, y: 895, zoom: 2.72, pitch: 22, yaw: -6, easing: 'linear' },
+
+      // 11.6..end: Smooth leveling pullback to flat wide finale (DoF dissolves smoothly to 0°/0°).
+      { t: 13.0, x: 1200, y: 750, zoom: 1.38, pitch: 0, yaw: 0, easing: 'quint-in-out' },
+      { t: 14.8, x: 1200, y: 750, zoom: 1.35, pitch: 0, yaw: 0, easing: 'linear', fadeOut: 0.6 },
     ],
     lens: {
-      blur: 0.05,
-      band: 130,
+      blur: 0.048,
+      band: 125,
       focus: [
         { t: 0, target: 'pointer' },
-        { t: 9.8, target: [810, 468], easing: 'ease-in-out' },
+        { t: 8.6, target: 'pointer', easing: 'linear' },
+        { t: 9.4, target: [760, 468], easing: 'ease-in-out' },
       ],
     },
   },
@@ -91,7 +97,7 @@ export default {
       initialPointer: [315, 215],
       tail: 0.6,
       steps: [
-        { type: 'pause', duration: 1.5, label: 'Start from the last 7 days' },
+        { type: 'pause', duration: 1.6, label: 'Start from the last 7 days' },
         {
           type: 'click',
           target: '[data-preset="last-30"]',
@@ -100,7 +106,7 @@ export default {
           sound: 'select',
           label: 'Choose the last 30 days',
         },
-        { type: 'pause', duration: 2.2 },
+        { type: 'pause', duration: 2.1 },
         {
           type: 'click',
           target: '[data-date="2026-11-04"]',
