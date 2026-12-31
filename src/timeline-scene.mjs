@@ -774,6 +774,11 @@ export function sampleLensFocus(timeline, t) {
 export function computeLensAtTime(timeline, t, renderWidth, renderHeight, cameraState) {
   const lens = timeline.camera.lens;
   if (!isLensActive(lens)) return null;
+  const hasTiltedShot = Array.isArray(timeline?.camera?.keyframes)
+    && timeline.camera.keyframes.some((kf) => (kf.pitch ?? 0) !== 0 || (kf.yaw ?? 0) !== 0);
+  if (hasTiltedShot && (cameraState?.sample?.pitch ?? 0) === 0 && (cameraState?.sample?.yaw ?? 0) === 0) {
+    return null;
+  }
 
   const scale = cameraState.outputScale;
   const blur = lens.blur ?? DEFAULT_LENS_BLUR;

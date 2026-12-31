@@ -815,7 +815,12 @@ export function TimelineComposition({ timeline, output, renderVideoElement = tru
               ...(hasRoundedCorners
                 ? { clipPath: `url(#${squircleClipId})` }
                 : {}),
-              backgroundColor: windowChrome.frame === 'device' ? '#0b0f17' : '#111318',
+              backgroundColor:
+                windowChrome.frame === 'none'
+                  ? 'transparent'
+                  : windowChrome.frame === 'device'
+                    ? '#0b0f17'
+                    : '#111318',
               overflow: 'hidden',
             },
           },
@@ -832,7 +837,7 @@ export function TimelineComposition({ timeline, output, renderVideoElement = tru
                 height: windowChrome.contentRect.height,
                 borderRadius: windowChrome.frame === 'device' ? Math.max(0, outerRadius - 12) : 0,
                 overflow: 'hidden',
-                backgroundColor: '#000000',
+                backgroundColor: windowChrome.frame === 'none' ? 'transparent' : '#000000',
               },
             },
             renderVideoElement && videoSrc
