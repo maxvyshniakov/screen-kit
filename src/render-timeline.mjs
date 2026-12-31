@@ -35,6 +35,26 @@ const SINGLE_FILE_EXTENSIONS = new Set(['mp4', 'webm', 'png', 'webp']);
 const EXTERNAL_URL_RE = /^(?:https?:|data:|blob:)/i;
 
 const REMOTION_ENTRY = fileURLToPath(new URL('./remotion/index.mjs', import.meta.url));
+const FONTS_DIR = fileURLToPath(new URL('../fonts', import.meta.url));
+const BUNDLED_OVERLAY_FONTS = [
+  'InterVariable.woff2',
+  'GeistMono-Variable.woff2',
+  'NotoSansSymbols2-Regular.ttf',
+];
+
+async function stageBundledOverlayFonts(publicDir) {
+  const targetDir = join(publicDir, 'fonts');
+  await mkdir(targetDir, { recursive: true });
+  for (const file of BUNDLED_OVERLAY_FONTS) {
+    const src = join(FONTS_DIR, file);
+    const dst = join(targetDir, file);
+    try {
+      await link(src, dst);
+    } catch {
+      await copyFile(src, dst);
+    }
+  }
+}
 
 const evenDimension = (value) => Math.max(2, Math.round(value / 2) * 2);
 
@@ -777,6 +797,7 @@ async function withRemotionSession(
   try {
     throwIfAborted();
     await mkdir(publicDir, { recursive: true });
+    await stageBundledOverlayFonts(publicDir);
     await mkdir(tempOutputsDir, { recursive: true });
 
     const sharedStaging = {

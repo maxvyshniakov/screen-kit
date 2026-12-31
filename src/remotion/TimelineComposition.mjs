@@ -6,6 +6,8 @@ import {
   Img,
   OffthreadVideo,
   Sequence,
+  continueRender,
+  delayRender,
   staticFile,
   useCurrentFrame,
   useVideoConfig,
@@ -15,9 +17,20 @@ import { buildSquirclePath, computeFrameScene } from '../timeline-scene.mjs';
 const h = React.createElement;
 
 const UI_FONT =
-  '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif';
+  '"Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif';
 const MONO_FONT =
-  '"SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+  '"Geist Mono", "ScreenKit Symbols", ui-monospace, SFMono-Regular, Menlo, monospace';
+
+function buildOverlayFontFaceCss() {
+  const interUrl = staticFile('fonts/InterVariable.woff2');
+  const geistMonoUrl = staticFile('fonts/GeistMono-Variable.woff2');
+  const symbolsUrl = staticFile('fonts/NotoSansSymbols2-Regular.ttf');
+  return [
+    `@font-face { font-family: "Inter"; font-style: normal; font-weight: 100 900; font-display: block; src: url("${interUrl}") format("woff2"); }`,
+    `@font-face { font-family: "Geist Mono"; font-style: normal; font-weight: 100 900; font-display: block; src: url("${geistMonoUrl}") format("woff2"); }`,
+    `@font-face { font-family: "ScreenKit Symbols"; font-style: normal; font-weight: 400 700; font-display: block; src: url("${symbolsUrl}") format("truetype"); }`,
+  ].join('\n');
+}
 
 function renderTrafficLights() {
   const lights = [
@@ -702,6 +715,30 @@ export function TimelineComposition({ timeline, output, renderVideoElement = tru
   const { fps, width, height } = useVideoConfig();
   const isDisplayP3 = (output?.colorSpace ?? timeline?.take?.colorSpace) === 'p3';
   const VideoElement = isDisplayP3 ? Html5Video : OffthreadVideo;
+  const fontFaceCss = React.useMemo(() => buildOverlayFontFaceCss(), []);
+  const [fontsHandle] = React.useState(() => delayRender('Load bundled overlay fonts'));
+  React.useEffect(() => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      continueRender(fontsHandle);
+    };
+    const timer = setTimeout(finish, 3000);
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      Promise.allSettled([
+        document.fonts.load('600 20px "Inter"'),
+        document.fonts.load('600 23px "Geist Mono"'),
+        document.fonts.load('400 23px "ScreenKit Symbols"'),
+        document.fonts.ready,
+      ]).finally(finish);
+    } else {
+      finish();
+    }
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [fontsHandle]);
 
   const scene = computeFrameScene(timeline, {
     frame,
@@ -736,6 +773,7 @@ export function TimelineComposition({ timeline, output, renderVideoElement = tru
         ...(stage.color === 'mono' ? { filter: 'grayscale(1)' } : {}),
       },
     },
+    h('style', null, fontFaceCss),
     // Layer 1: Camera-transformed stage + window chrome + clean take video
     h(
       'div',
