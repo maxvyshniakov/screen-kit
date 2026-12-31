@@ -206,6 +206,14 @@ test('capture --changed and run --changed enforce exact mode matching and run op
   const skippedCapture = await captureRun({ config: termConfig, cwd, out, changedOnly: true });
   assert.equal(skippedCapture.recipes.term.skipped, true);
   assert.equal(skippedCapture.recipes.term.mode, 'capture');
+  // Other capture options than the entry was made with capture again, in both directions.
+  await assert.rejects(
+    captureRun({ config: termConfig, cwd, out, changedOnly: true, captureOptions: { windowless: false } }),
+    /failed|No such file/i
+  );
+  const entry = { ...skippedCapture.recipes.term, runOptionsHash: hash('other options') };
+  await writeFile(join(out, 'run.json'), JSON.stringify({ ...skippedCapture, status: 'complete', recipes: { term: entry } }));
+  await assert.rejects(captureRun({ config: termConfig, cwd, out, changedOnly: true }), /failed|No such file/i);
 
   // 2. A captureRun ("capture") entry must NOT be skipped by runPipeline --changed
   await writeFile(

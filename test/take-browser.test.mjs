@@ -3573,16 +3573,16 @@ test('a take of the wrong size fails before the export and names both sizes (#35
   ]);
 });
 
-test('a windowless quality take launches Chrome without a window at full scale and never touches focus (#36)', async (t) => {
+test('a quality take launches Chrome without a window by default, at full scale, and never touches focus (#36)', async (t) => {
   const focusCalls = [];
   const focusController = {
     async captureFrontmost() { focusCalls.push('capture'); return 'com.example.Editor'; },
     async restoreFrontmost() { focusCalls.push('restore'); return true; },
   };
   const recipe = { viewport: [1000, 600], deviceScaleFactor: 3 };
-  const [fromRecipe, fromOption, windowed] = [createFakeChromeWindow(), createFakeChromeWindow(), createFakeChromeWindow()];
+  const [byDefault, fromOption, windowed] = [createFakeChromeWindow(), createFakeChromeWindow(), createFakeChromeWindow()];
   const takes = await Promise.all([
-    takeInFakeWindow(t, fromRecipe, { ...recipe, windowless: true }, { focusController }),
+    takeInFakeWindow(t, byDefault, recipe, { focusController }),
     takeInFakeWindow(t, fromOption, { ...recipe, windowless: false }, { focusController, windowless: true }),
   ]);
   for (const { result } of takes) {
@@ -3593,13 +3593,13 @@ test('a windowless quality take launches Chrome without a window at full scale a
     assert.equal(take.warnings, undefined);
   }
   assert.deepEqual(focusCalls, []);
-  for (const { state } of [fromRecipe, fromOption]) {
+  for (const { state } of [byDefault, fromOption]) {
     assert.ok(state.launch.args.includes('--headless=new'));
     assert.ok(state.launch.args.includes('--force-device-scale-factor=3'));
   }
 
-  // The default keeps a real window and hands focus back.
-  const take = await (await takeInFakeWindow(t, windowed, recipe, { focusController })).result;
+  // A real window is still there to ask for, and hands focus back.
+  const take = await (await takeInFakeWindow(t, windowed, { ...recipe, windowless: false }, { focusController })).result;
   assert.ok(!windowed.state.launch.args.some((arg) => /headless|force-device-scale-factor/.test(arg)));
   assert.equal(take.eventTrackData.windowless, undefined);
   assert.equal(focusCalls[0], 'capture');
@@ -3610,6 +3610,7 @@ test('a windowless take refuses a screencast and a value that is not a boolean (
   const take = async (recipe) => (await takeInFakeWindow(t, createFakeChromeWindow(), recipe)).result;
   await assert.rejects(take({ windowless: true, captureBackend: 'screencast' }), /windowless quality take needs captureBackend "tab-capture"/);
   await assert.rejects(take({ windowless: 'yes' }), /Invalid windowless: "yes"/);
+  await assert.rejects(take({ windowless: null }), /Invalid windowless: null/);
 });
 
 test('a refused focus handback is reported once on stderr and in the take warnings (#36)', async (t) => {
@@ -3617,7 +3618,7 @@ test('a refused focus handback is reported once on stderr and in the take warnin
   const focusController = createMacFocusController({ platform: 'darwin', runExec: async (_file, args) => (
     { stdout: args.some((arg) => arg.includes('frontmostApplication')) ? 'com.example.Editor\n' : 'false\n' }
   ) });
-  const { result } = await takeInFakeWindow(t, createFakeChromeWindow(), { viewport: [1000, 600] }, { focusController });
+  const { result } = await takeInFakeWindow(t, createFakeChromeWindow(), { viewport: [1000, 600], windowless: false }, { focusController });
   const take = await result;
   assert.equal(take.warnings.length, 1);
   assert.deepEqual(take.eventTrackData.warnings, take.warnings);
@@ -3626,7 +3627,7 @@ test('a refused focus handback is reported once on stderr and in the take warnin
   assert.match(printed.mock.calls[0].arguments[0], /^screen-kit: Focus was not returned to com\.example\.Editor/);
 });
 
-test('--windowless reaches the browser launch from capture and run (#36)', { skip: process.platform === 'win32' }, async (t) => {
+test('capture and run open no window unless --windowless false or a screencast asks for one (#36)', { skip: process.platform === 'win32' }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'sk-windowless-cli-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   // Stands in for Chrome: writes down its arguments and exits, so no browser starts.
@@ -3637,14 +3638,23 @@ test('--windowless reaches the browser launch from capture and run (#36)', { ski
     source: 'browser', url: 'http://127.0.0.1:9/', captureMode: 'quality', format: 'mp4', scale: 3, steps: [],
   } } };`);
   const cli = join(import.meta.dirname, '..', 'src', 'cli.mjs');
-  await Promise.all(['capture', 'run'].map(async (command) => {
-    const argvFile = join(dir, `${command}.txt`);
-    const env = { ...process.env, SCREEN_KIT_CHROMIUM_PATH: browser, ARGV_FILE: argvFile };
-    const args = [cli, command, '--config', config, '--out', join(dir, command), '--windowless'];
+  const cases = [
+    { name: 'default', flags: [], backend: 'auto', windowless: true },
+    { name: 'flag', flags: ['--windowless', 'false'], backend: 'auto', windowless: false },
+    { name: 'screencast', flags: [], backend: 'screencast', windowless: false },
+  ];
+  await Promise.all(['capture', 'run'].flatMap((command) => cases.map((each) => [command, each])).map(async ([command, each]) => {
+    const label = `${command}-${each.name}`;
+    const argvFile = join(dir, `${label}.txt`);
+    const env = {
+      ...process.env, SCREEN_KIT_CHROMIUM_PATH: browser, SCREEN_KIT_CAPTURE_BACKEND: each.backend, ARGV_FILE: argvFile,
+    };
+    const args = [cli, command, '--config', config, '--out', join(dir, label), ...each.flags];
     await assert.rejects(promisify(execFile)(process.execPath, args, { env, timeout: 30_000 }));
     const argv = (await readFile(argvFile, 'utf8')).split('\n');
-    assert.ok(argv.includes('--headless=new'), `${command}: ${argv}`);
-    assert.ok(argv.includes('--force-device-scale-factor=3'), command);
+    assert.ok(argv.includes('--disable-backgrounding-occluded-windows'), `${label}: ${argv}`);
+    assert.equal(argv.includes('--headless=new'), each.windowless, `${label}: ${argv}`);
+    assert.equal(argv.includes('--force-device-scale-factor=3'), each.windowless, label);
   }));
 });
 
@@ -3813,7 +3823,7 @@ test('a handback refused after the browser closed does not warn about clicks in 
     async captureFrontmost() { return 'com.example.Editor'; },
     async restoreFrontmost() { return !window.state.browserClosed; },
   };
-  const take = await (await takeInFakeWindow(t, window, { viewport: [1000, 600] }, { focusController })).result;
+  const take = await (await takeInFakeWindow(t, window, { viewport: [1000, 600], windowless: false }, { focusController })).result;
   assert.equal(take.warnings.length, 1);
   assert.match(take.warnings[0], /^Focus was not returned to com\.example\.Editor after the take/);
   assert.doesNotMatch(take.warnings[0], /in front|clicks/);
