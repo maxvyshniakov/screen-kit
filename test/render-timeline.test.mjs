@@ -1590,22 +1590,46 @@ test('headless Remotion renders a tilted shot with a depth-of-field lens, cut fa
     const insetX = Math.max(12, Math.floor((maxX - minX) * 0.2));
     const insetY = Math.max(6, Math.floor((maxY - minY) * 0.2));
     assert.ok(maxX - minX > insetX * 2 + 6 && maxY - minY > insetY * 2 + 4, `HUD pill not found in band: x=[${minX}..${maxX}] y=[${minY}..${maxY}]`);
-    let hasBrightGlyph = false;
-    let hasDarkFill = false;
-    let maxDrift = 0;
+    // Promoting Layer 4 above backdrop-filter layers switches Linux Skia text AA on glyph edges
+    // (single-pixel edge diffs ~124) without blurring the text; assert peak brightness, contrast
+    // retention, and low mean drift across the pill interior instead of per-pixel max diff.
+    let plainBright = false;
+    let plainDark = false;
+    let lensBright = false;
+    let lensDark = false;
+    let count = 0;
+    let sumPlain = 0;
+    let sumSqPlain = 0;
+    let sumLens = 0;
+    let sumSqLens = 0;
+    let sumAbsDrift = 0;
     for (let y = minY + insetY; y <= maxY - insetY; y += 1) {
       for (let x = minX + insetX; x <= maxX - insetX; x += 1) {
         const idx = (y * pillBand.width + x) * 3;
         for (let c = 0; c < 3; c += 1) {
           const p = pillPlain[idx + c];
-          if (p > 240) hasBrightGlyph = true;
-          if (p < 40) hasDarkFill = true;
-          maxDrift = Math.max(maxDrift, Math.abs(pillLens[idx + c] - p));
+          const l = pillLens[idx + c];
+          if (p > 240) plainBright = true;
+          if (p < 40) plainDark = true;
+          if (l > 240) lensBright = true;
+          if (l < 40) lensDark = true;
+          sumPlain += p;
+          sumSqPlain += p * p;
+          sumLens += l;
+          sumSqLens += l * l;
+          sumAbsDrift += Math.abs(l - p);
+          count += 1;
         }
       }
     }
-    assert.ok(hasBrightGlyph && hasDarkFill, 'expected pill text in the sample');
-    assert.ok(maxDrift < 30, `HUD changed under the lens by ${maxDrift}`);
+    assert.ok(plainBright && plainDark, 'expected pill text in the plain sample');
+    assert.ok(lensBright && lensDark, 'HUD text lost white/dark contrast above the lens');
+    const plainStdev = Math.sqrt(Math.max(0, sumSqPlain / count - (sumPlain / count) ** 2));
+    const lensStdev = Math.sqrt(Math.max(0, sumSqLens / count - (sumLens / count) ** 2));
+    const hudContrastRatio = lensStdev / plainStdev;
+    const meanDrift = sumAbsDrift / count;
+    assert.ok(hudContrastRatio > 0.9, `HUD contrast dropped above the lens: ${hudContrastRatio.toFixed(3)}`);
+    assert.ok(meanDrift < 15, `HUD mean drift too high above the lens: ${meanDrift.toFixed(2)}`);
 
     // Mono removes the colour of the whole frame.
     const monoPixels = await sharp(mono.file).removeAlpha().raw().toBuffer();
