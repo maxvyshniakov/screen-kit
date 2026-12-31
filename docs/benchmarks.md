@@ -15,7 +15,7 @@ Run the full real-browser + Remotion end-to-end benchmark suite behind `slotfath
 slotfather run -n 1 -- env SCREEN_KIT_BROWSER_TESTS=1 node --test test/benchmark-pipeline.test.mjs
 ```
 
-To run the browser takes in `quality` mode (headful 2× Retina at 60 fps behind foreground windows with macOS JXA focus handback per [retina-spike.md](research/retina-spike.md)):
+To run the browser takes in `quality` mode (2× at 60 fps, with no window on the screen):
 
 ```sh
 slotfather run -n 1 -- env SCREEN_KIT_BROWSER_TESTS=1 SCREEN_KIT_CAPTURE_MODE=quality node --test test/benchmark-pipeline.test.mjs

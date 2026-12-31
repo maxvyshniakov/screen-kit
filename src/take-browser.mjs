@@ -2646,8 +2646,10 @@ export async function createBrowserTakeCapture({
         ? recipe.captureBackend
         : process.env.SCREEN_KIT_CAPTURE_BACKEND || 'auto';
     const backend = resolveCaptureBackend({ captureBackend: requestedBackend, captureMode: mode });
-    // A headless take has no window either way, so `windowless` only changes a quality one.
-    const noWindow = validateWindowless(windowless ?? recipe.windowless ?? false) && mode === 'quality';
+    // A headless take has no window either way, so `windowless` only changes a quality one. A screencast is the one
+    // quality backend that needs a window, so it keeps one unless the recipe asks otherwise and is refused below.
+    const noWindow =
+      validateWindowless(windowless ?? recipe.windowless ?? backend === 'tab-capture') && mode === 'quality';
     if (noWindow && backend !== 'tab-capture') {
       throw Error(`A windowless quality take needs captureBackend "tab-capture" (received "${backend}")`);
     }
@@ -2692,7 +2694,7 @@ export async function createBrowserTakeCapture({
       const warning = browserClosed
         ? `Focus was not returned to ${bundleId} after the take. The capture browser has closed, so the take is not affected.`
         : `Focus was not returned to ${bundleId}: the capture browser may be in front, and clicks can land in the take. ` +
-          'Record with windowless: true to keep it off the screen.';
+          'Record without windowless: false to keep it off the screen.';
       warnings.push(warning);
       console.error(`screen-kit: ${name ? `${name}: ` : ''}${warning}`);
     };

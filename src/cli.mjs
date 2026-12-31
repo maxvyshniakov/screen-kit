@@ -17,13 +17,13 @@ import {
 
 const help = `screen-kit ${VERSION}
 
-screen-kit capture --config screen-kit.config.mjs [--only name,name] [--out dir] [--manifest out/run.json] [--changed] [--windowless]
+screen-kit capture --config screen-kit.config.mjs [--only name,name] [--out dir] [--manifest out/run.json] [--changed] [--windowless true|false]
 screen-kit status --config screen-kit.config.mjs [--manifest out/run.json]
 screen-kit timeline --input event-track.json --out timeline.json [--config screen-kit.config.mjs] [--recipe name] [--video take.mp4] [--color-space srgb|p3]
 screen-kit narrate --input timeline.json --out out/narrated --lang en [--provider gemini|kokoro] [--aligner auto|whisper|gemini|proportional] [--whisper-model path] [--voice Kore] [--style "..."] [--speed 1.1] [--burn-captions]
 screen-kit audio-mix --input timeline.json --out out/audio [--music bed.wav] [--sfx] [--duck-mode envelope|sidechain] [--duck-db -10] [--video demo.mp4] [--out-video demo-mixed.mp4]
 screen-kit preview --input timeline.json --out out/preview [--columns 3] [--width 1280]
-screen-kit run --config demo.mjs --out out/demo [--only name] [--changed] [--manifest out/demo/run.json] [--preview-only] [--reuse-take] [--windowless] [--profiles web-loop] [--color-space srgb|p3] [--verify-cursor] [--cursor-threshold 2] [--cursor-detection #ff00ff|json] [--baseline stills-dir] [--multimodal] [--narration en] [--burn-captions] [--tts-provider gemini|kokoro] [--aligner auto|whisper|gemini|proportional]
+screen-kit run --config demo.mjs --out out/demo [--only name] [--changed] [--manifest out/demo/run.json] [--preview-only] [--reuse-take] [--windowless true|false] [--profiles web-loop] [--color-space srgb|p3] [--verify-cursor] [--cursor-threshold 2] [--cursor-detection #ff00ff|json] [--baseline stills-dir] [--multimodal] [--narration en] [--burn-captions] [--tts-provider gemini|kokoro] [--aligner auto|whisper|gemini|proportional]
 screen-kit review --manifest out/run.json [--out-dir review-out] [--baseline stills-dir] [--update-baselines] [--out review.json] [--verify-cursor]
 screen-kit review --video demo.mp4 [--timeline timeline.json] [--event-track event-track.json] [--baseline stills-dir] [--out-dir review-out] [--out review.json] [--verify-cursor] [--cursor-threshold 2] [--cursor-detection #ff00ff|json] [--multimodal]
 screen-kit render --input take.cast --out demo.webp [--fps 1] [--at 3]

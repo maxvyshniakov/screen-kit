@@ -153,7 +153,7 @@ export default {
     source: 'browser',
     url: 'http://127.0.0.1:3000',
     captureMode: 'quality', // 'quality' (Retina 2x 60fps) or 'headless' (CI)
-    windowless: true,       // record quality takes with no window on the screen (default: a real window behind yours)
+    windowless: true,       // default: quality takes put no window on the screen; false records a real window behind yours
     colorSpace: 'p3',       // 'p3' (Display P3) or 'srgb'
     viewport: [1440, 810],
     fps: 60,
