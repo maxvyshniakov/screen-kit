@@ -3304,8 +3304,44 @@ test('tab-capture MediaRecorder fallback snapshots statsAtStart synchronously be
 });
 
 /**
+ * A clock for page code: its timers fire in order as soon as the event loop is free, and `now` jumps to each one. The
+ * page's waits then take no real time, and which of two timers fires first never depends on how busy the machine is.
+ */
+function createVirtualClock() {
+  let now = 1_000_000;
+  let lastId = 0;
+  let running = false;
+  const timers = [];
+  const runNext = () => {
+    timers.sort((a, b) => a.at - b.at || a.id - b.id);
+    const next = timers.shift();
+    running = Boolean(next);
+    if (!next) return;
+    now = next.at;
+    next.fn();
+    setImmediate(runNext);
+  };
+  return {
+    Date: { now: () => now },
+    setTimeout(fn, ms = 0) {
+      lastId += 1;
+      timers.push({ id: lastId, at: now + ms, fn });
+      if (!running) {
+        running = true;
+        setImmediate(runNext);
+      }
+      return lastId;
+    },
+    clearTimeout(id) {
+      const index = timers.findIndex((timer) => timer.id === id);
+      if (index >= 0) timers.splice(index, 1);
+    },
+  };
+}
+
+/**
  * A fake Chrome window around a captured tab: its bars take height from the tab, and the sharing bar arrives only
- * `sharingBarDelay` ms after the capture starts. Frames keep the tab's proportions inside the requested size, as
+ * `sharingBarDelay` ms of the page's virtual time after the capture starts. Frames keep the tab's proportions inside the requested size, as
  * Chrome's do. `strayFrame` resizes the tab in the middle of the take.
  */
 function createFakeChromeWindow({
@@ -3343,14 +3379,15 @@ function createFakeChromeWindow({
         }
         stop() { this.state = 'inactive'; this.on.stop(); }
       }
+      const clock = createVirtualClock();
       const sandbox = vm.createContext({
-        Promise, Error, Date, Math, Number, Uint8Array, String, setTimeout, clearTimeout, MediaRecorder: Recorder,
+        Promise, Error, Math, Number, Uint8Array, String, ...clock, MediaRecorder: Recorder,
         btoa: (binary) => Buffer.from(binary, 'binary').toString('base64'),
         document: { title: 'page' },
         navigator: { mediaDevices: { async getDisplayMedia() {
           state.capturing = true;
-          setTimeout(() => { state.barShown = true; }, sharingBarDelay);
-          setTimeout(() => { stats.totalFrames = 1; }, firstFrameDelay);
+          clock.setTimeout(() => { state.barShown = true; }, sharingBarDelay);
+          clock.setTimeout(() => { stats.totalFrames = 1; }, firstFrameDelay);
           return stream;
         } } },
       });
