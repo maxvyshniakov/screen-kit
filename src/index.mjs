@@ -32,6 +32,8 @@ export {
   computeFrameScene,
   projectViewportToRender,
   screenToRender,
+  sampleLensFocus,
+  computeLensAtTime,
 } from './timeline-scene.mjs';
 export {
   TIMELINE_VERSION,
@@ -48,6 +50,10 @@ export {
   OUTPUT_FORMATS,
   SAFE_OUTPUT_ID_RE,
   STEP_CAMERA_FOCUSES,
+  STAGE_COLORS,
+  AUDIO_TIMBRES,
+  AUDIO_CUES,
+  AUDIO_CUE_EMPHASES,
   DEFAULT_STEP_CAMERA_LEAD,
   DEFAULT_STEP_CAMERA_HOLD,
   DEFAULT_STEP_CAMERA_EASING,
@@ -56,6 +62,8 @@ export {
   findUpperBoundIndex,
   sampleCamera,
   cameraViewportRect,
+  cameraAffineMatrix,
+  isLensActive,
   portraitBaseDimensions,
   sampleCursor,
   compileCursorSamples,
@@ -64,11 +72,13 @@ export {
   projectViewportToScreen,
   validateStepCameraHint,
   validateStepNarration,
+  validateStepSound,
   validateEventTrack,
   validateTimeline,
   validateTimelineDetailed,
   assertValidTimeline,
   compileTimeline,
+  compileAudioCues,
 } from './timeline.mjs';
 export {
   CAPTURE_BACKENDS,

@@ -917,7 +917,7 @@ test('Finding #10 & #11: narrateTimeline retimes verticalKeyframes, preserves cu
           type: 'step',
           index: 0,
           label: 'Step 0',
-          camera: { zoom: 2.0, focus: [200, 200] }, // step hint that custom keyframes should override!
+          camera: { zoom: 2.0, target: [200, 200] }, // step hint that custom keyframes should override!
           narration: 'Stale cached narration from initial capture.',
         },
         {
@@ -1026,6 +1026,32 @@ test('Finding #10 & #11: narrateTimeline retimes verticalKeyframes, preserves cu
       },
     });
     assert.ok(wideNarrated.timeline.camera.keyframes.every((kf) => kf.zoom === 1));
+
+    // A hold inserted into a tilted shot keeps the tilt instead of snapping the page flat.
+    const tilted = { x: 2000, y: 2000, zoom: 1, pitch: 40, yaw: -20 };
+    const tiltedRecipe = {
+      steps: customRecipe.steps,
+      presentation: {
+        stage: { width: 4000, height: 4000 },
+        camera: { outputWidth: 1280, outputHeight: 720, keyframes: [{ t: 0, ...tilted }, { t: 1.5, ...tilted }] },
+      },
+    };
+    const tiltedNarrated = await narrateTimeline({
+      timeline: compileTimeline({ eventTrack, recipe: tiltedRecipe.presentation }),
+      eventTrack,
+      recipe: tiltedRecipe,
+      outDir: join(dir, 'tilted'),
+      padVideo: false,
+      provider: 'kokoro',
+      aligner: 'proportional',
+      ttsRunner: async ({ outputFile }) => {
+        const pcm = makeSinePcm16Buffer({ duration: 1.6, sampleRate: 24000 });
+        await writeFile(outputFile, encodePcm16Wav(pcm, { sampleRate: 24000, channels: 1 }));
+      },
+    });
+    const tiltedKeyframes = tiltedNarrated.timeline.camera.keyframes;
+    assert.ok(tiltedKeyframes.length > 2, 'expected inserted hold keyframes');
+    assert.ok(tiltedKeyframes.every((kf) => kf.pitch === 40 && kf.yaw === -20), JSON.stringify(tiltedKeyframes));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

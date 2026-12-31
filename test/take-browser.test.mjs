@@ -33,7 +33,7 @@ import {
   validateCaptureMode,
   validateEventTrack,
 } from '../src/take-browser.mjs';
-import { compileTimeline, validateTimeline } from '../src/timeline.mjs';
+import { compileAudioCues, compileTimeline, validateTimeline } from '../src/timeline.mjs';
 import { probeVideo } from '../src/video.mjs';
 
 test('validateCaptureMode accepts explicit quality and headless modes and rejects invalid values', () => {
@@ -905,10 +905,20 @@ test('semantic DOM locators ({ selector, role, text, label, offset, nth }) scrol
       recipe: {
         url: 'https://example.test/app',
         viewport: [640, 360],
-        steps: [{ type: 'click', target: { text: 'Quick search' }, camera: { zoom: 0, focus: 'invalid' } }],
+        steps: [{ type: 'click', target: { text: 'Quick search' }, camera: { zoom: 0, target: 'invalid' } }],
       },
     }),
     /Invalid step camera hint/,
+  );
+  await assert.rejects(
+    captureBrowserTake({
+      out: join(dir, 'bad-sound'),
+      captureMode: 'headless',
+      playwright: mockPw,
+      encodeFrames: async () => ({ width: 640, height: 360, fps: 30, duration: 0.2, frames: 6, codec: 'h264', audio: false }),
+      recipe: { url: 'https://example.test/app', viewport: [640, 360], steps: [{ type: 'pause', duration: 0, sound: 'boom' }] },
+    }),
+    /Invalid step sound: steps\[0\]\.sound must be one of/,
   );
 
   const take = await captureBrowserTake({
@@ -942,7 +952,8 @@ test('semantic DOM locators ({ selector, role, text, label, offset, nth }) scrol
           moveDuration: 0.05,
           hold: 0.01,
           label: 'Open Gallery',
-          camera: { zoom: 1.75, focus: 'target', lead: 0.1, hold: 0.2 },
+          camera: { zoom: 1.75, target: 'target', lead: 0.1, hold: 0.2 },
+          sound: 'open',
         },
         // 1: move to text locator with offset [10, -6] -> [370 + 10, 46 - 6] = [380, 40]
         {
@@ -968,7 +979,7 @@ test('semantic DOM locators ({ selector, role, text, label, offset, nth }) scrol
           duration: 0.05,
           releaseHold: 0.01,
           label: 'Drag Row',
-          camera: { zoom: 1.5, focus: 'target' },
+          camera: { zoom: 1.5, target: 'target' },
         },
         // 4: wheel on #drop-slot
         {
@@ -1000,6 +1011,9 @@ test('semantic DOM locators ({ selector, role, text, label, offset, nth }) scrol
           label: 'Type Filter',
           camera: 'wide',
         },
+        // 7: a sound with no press of its own, then 8: an unlabelled key, which leaves no step marker
+        { sound: { cue: 'notify', volume: 0.5 }, duration: 0.01 },
+        { type: 'key', key: 'Enter' },
       ],
     },
   });
@@ -1011,17 +1025,24 @@ test('semantic DOM locators ({ selector, role, text, label, offset, nth }) scrol
 
   // Verify step events preserved exact resolved target coordinates and camera hints
   const stepEvents = take.eventTrackData.events.filter((e) => e.type === 'step');
-  assert.equal(stepEvents.length, 7);
+  assert.equal(stepEvents.length, 8);
   assert.deepEqual(stepEvents[0].target, [160, 160]);
-  assert.deepEqual(stepEvents[0].camera, { zoom: 1.75, focus: 'target', lead: 0.1, hold: 0.2 });
+  assert.deepEqual(stepEvents[0].camera, { zoom: 1.75, target: 'target', lead: 0.1, hold: 0.2 });
   assert.deepEqual(stepEvents[1].target, [380, 40]);
   assert.deepEqual(stepEvents[2].target, [250, 112]);
   assert.deepEqual(stepEvents[3].target, [365, 146]);
-  assert.deepEqual(stepEvents[3].camera, { zoom: 1.5, focus: 'target' });
+  assert.deepEqual(stepEvents[3].camera, { zoom: 1.5, target: 'target' });
   assert.deepEqual(stepEvents[4].target, [480, 210]);
   assert.deepEqual(stepEvents[5].target, [480, 210]);
   assert.deepEqual(stepEvents[6].target, [140, 54]);
   assert.equal(stepEvents[6].camera, 'wide');
+  assert.deepEqual([stepEvents[0].sound, stepEvents[0].interactive], ['open', true]);
+  assert.deepEqual([stepEvents[7].sound, stepEvents[7].interactive], [{ cue: 'notify', volume: 0.5 }, false]);
+  assert.equal('interactive' in stepEvents[1], false);
+  const cues = compileAudioCues(take.eventTrackData);
+  assert.equal(cues[0].cue, 'open');
+  assert.equal(cues[0].t, take.eventTrackData.events.find((e) => e.type === 'pointerdown').t);
+  assert.deepEqual(cues.slice(-2).map(({ cue }) => cue), ['notify', 'select']);
 
   // Verify real pointerdowns landed at exact resolved semantic locator coordinates
   const pointerdowns = take.eventTrackData.events.filter((e) => e.type === 'pointerdown');
@@ -1150,7 +1171,7 @@ test('real headless browser captures clean video take, rich event-track.json, an
         fps: 30,
         steps: [
           { type: 'hover', target: { role: 'button', name: 'Activate', exact: true }, duration: 0.2, label: 'hover button' },
-          { type: 'click', target: { role: 'button', name: 'Activate', exact: true }, hold: 0.06, label: 'click button', camera: { zoom: 1.5, focus: 'target' } },
+          { type: 'click', target: { role: 'button', name: 'Activate', exact: true }, hold: 0.06, label: 'click button', camera: { zoom: 1.5, target: 'target' } },
           { type: 'drag', from: { text: 'Drag', exact: true }, to: [340, 155], duration: 0.25, label: 'drag card', camera: 'wide' },
           { type: 'wheel', target: '#scroller', deltaX: 160, deltaY: 0, phase: 'changed', label: 'wheel scroll' },
           { type: 'gesture', kind: 'scroll', target: '#scroller', deltaX: -240, deltaY: 0, duration: 0.25, settle: 0.15, label: 'trackpad scroll' },

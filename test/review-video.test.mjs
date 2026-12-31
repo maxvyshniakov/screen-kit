@@ -1185,7 +1185,7 @@ test('automated pixel-level cursor verification (--verify-cursor & verifyRendere
           index: 1,
           label: 'Zoomed & panned click',
           target: [220, 95],
-          camera: { zoom: 2.0, focus: 'target', lead: 0.25, hold: 0.25 },
+          camera: { zoom: 2.0, target: 'target', lead: 0.25, hold: 0.25 },
         },
         { t: 0.58, type: 'pointerup', x: 220, y: 95, button: 'left' },
         { t: 0.9, type: 'pointermove', x: 160, y: 110 },

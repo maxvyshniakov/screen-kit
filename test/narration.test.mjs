@@ -1168,7 +1168,7 @@ test('screen-kit narrate CLI and screen-kit run --narration en render muxed-audi
           index: 0,
           label: 'Focus Card',
           target: [80, 90],
-          camera: { zoom: 1.5, focus: 'target', lead: 0.1, hold: 0.2 },
+          camera: { zoom: 1.5, target: 'target', lead: 0.1, hold: 0.2 },
           narration: {
             en: 'Click the primary metric card.',
             ru: 'Нажмите на карточку метрики.',
@@ -1331,7 +1331,7 @@ test('screen-kit narrate CLI and screen-kit run --narration en render muxed-audi
               moveDuration: 0.04,
               hold: 0.02,
               label: 'Select Node',
-              camera: { zoom: 1.6, focus: 'target', lead: 0.1, hold: 0.15 },
+              camera: { zoom: 1.6, target: 'target', lead: 0.1, hold: 0.15 },
               narration: 'Select the active node on stage.',
             },
             {

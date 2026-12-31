@@ -175,7 +175,7 @@ export default {
         {
           type: 'click',
           target: { role: 'button', name: 'New Workflow' },
-          camera: { zoom: 1.25, focus: 'target', clampToWindow: true },
+          camera: { zoom: 1.25, target: 'target', clampToWindow: true },
           narration: {
             en: 'Click any action card to inspect and configure its parameters.',
             uk: 'Натисніть на будь-яку картку дії, щоб налаштувати її параметри.',
@@ -299,7 +299,7 @@ recipes: {
   finger while it still moves (a flick), `minimum-jerk` and `ease-out` stop it first.
 - A long-press path resolves each point when the finger heads for it, so a point may name an element that appears on
   the way (a month that turned while the finger held at an edge). A leg's `hold` keeps the finger still there.
-- Every step takes `label`, `camera` and `narration` like the mouse steps. The event track records `input: 'touch'`,
+- Every step takes `label`, `camera`, `narration` and `sound` like the mouse steps. The event track records `input: 'touch'`,
   pointer events with `pointerType: 'touch'`, a `swipe` gesture per swipe and a `drag` gesture per long-press drag.
 - The timeline draws a finger instead of the arrow (`overlays.cursor.style` defaults to `'finger'`): a soft translucent
   circle while touching, with a short trail while it moves, that swells and fades when lifted. Taps keep their ripples;

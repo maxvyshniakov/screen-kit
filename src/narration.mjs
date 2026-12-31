@@ -2500,6 +2500,8 @@ function retimeCameraKeyframesWithHolds(origCamera, scheduledSteps) {
       Math.abs(prev.x - kf.x) < EPS &&
       Math.abs(prev.y - kf.y) < EPS &&
       Math.abs(prev.zoom - kf.zoom) < EPS &&
+      Math.abs((prev.pitch ?? 0) - (kf.pitch ?? 0)) < EPS &&
+      Math.abs((prev.yaw ?? 0) - (kf.yaw ?? 0)) < EPS &&
       prev.easing === kf.easing
     ) {
       return;
@@ -2523,6 +2525,10 @@ function retimeCameraKeyframesWithHolds(origCamera, scheduledSteps) {
 
     if (step.padDuration > 1e-4) {
       const pose = sampleCamera(origCamera, cutoff);
+      const tilt = {
+        ...(pose.pitch !== 0 ? { pitch: pose.pitch } : {}),
+        ...(pose.yaw !== 0 ? { yaw: pose.yaw } : {}),
+      };
       const holdStartT = round(cutoff + step.shiftBefore, 4);
       const holdEndT = round(holdStartT + step.padDuration, 4);
       pushKf({
@@ -2530,6 +2536,7 @@ function retimeCameraKeyframesWithHolds(origCamera, scheduledSteps) {
         x: pose.x,
         y: pose.y,
         zoom: pose.zoom,
+        ...tilt,
         easing: out.length === 0 ? 'linear' : 'ease-in-out',
       });
       pushKf({
@@ -2537,6 +2544,7 @@ function retimeCameraKeyframesWithHolds(origCamera, scheduledSteps) {
         x: pose.x,
         y: pose.y,
         zoom: pose.zoom,
+        ...tilt,
         easing: 'linear',
       });
     }

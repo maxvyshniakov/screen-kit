@@ -50,6 +50,8 @@ test('root entry point re-exports timeline compiler and helpers', () => {
   assert.equal(rootApi.compileTimeline, compileTimeline);
   assert.equal(rootApi.validateTimeline, validateTimeline);
   assert.equal(rootApi.sampleCamera, sampleCamera);
+  assert.equal(rootApi.compileAudioCues, compileAudioCues);
+  assert.equal(rootApi.sampleLensFocus, sampleLensFocus);
   assert.equal(rootApi.projectViewportToScreen, projectViewportToScreen);
 });
 
@@ -1140,6 +1142,11 @@ test('fadeIn and fadeOut dip to the ground around a cut and only fit the edges o
     makeCinematicTimeline({ keyframes: [0, 1, 2].map((t) => ({ t, ...at, ...fades[t] })) });
   assert.throws(() => withFade({ 1: { fadeIn: 0.2 } }), /fadeIn is only allowed on the keyframe that opens a shot/);
   assert.throws(() => withFade({ 1: { fadeOut: 0.2 } }), /fadeOut is only allowed on the keyframe that closes a shot/);
+  // Only the last of several keyframes at one time is ever shown.
+  const cutTo = (first, second) =>
+    makeCinematicTimeline({ keyframes: [{ t: 0, ...at }, { t: 1, ...at }, { t: 1, ...at, ...first }, { t: 1, ...at, ...second }, { t: 2, ...at }] });
+  assert.throws(() => cutTo({ fadeIn: 0.2 }, {}), /keyframes\[2\]\.fadeIn is only allowed/);
+  assert.doesNotThrow(() => cutTo({}, { fadeIn: 0.2 }));
   assert.throws(() => withFade({ 0: { fadeIn: -1 } }), /fadeIn must be a non-negative/);
 });
 
@@ -1196,7 +1203,15 @@ test('the lens keeps the band around the focus sharp and scales with the output'
   );
   // Widths add up as squares to the widest radius.
   closeTo(Math.sqrt(scene.layers.reduce((sum, layer) => sum + layer.ownBlur ** 2, 0)), 23, 'total blur');
-  assert.match(scene.haze, /rgb\(15 23 42 \/ 0\.82\) 1110\.00px\)$/);
+  assert.match(scene.haze, /rgb\(15 23 42 \/ 0\.82\) 1060\.00px\)$/);
+
+  // Haze starts outside the sharp band however wide it is; the default band keeps 220/760 and 330/900.
+  const hazeStops = (band) => {
+    const { at, haze } = computeFrameScene(makeCinematicTimeline({ lens: { ...lens, band } }), { frame: 0 }).lens;
+    return [...haze.matchAll(/(-?[\d.]+)px/g)].map((match) => Math.round(Number(match[1]) - at));
+  };
+  assert.deepEqual(hazeStops(150), [-900, -330, 220, 760]);
+  assert.deepEqual(hazeStops(400), [-1150, -580, 470, 1010]);
 
   const doubled = computeFrameScene(timeline, { frame: 0, width: 3200, height: 1800 }).lens;
   closeTo(doubled.at, 700, 'focus at 2x');
@@ -1211,6 +1226,13 @@ test('the lens keeps the band around the focus sharp and scales with the output'
   const named = structuredClone(timeline);
   named.stage.background.color = 'white';
   assert.match(computeFrameScene(named, { frame: 0 }).lens.vignette, /color-mix\(in srgb, white 90%, transparent\)/);
+
+  const malformed = structuredClone(timeline);
+  malformed.stage.background.color = 'rgb(1.2.3, 4, 5)';
+  assert.doesNotMatch(computeFrameScene(malformed, { frame: 0 }).lens.haze, /NaN/);
+  const unset = structuredClone(timeline);
+  delete unset.stage.background.color;
+  assert.equal(computeFrameScene(unset, { frame: 0 }).lens.haze, scene.haze);
 
   for (const off of [{ blur: 0 }, { enabled: false }]) {
     assert.equal(computeFrameScene(makeCinematicTimeline({ lens: { ...lens, ...off } }), { frame: 0 }).lens, null);
@@ -1274,6 +1296,31 @@ test('compileAudioCues scores typed characters, navigation keys and clicks, with
   assert.match(bad(4), /sound must be a cue name/);
 });
 
+test('a step sound stays with its own step and does not disturb the typing variation', () => {
+  const cuesFor = (events) =>
+    compileAudioCues(makeFixtureEventTrack({ events })).map(({ t, cue, pitch }) => [t, cue, ...(pitch === undefined ? [] : [pitch])]);
+  const press = (t, key, extra) => ({ t, type: 'key', key, action: 'press', ...extra });
+
+  // A step that made no press plays at its marker; the later unmarked click keeps its tap.
+  const click = { t: 2, type: 'pointerdown', x: 1, y: 1, button: 'left' };
+  assert.deepEqual(cuesFor([{ t: 1, type: 'step', index: 0, sound: 'notify', interactive: false }, click]), [[1, 'notify'], [2, 'tap']]);
+  assert.deepEqual(cuesFor([{ t: 1, type: 'step', index: 0, sound: 'open', interactive: true }, click]), [[2, 'open']]);
+  // A key without a cue of its own still takes the sound.
+  assert.deepEqual(
+    cuesFor([{ t: 1, type: 'step', index: 0, sound: 'close', interactive: true }, press(1.5, 'Escape'), click]),
+    [[1.5, 'close'], [2, 'tap']]
+  );
+  // The replaced first character does not use up a variation: the next one starts the cycle.
+  assert.deepEqual(
+    cuesFor([{ t: 1, type: 'step', index: 0, sound: 'toggle' }, ...['a', 'b', 'c'].map((key, i) => press(2 + i, key, { typing: true }))]),
+    [[2, 'toggle'], [3, 'type', 0], [4, 'type', 0.7]]
+  );
+  assert.match(
+    validateEventTrack(makeFixtureEventTrack({ events: [{ t: 0, type: 'step', index: 0, interactive: 'yes' }] })).errors.join(),
+    /interactive must be a boolean/
+  );
+});
+
 test('compileTimeline scores the take only when asked, and an explicit cue list is the whole score', () => {
   const eventTrack = makeFixtureEventTrack();
   const audio = (recipeAudio) => compileTimeline({ eventTrack, recipe: { audio: recipeAudio } }).audio;
@@ -1291,6 +1338,8 @@ test('compileTimeline scores the take only when asked, and an explicit cue list 
   ]);
 
   assert.throws(() => audio({ timbre: 'brass' }), /audio\.timbre must be one of/);
+  assert.throws(() => audio({ cues: [{ t: 0, cue: 'tap', pitch: 25 }] }), /pitch must be between -24 and 24/);
+  assert.doesNotThrow(() => audio({ cues: [{ t: 0, cue: 'tap', pitch: -24 }] }));
   assert.throws(() => audio({ cues: 'all' }), /audio\.cues must be an array/);
   assert.throws(() => audio({ cues: [{ t: 0, cue: 'boom' }] }), /cues\[0\]\.cue must be one of/);
   assert.throws(() => audio({ cues: [{ t: -1, cue: 'tap' }] }), /cues\[0\]\.t/);

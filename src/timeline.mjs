@@ -64,6 +64,8 @@ export const AUDIO_CUE_EMPHASES = ['subtle', 'normal', 'strong'];
 export const STAGE_COLORS = ['source', 'mono'];
 export const MAX_CAMERA_PITCH = 80;
 export const MAX_CAMERA_YAW = 180;
+/** Largest `audio.cues[].pitch` shift, in semitones either way. */
+export const MAX_CUE_PITCH = 24;
 /** Optical lens defaults: blur px per px of distance, sharp half-band (px), near-side factor, axis (deg). */
 export const DEFAULT_LENS_BLUR = 0.05;
 export const DEFAULT_LENS_BAND = 150;
@@ -448,8 +450,9 @@ function checkKeyframeShotFields(pushIssue, prefix, keyframes, index) {
   // A fade anywhere but at the edge of a shot would never be drawn, so it is an authoring mistake.
   const continuesPrevious = index > 0 && keyframes[index - 1]?.t < kf.t;
   const continuesNext = keyframes[index + 1]?.t > kf.t;
-  if (kf.fadeIn > 0 && continuesPrevious) {
-    fail('fadeIn', 'is only allowed on the keyframe that opens a shot (the first one, or the one after a cut)');
+  const shadowedByNext = keyframes[index + 1]?.t === kf.t;
+  if (kf.fadeIn > 0 && (continuesPrevious || shadowedByNext)) {
+    fail('fadeIn', 'is only allowed on the keyframe that opens a shot (the first one, or the last one at the time of a cut)');
   }
   if (kf.fadeOut > 0 && (continuesNext || !continuesPrevious)) {
     fail('fadeOut', 'is only allowed on the keyframe that closes a shot (the last one, or the one before a cut) and needs an earlier keyframe in that shot');
@@ -558,7 +561,9 @@ function checkAudioCues(pushIssue, audio) {
     if (cue.emphasis !== undefined && !AUDIO_CUE_EMPHASES.includes(cue.emphasis)) {
       fail('emphasis', `must be one of ${AUDIO_CUE_EMPHASES.join(', ')}`);
     }
-    if (cue.pitch !== undefined && !isFiniteNumber(cue.pitch)) fail('pitch', 'must be a finite number');
+    if (cue.pitch !== undefined && !(isFiniteNumber(cue.pitch) && Math.abs(cue.pitch) <= MAX_CUE_PITCH)) {
+      fail('pitch', `must be between -${MAX_CUE_PITCH} and ${MAX_CUE_PITCH} semitones`);
+    }
     if (cue.pan !== undefined && !(isFiniteNumber(cue.pan) && Math.abs(cue.pan) <= 1)) fail('pan', 'must be between -1 and 1');
     if (cue.volume !== undefined && !isCueVolume(cue.volume)) fail('volume', 'must be between 0 and 2');
   });
@@ -936,6 +941,9 @@ export function validateEventTrack(eventTrack) {
         }
         if (event.sound !== undefined) {
           errors.push(...validateStepSound(event.sound, `${prefix}.sound`).errors);
+        }
+        if (event.interactive !== undefined && typeof event.interactive !== 'boolean') {
+          errors.push(`${prefix}.interactive must be a boolean`);
         }
         break;
     }
@@ -2428,9 +2436,14 @@ function compileLens(lens) {
   };
 }
 
+/** Whether an event is an input a step's `sound` can land on: a press of a button, finger or key. */
+export function isStepActionEvent(event) {
+  return event.type === 'pointerdown' || (event.type === 'key' && event.action !== 'up');
+}
+
 function defaultCueForEvent(event, typedCount) {
   if (event.type === 'pointerdown') return { cue: 'tap', emphasis: 'subtle' };
-  if (event.type !== 'key' || event.action === 'up') return null;
+  if (!isStepActionEvent(event)) return null;
   if (event.typing === true) {
     return {
       cue: 'type',
@@ -2446,8 +2459,10 @@ function defaultCueForEvent(event, typedCount) {
  * Compile semantic UI sound cues `[{ t, cue, emphasis?, pitch?, pan?, volume? }]` from an Event
  * Track v1 payload. Typed characters, which the keystroke overlay leaves out, are included.
  *
- * A step's `sound` replaces the first default cue before the next step, at that cue's own time, so
- * the sound lands on the click and not on the step marker. A step without one plays it at `step.t`.
+ * A step's `sound` lands on the step's first press (button, finger or key), in place of any default
+ * cue there, and not on the step marker. A step marked `interactive: false` made no press, so its
+ * sound plays at `step.t` and leaves the presses of later, unmarked steps alone. Without that field
+ * the step owns every press up to the next step marker.
  * `options.duration` (default: the recorded video's) drops cues at or after the end of the take.
  */
 export function compileAudioCues(eventTrack, { duration = eventTrack?.video?.duration } = {}) {
@@ -2475,19 +2490,23 @@ export function compileAudioCues(eventTrack, { duration = eventTrack?.video?.dur
           emphasis: emphasis ?? 'subtle',
           ...(volume !== undefined ? { volume } : {}),
         };
+        if (event.interactive === false) flushPendingSound();
       }
+      continue;
+    }
+    if (pendingSound && isStepActionEvent(event)) {
+      cues.push({ ...pendingSound, t: roundTime(event.t) });
+      pendingSound = null;
       continue;
     }
     const defaultCue = defaultCueForEvent(event, typedCount);
     if (!defaultCue) continue;
     if (defaultCue.cue === 'type') typedCount += 1;
-    cues.push({ ...(pendingSound ?? defaultCue), t: roundTime(event.t) });
-    pendingSound = null;
+    cues.push({ t: roundTime(event.t), ...defaultCue });
   }
   flushPendingSound();
 
   return cues
-    .map(({ t, ...rest }) => ({ t, ...rest }))
     .filter((cue) => !isPositiveNumber(duration) || cue.t < duration)
     .sort((a, b) => a.t - b.t);
 }

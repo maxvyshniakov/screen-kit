@@ -723,9 +723,9 @@ export function projectViewportToRender(
  * the layers below already blurred, and widths add up as squares, so each layer only adds the rest.
  */
 const LENS_RADII = [0.5, 1, 1.6, 2.4, 3.4, 4.7, 6.3, 8.3, 10.8, 14, 18, 23];
-/** Haze ramps `[start px, end px, opacity]` measured from the focus, on the far and the near side. */
-const LENS_HAZE_FAR = [220, 760, 0.82];
-const LENS_HAZE_NEAR = [330, 900, 0.6];
+/** Haze ramps `[start px, end px, opacity]` measured from the edge of the sharp band, far and near side. */
+const LENS_HAZE_FAR = [70, 610, 0.82];
+const LENS_HAZE_NEAR = [180, 750, 0.6];
 
 /** Return `(alpha) => CSS colour` for the ground colour, whatever notation it is written in. */
 function groundColorWithAlpha(color) {
@@ -737,6 +737,7 @@ function groundColorWithAlpha(color) {
   } else {
     const match = /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)\s*(?:[,/][^)]*)?\)$/i.exec(color.trim());
     if (match) rgb = match.slice(1, 4).map(Number);
+    if (!rgb?.every(Number.isFinite)) rgb = null;
   }
   return rgb
     ? (alpha) => `rgb(${rgb.join(' ')} / ${alpha})`
@@ -804,7 +805,7 @@ export function computeLensAtTime(timeline, t, renderWidth, renderHeight, camera
     };
   });
 
-  const ground = groundColorWithAlpha(timeline.stage.background.color);
+  const ground = groundColorWithAlpha(computeStageBackground(timeline.stage.background).fallbackColor);
   const [farStart, farEnd, farAlpha] = LENS_HAZE_FAR;
   const [nearStart, nearEnd, nearAlpha] = LENS_HAZE_NEAR;
   return {
@@ -814,8 +815,8 @@ export function computeLensAtTime(timeline, t, renderWidth, renderHeight, camera
     at,
     layers,
     haze:
-      `linear-gradient(${angle}deg, ${ground(nearAlpha)} ${stop(-nearEnd)}, ${ground(0)} ${stop(-nearStart)}, ` +
-      `${ground(0)} ${stop(farStart)}, ${ground(farAlpha)} ${stop(farEnd)})`,
+      `linear-gradient(${angle}deg, ${ground(nearAlpha)} ${stop(-band - nearEnd)}, ${ground(0)} ${stop(-band - nearStart)}, ` +
+      `${ground(0)} ${stop(band + farStart)}, ${ground(farAlpha)} ${stop(band + farEnd)})`,
     vignette: `radial-gradient(ellipse 100% 100% at 50% 50%, ${ground(0)} 42%, ${ground(0.9)} 80%)`,
   };
 }

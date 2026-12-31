@@ -1581,8 +1581,9 @@ test('headless Remotion renders a tilted shot with a depth-of-field lens, cut fa
     }
 
     // The first frame after a cut with a fade is the bare ground, cursor included.
+    // Haze and vignette blend ground over ground, and each may round one 8-bit level away from it.
     const cutPixels = await sharp(cut.file).removeAlpha().raw().toBuffer();
-    assert.ok(cutPixels.every((value, i) => Math.abs(value - ground[i % 3]) <= 1), 'cut frame is not the flat ground');
+    assert.ok(cutPixels.every((value, i) => Math.abs(value - ground[i % 3]) <= 2), 'cut frame is not the flat ground');
 
     // The same timeline encodes as video.
     const video = await renderTimeline({ timeline: lensTimeline, out: join(workDir, 'tilt.mp4') });
