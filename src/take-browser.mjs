@@ -16,6 +16,8 @@ import {
   validateEventTrack as checkEventTrackSchema,
   validateStepCameraHint,
   validateStepNarration,
+  validateStepSound,
+  isStepActionEvent,
 } from './timeline.mjs';
 
 export { resolveChromiumExecutable };
@@ -3161,6 +3163,14 @@ export async function createBrowserTakeCapture({
           }
         }
 
+        const stepSound = rawStep.sound;
+        if (stepSound !== undefined) {
+          const soundCheck = validateStepSound(stepSound, `steps[${stepIndex}].sound`);
+          if (!soundCheck.ok) {
+            throw Error(`Invalid step sound: ${soundCheck.errors.join('; ')}`);
+          }
+        }
+
         const kind = rawStep.type
           ?? (rawStep.tap !== undefined ? 'tap'
             : rawStep.click !== undefined ? 'click'
@@ -3172,7 +3182,7 @@ export async function createBrowserTakeCapture({
             : rawStep.text !== undefined ? 'type'
             : rawStep.pause !== undefined || rawStep.wait !== undefined ? 'pause'
             : rawStep.eval !== undefined ? 'eval'
-            : stepNarration !== undefined ? (rawStep.duration !== undefined ? 'pause' : 'step')
+            : stepNarration !== undefined || stepSound !== undefined ? (rawStep.duration !== undefined ? 'pause' : 'step')
             : null);
 
         if (touch && MOUSE_STEPS.has(kind)) {
@@ -3200,8 +3210,10 @@ export async function createBrowserTakeCapture({
           stepLabel !== undefined ||
           stepCamera !== undefined ||
           stepNarration !== undefined ||
+          stepSound !== undefined ||
           kind === 'step';
         let stepEmitted = false;
+        let stepEventIndex = -1;
         const emitStepMarker = (resolvedTarget = null) => {
           if (stepEmitted || !shouldEmitStep) return;
           stepEmitted = true;
@@ -3210,6 +3222,7 @@ export async function createBrowserTakeCapture({
           const normalizedLabel = rawLabel !== undefined
             ? (String(rawLabel).trim() || `step-${resolvedIndex}`)
             : `step-${resolvedIndex}`;
+          stepEventIndex = events.length;
           emit({
             type: 'step',
             index: resolvedIndex,
@@ -3217,6 +3230,7 @@ export async function createBrowserTakeCapture({
             ...(resolvedTarget ? { target: [roundCoord(resolvedTarget[0]), roundCoord(resolvedTarget[1])] } : {}),
             ...(stepCamera !== undefined ? { camera: structuredClone(stepCamera) } : {}),
             ...(stepNarration !== undefined ? { narration: structuredClone(stepNarration) } : {}),
+            ...(stepSound !== undefined ? { sound: structuredClone(stepSound) } : {}),
           });
         };
 
@@ -3809,6 +3823,11 @@ export async function createBrowserTakeCapture({
           }
           default:
             throw Error(`Unknown browser take step: ${JSON.stringify(rawStep)}`);
+        }
+
+        // Unlabelled steps leave no marker, so record whether the sound has a press of its own to land on.
+        if (stepSound !== undefined && stepEventIndex >= 0) {
+          events[stepEventIndex].interactive = events.slice(stepEventIndex + 1).some(isStepActionEvent);
         }
       }
 
