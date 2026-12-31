@@ -7,6 +7,7 @@
 - A `tab-capture` take now ends on the last frame the page painted. That frame used to be dropped, so a take could freeze on the one before it, and a page that painted only once failed with `no video stream` (#35).
 - Quality takes can be recorded without a window: `windowless: true` in a recipe or `defaults`, or `--windowless` for `capture` and `run`. Nothing appears on the screen or takes focus, and takes stay at 60 fps and full scale. A window stays the default (#36).
 - When macOS refuses to hand focus back after a quality take opens its window, the take now says so on stderr and in `warnings` in `run.json`. Before, a failed handback was silent (#36).
+- `run.json` entries from `screen-kit run` record how the take was captured in preview runs too: `captureBackend`, `windowless`, `warnings`, `rawFps` and `rawCapture`, also when the take is reused (#36).
 
 ## 0.4.1 - 2026-12-10
 

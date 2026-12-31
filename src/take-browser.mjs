@@ -3871,6 +3871,7 @@ export async function createBrowserTakeCapture({
           capture: rawCapture,
         },
         startedAt,
+        ...(warnings.length > 0 ? { warnings } : {}),
         events,
       };
       const serializedTrack = serializeEventTrack(eventTrackData);
@@ -3891,6 +3892,7 @@ export async function createBrowserTakeCapture({
         eventTrackData,
         captureMode: mode,
         captureBackend: backend,
+        ...(noWindow ? { windowless: true } : {}),
         viewport,
         width: encoded.width,
         height: encoded.height,

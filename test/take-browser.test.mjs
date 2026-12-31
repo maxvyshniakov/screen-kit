@@ -3519,6 +3519,7 @@ test('a refused focus handback is reported once on stderr and in the take warnin
   const { result } = await takeInFakeWindow(t, createFakeChromeWindow(), { viewport: [1000, 600] }, { focusController });
   const take = await result;
   assert.equal(take.warnings.length, 1);
+  assert.deepEqual(take.eventTrackData.warnings, take.warnings);
   assert.match(take.warnings[0], /Focus was not returned to com\.example\.Editor/);
   assert.equal(printed.mock.callCount(), 1);
   assert.match(printed.mock.calls[0].arguments[0], /^screen-kit: Focus was not returned to com\.example\.Editor/);
