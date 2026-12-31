@@ -134,12 +134,13 @@ separate motion model or breaking real-video capture:
   cuts never remap take time (pacing is controlled via recipe `hold`/`pause`). Tilted keyframes
   require a `solid` stage background and are rejected on portrait 9:16 outputs in v1. The legacy
   step-camera `focus` alias is removed in favor of `target`, reserving `focus` for the optical lens.
-- **Optical DoF lens:** optional `camera.lens` (`{ blur, band, focus: [{ t, target }] }`, with
-  `target: 'pointer' | [vx, vy]`) renders a 12-layer quadrature `backdrop-filter: blur()` stack
-  plus atmospheric haze and vignette into the solid ground (~2.3× frame cost, 100% deterministic
-  across repeated renders). Cursor and click ripples render below the lens (projected via the 2×2
-  affine camera matrix so screen-space cursor accuracy stays within 2 px); HUD pills and captions
-  render above the lens.
+- **Optical DoF lens:** optional `camera.lens` (`{ blur, band, angle, focus: [{ t, target }] }`,
+  with `target: 'pointer' | [vx, vy]`; `angle: 'auto'`, the default, turns the blur axis with the
+  tilted rows so the row in focus is equally sharp from end to end, and a number of degrees fixes it
+  to the frame) renders a 12-layer quadrature `backdrop-filter: blur()` stack plus atmospheric haze
+  and vignette into the solid ground (~2.3× frame cost, 100% deterministic across repeated renders).
+  Cursor and click ripples render below the lens (projected via the 2×2 affine camera matrix so
+  screen-space cursor accuracy stays within 2 px); HUD pills and captions render above the lens.
 - **Sharpness budget:** video takes are rasterized at `deviceScaleFactor` (2–4×); upsampling factor
   `outputWidth / (visibleCssWidth * deviceScaleFactor)` is checked by the linter (warn > 1.25×,
   error > 2×). Optional `stage.color: 'source' | 'mono'` applies `grayscale(1)` on the outer stage.

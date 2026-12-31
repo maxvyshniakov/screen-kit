@@ -1240,6 +1240,44 @@ test('the lens keeps the band around the focus sharp and scales with the output'
   assert.equal(computeFrameScene(makeCinematicTimeline(), { frame: 0 }).lens, null);
 });
 
+test('the lens axis follows the tilted rows, so a row is equally sharp from end to end', () => {
+  // Signed distance of a viewport point from the focus, along the lens axis, in output px.
+  const depthOf = (timeline, t, point) => {
+    const { lens, renderWidth, renderHeight } = computeFrameScene(timeline, { frame: t * 60, fps: 60 });
+    const at = projectViewportToRender(...point, timeline, t, renderWidth, renderHeight);
+    const rad = (lens.angle * Math.PI) / 180;
+    return (at.x - lens.focus.x) * Math.sin(rad) - (at.y - lens.focus.y) * Math.cos(rad);
+  };
+  const row = [[220, 405], [1220, 405]];
+  const make = (lens = {}) =>
+    makeCinematicTimeline({
+      keyframes: [
+        { t: 0, x: 2000, y: 1500, zoom: 1, pitch: 40, yaw: -24 },
+        { t: 1, x: 2000, y: 1500, zoom: 1, pitch: 30, yaw: 16, easing: 'linear' },
+        { t: 2, x: 2000, y: 1500, zoom: 1, easing: 'linear' },
+      ],
+      lens: { focus: [{ t: 0, target: [720, 405] }], ...lens },
+    });
+
+  const timeline = make();
+  assert.equal(timeline.camera.lens.angle, 'auto');
+  for (const t of [0, 0.25, 0.5, 1, 1.5]) {
+    for (const point of row) closeTo(depthOf(timeline, t, point), 0, `row end at ${t} s`);
+    // Rows above the focus lie on the far side, rows below on the near side.
+    assert.ok(depthOf(timeline, t, [720, 305]) > 50, `row above at ${t} s`);
+    assert.ok(depthOf(timeline, t, [720, 505]) < -50, `row below at ${t} s`);
+  }
+  // A fixed angle stays fixed to the output frame, whatever the camera does.
+  const fixed = make({ angle: 0 });
+  assert.equal(computeFrameScene(fixed, { frame: 0 }).lens.angle, 0);
+  assert.ok(Math.abs(depthOf(fixed, 0, row[0])) > 100);
+  // Without yaw the axis is vertical at any pitch.
+  assert.equal(computeFrameScene(makeCinematicTimeline({
+    keyframes: [{ t: 0, x: 2000, y: 1500, zoom: 1, pitch: 40 }],
+    lens: { focus: [{ t: 0, target: [720, 405] }] },
+  }), { frame: 0 }).lens.angle, 0);
+});
+
 test('camera.lens is validated only as far as it is used', () => {
   const focus = [{ t: 0, target: 'pointer' }];
   const build = (lens, recipe) => () => makeCinematicTimeline({ lens }, recipe);
@@ -1251,6 +1289,8 @@ test('camera.lens is validated only as far as it is used', () => {
   assert.throws(build({ focus: [{ t: 0, target: 'pointer', easing: 'bounce' }] }), /easing must be one of/);
   assert.throws(build({ focus, blur: -1 }), /lens\.blur/);
   assert.throws(build({ focus, near: 0.01 }), /lens\.near/);
+  assert.throws(build({ focus, angle: 'row' }), /lens\.angle must be "auto" or a finite number of degrees/);
+  assert.doesNotThrow(build({ focus, angle: 'auto' }));
   const gradient = { type: 'gradient', stops: [{ color: '#000', offset: 0 }, { color: '#fff', offset: 1 }] };
   const onGradient = { stage: { width: 4000, height: 3000, background: gradient } };
   assert.throws(build({ focus }, onGradient), /lens needs timeline\.stage\.background\.type "solid"/);

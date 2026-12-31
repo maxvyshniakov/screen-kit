@@ -66,11 +66,11 @@ export const MAX_CAMERA_PITCH = 80;
 export const MAX_CAMERA_YAW = 180;
 /** Largest `audio.cues[].pitch` shift, in semitones either way. */
 export const MAX_CUE_PITCH = 24;
-/** Optical lens defaults: blur px per px of distance, sharp half-band (px), near-side factor, axis (deg). */
+/** Optical lens defaults: blur px per px of distance, sharp half-band (px), near-side factor, axis (`auto` or deg). */
 export const DEFAULT_LENS_BLUR = 0.05;
 export const DEFAULT_LENS_BAND = 150;
 export const DEFAULT_LENS_NEAR = 0.85;
-export const DEFAULT_LENS_ANGLE = 0;
+export const DEFAULT_LENS_ANGLE = 'auto';
 export const MIN_LENS_NEAR = 0.05;
 export const STEP_CAMERA_FOCUSES = ['target', 'pointer', 'window'];
 export const DEFAULT_STEP_CAMERA_LEAD = 1.3;
@@ -284,6 +284,15 @@ export function cameraAffineMatrix({ zoom, pitch = 0, yaw = 0 }) {
   const cg = Math.cos((yaw * Math.PI) / 180);
   const sg = Math.sin((yaw * Math.PI) / 180);
   return [zoom * cg, zoom * sg * tip, -zoom * sg, zoom * cg * tip].map(normalizeZero);
+}
+
+/**
+ * Angle, in degrees clockwise, at which the camera shows the stage's horizontal rows on screen: `yaw`
+ * turns them and `pitch` flattens the turn.
+ */
+export function cameraRowAngle(sample) {
+  const [a, b] = cameraAffineMatrix(sample);
+  return normalizeZero((Math.atan2(b, a) * 180) / Math.PI);
 }
 
 /** Half width and height, in stage px, of the box around everything the output frame shows. */
@@ -505,7 +514,9 @@ function checkCameraLens(pushIssue, lens, stage) {
   if (lens.near !== undefined && !(isFiniteNumber(lens.near) && lens.near >= MIN_LENS_NEAR)) {
     fail(`${prefix}.near`, `must be a finite number >= ${MIN_LENS_NEAR}`);
   }
-  if (lens.angle !== undefined && !isFiniteNumber(lens.angle)) fail(`${prefix}.angle`, 'must be a finite number of degrees');
+  if (lens.angle !== undefined && lens.angle !== 'auto' && !isFiniteNumber(lens.angle)) {
+    fail(`${prefix}.angle`, 'must be "auto" or a finite number of degrees');
+  }
 
   const active = isLensActive(lens);
   if (active && stage?.background?.type !== 'solid') fail(prefix, 'needs timeline.stage.background.type "solid"');

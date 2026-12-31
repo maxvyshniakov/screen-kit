@@ -7,6 +7,7 @@ import {
   TOUCH_LIFT_DURATION,
   applyEasing,
   cameraAffineMatrix,
+  cameraRowAngle,
   cameraViewportRect,
   findUpperBoundIndex,
   isLensActive,
@@ -770,6 +771,8 @@ export function sampleLensFocus(timeline, t) {
 /**
  * Compute the depth-of-field lens at `t`, or `null` when `camera.lens` draws nothing. Depth is the
  * distance from the focus along the `angle` axis (CSS gradient degrees: 0 puts the far side up).
+ * `auto` keeps that axis square to the content's rows while the camera tilts, so the row in focus is
+ * equally sharp from end to end and only the rows above and below it blur.
  */
 export function computeLensAtTime(timeline, t, renderWidth, renderHeight, cameraState) {
   const lens = timeline.camera.lens;
@@ -786,7 +789,8 @@ export function computeLensAtTime(timeline, t, renderWidth, renderHeight, camera
   const blur = (lens.blur ?? DEFAULT_LENS_BLUR) * tiltFactor;
   const band = lens.band ?? DEFAULT_LENS_BAND;
   const nearBlur = blur * Math.max(MIN_LENS_NEAR, lens.near ?? DEFAULT_LENS_NEAR);
-  const angle = lens.angle ?? DEFAULT_LENS_ANGLE;
+  const axis = lens.angle ?? DEFAULT_LENS_ANGLE;
+  const angle = axis === 'auto' ? cameraRowAngle(cameraState.sample) : axis;
 
   const focus = sampleLensFocus(timeline, t);
   const point = projectViewportToRender(focus.x, focus.y, timeline, t, renderWidth, renderHeight, cameraState);
