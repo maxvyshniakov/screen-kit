@@ -23,6 +23,7 @@ import { COMPOSITION_ID } from './remotion/Root.mjs';
 import { resolveChromiumExecutable } from './internal/chromium.mjs';
 import { assertPathInsideDir, moveFileAtomic, sha256 } from './internal/fs-paths.mjs';
 import { runRemotion } from './internal/remotion-retry.mjs';
+import { muxAudioIntoVideo, renderTimelineSoundtrack } from './audio-mix.mjs';
 
 const exec = promisify(execFile);
 
@@ -825,10 +826,143 @@ async function withRemotionSession(
   }
 }
 
+const RENDER_AUDIO_BITRATE = '256k';
+
+/** `demo.mp4` -> `demo.silent.mp4`: where `keepSilent` leaves the picture without its sound. */
+function silentVideoPath(file) {
+  const ext = extname(file);
+  return `${file.slice(0, file.length - ext.length)}.silent${ext}`;
+}
+
+/**
+ * `probeVideo` for a file whose video stream was copied from a known picture: packets are counted instead of decoding
+ * every frame, which would take most of the time of a rescore.
+ */
+async function probeCopiedVideo(file) {
+  const { stdout } = await exec(
+    'ffprobe',
+    ['-v', 'error', '-count_packets', '-show_streams', '-show_format', '-of', 'json', file],
+    { maxBuffer: 5e6 }
+  );
+  const { streams = [], format } = JSON.parse(stdout);
+  const stream = streams.find((entry) => entry.codec_type === 'video');
+  if (!stream) throw Error(`${file}: no video stream`);
+  const [frames, seconds] = String(stream.avg_frame_rate).split('/').map(Number);
+  return {
+    width: stream.width,
+    height: stream.height,
+    frames: Number(stream.nb_read_packets),
+    duration: Number(format.duration ?? stream.duration),
+    fps: frames / seconds,
+    codec: stream.codec_name,
+    audio: streams.some((entry) => entry.codec_type === 'audio'),
+    colorPrimaries: stream.color_primaries ?? null,
+    colorTransfer: stream.color_transfer ?? null,
+    colorSpace: stream.color_space ?? null,
+    colorRange: stream.color_range ?? null,
+  };
+}
+
+async function describeVideoOutput(measuredFile, info, { id, role, format, file, loop }) {
+  if (!info.frames || !(info.duration > 0)) {
+    throw Error(`Empty video for ${id} (${format})`);
+  }
+  const bytes = await readFile(measuredFile);
+  return {
+    id,
+    role,
+    format,
+    file,
+    codec: info.codec,
+    width: info.width,
+    height: info.height,
+    frames: info.frames,
+    duration: info.duration,
+    fps: info.fps,
+    audio: info.audio,
+    colorSpace: info.colorSpace,
+    colorPrimaries: info.colorPrimaries,
+    colorTransfer: info.colorTransfer,
+    colorRange: info.colorRange,
+    loop,
+    bytes: bytes.length,
+    sha256: sha256(bytes),
+  };
+}
+
+/**
+ * Put a new soundtrack on an already rendered picture (`rescore.video`, normally the `.silent` file
+ * `keepSilent` left): the video stream is copied, so nothing is rendered again.
+ */
+async function rescoreTimelineVideo({ timeline, timelineFile, baseDir, rescore, cwd, cueRenderer, signal, scratchDir }) {
+  const { video, out, timbre, cues, gain, seed } = rescore;
+  if (!video || !out) throw Error('rescore requires video and out');
+  const root = cwd ?? process.cwd();
+  const videoFile = resolve(root, video);
+  const outFile = resolve(root, out);
+  if (videoFile === outFile) throw Error('rescore.out must differ from rescore.video: the silent picture is the source to keep');
+  const format = extname(outFile).toLowerCase().slice(1);
+  if (format !== 'mp4' && format !== 'webm') throw Error('rescore.out must be an .mp4 or .webm file');
+  assertValidTimeline(timeline);
+  await access(videoFile);
+
+  const scratchBase = scratchDir ? resolve(scratchDir) : tmpdir();
+  await mkdir(scratchBase, { recursive: true });
+  const tempDir = await mkdtemp(join(scratchBase, 'screen-kit-rescore-'));
+  try {
+    const soundtrack = await renderTimelineSoundtrack({
+      timeline,
+      baseDir,
+      outputFile: join(tempDir, 'soundtrack.wav'),
+      timbre,
+      cues,
+      gain,
+      seed,
+      cueRenderer,
+      signal,
+    });
+    if (!soundtrack) throw Error('Nothing to rescore: the timeline has no audio.cues and no audio.tracks');
+    const tempFile = join(tempDir, `rescored.${format}`);
+    await muxAudioIntoVideo({
+      videoFile,
+      audioFile: soundtrack.file,
+      outFile: tempFile,
+      audioBitrate: RENDER_AUDIO_BITRATE,
+      signal,
+    });
+    const record = await describeVideoOutput(tempFile, await probeCopiedVideo(tempFile), {
+      id: basename(outFile, extname(outFile)),
+      role: 'video',
+      format,
+      file: outFile,
+      loop: false,
+    });
+    signal?.throwIfAborted();
+    await moveFileAtomic(tempFile, outFile);
+    return {
+      renderer: 'remotion-4',
+      ...(timelineFile ? { timelineFile } : {}),
+      mode: 'file',
+      outDir: dirname(outFile),
+      rescoredFrom: videoFile,
+      ...(soundtrack.timbre ? { timbre: soundtrack.timbre } : {}),
+      outputs: [record],
+    };
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
 /**
  * Headlessly render a validated `timeline.json` (or timeline object) and its referenced take media
  * via Remotion 4 into `web-loop`, `youtube-master`, or explicit output targets.
  * Cleans up all temporary bundle, staged media, browser, and intermediate render files in `finally`.
+ *
+ * The picture always renders silent; the sound of `audio.tracks` and `audio.cues` is made once and
+ * muxed into each video without encoding the picture again. `timbre` overrides `audio.timbre`.
+ * - `keepSilent: true` also leaves `<output>.silent.<ext>` beside each video, as `silentFile` in its record.
+ * - `rescore: { video, out, timbre?, cues?, gain?, seed? }` renders nothing: it puts the timeline's
+ *   sound on that picture and writes `out`.
  */
 export async function renderTimeline({
   timeline: timelineInput,
@@ -846,8 +980,24 @@ export async function renderTimeline({
   signal,
   supervisor,
   scratchDir,
+  timbre,
+  keepSilent = false,
+  rescore,
+  cueRenderer,
 } = {}) {
   const { timeline, timelineFile, baseDir } = await loadTimelineInput(timelineInput, cwd);
+  if (rescore) {
+    return rescoreTimelineVideo({
+      timeline,
+      timelineFile,
+      baseDir,
+      rescore: { ...rescore, timbre: rescore.timbre ?? timbre },
+      cwd,
+      cueRenderer,
+      signal,
+      scratchDir,
+    });
+  }
   const plan = resolveRenderTargets({
     timeline,
     outDir,
@@ -858,11 +1008,18 @@ export async function renderTimeline({
     fps,
     colorSpace,
   });
+  const hasVideo = plan.targets.some((target) => target.kind === 'video');
+  if (keepSilent) {
+    const outputs = new Set(plan.targets.map((target) => target.file));
+    const clash = plan.targets.find((target) => target.kind === 'video' && outputs.has(silentVideoPath(target.file)));
+    if (clash) throw Error(`keepSilent would overwrite another output: ${silentVideoPath(clash.file)}`);
+  }
 
   return withRemotionSession(
     {
       prefix: 'screen-kit-remotion-',
-      variants: [['default', timeline]],
+      // The picture needs no sound: tracks are read by the soundtrack step, not staged for Remotion.
+      variants: [['default', { ...timeline, audio: { ...timeline.audio, tracks: [] } }]],
       baseDir,
       browserExecutable,
       logLevel,
@@ -881,7 +1038,17 @@ export async function renderTimeline({
       throwIfAborted,
       remotion,
     }) => {
-      const hasAudio = stagedTimeline.audio.tracks.length > 0;
+      // Before the picture, so a missing track or a bad cue fails at once and not after a long render.
+      const soundtrack = hasVideo
+        ? await renderTimelineSoundtrack({
+            timeline,
+            baseDir,
+            outputFile: join(tempOutputsDir, 'soundtrack.wav'),
+            timbre,
+            cueRenderer,
+            signal,
+          })
+        : null;
       const stagedOutputs = [];
       const p3FfmpegOverride = buildDisplayP3FfmpegOverride();
 
@@ -980,7 +1147,7 @@ export async function renderTimeline({
             crf,
             pixelFormat: 'yuv420p',
             colorSpace: 'bt709',
-            muted: !hasAudio,
+            muted: true,
             outputLocation: tempFile,
             puppeteerInstance: browser,
             ...(isP3
@@ -1001,35 +1168,37 @@ export async function renderTimeline({
             await tagMp4DisplayP3Cicp(tempFile, target.codec, signal);
           }
 
-          const info = await probeVideo(tempFile);
+          let info = await probeVideo(tempFile);
           if (!info.frames || !(info.duration > 0)) {
             throw Error(`Remotion produced an empty video for ${target.id} (${target.format})`);
           }
-          const bytes = await readFile(tempFile);
-          stagedOutputs.push({
-            tempFile,
-            destination: target.file,
-            record: {
-              id: target.id,
-              role: target.role,
-              format: target.format,
-              file: target.file,
-              codec: info.codec,
-              width: info.width,
-              height: info.height,
-              frames: info.frames,
-              duration: info.duration,
-              fps: info.fps,
-              audio: info.audio,
-              colorSpace: info.colorSpace,
-              colorPrimaries: info.colorPrimaries,
-              colorTransfer: info.colorTransfer,
-              colorRange: info.colorRange,
-              loop: target.loop,
-              bytes: bytes.length,
-              sha256: sha256(bytes),
-            },
-          });
+          let finishedFile = tempFile;
+          if (soundtrack) {
+            finishedFile = join(tempOutputsDir, `${target.id}-${target.role}-${randomUUID()}-mixed.${target.format}`);
+            await muxAudioIntoVideo({
+              videoFile: tempFile,
+              audioFile: soundtrack.file,
+              outFile: finishedFile,
+              audioBitrate: RENDER_AUDIO_BITRATE,
+              signal,
+            });
+            const { frames } = info;
+            info = await probeCopiedVideo(finishedFile);
+            if (info.frames !== frames) {
+              throw Error(`Adding sound changed the frame count of ${target.id} (${target.format}): ${frames} to ${info.frames}`);
+            }
+          }
+          const record = await describeVideoOutput(finishedFile, info, target);
+          if (keepSilent) {
+            const silentFile = silentVideoPath(target.file);
+            assertPathInsideDir(silentFile, plan.outDir, 'silent render output file');
+            // Without a soundtrack the output is the silent picture itself, so it is moved once and copied once.
+            const silentTemp = soundtrack ? tempFile : `${tempFile}.silent`;
+            if (!soundtrack) await copyFile(tempFile, silentTemp);
+            stagedOutputs.push({ tempFile: silentTemp, destination: silentFile });
+            record.silentFile = silentFile;
+          }
+          stagedOutputs.push({ tempFile: finishedFile, destination: target.file, record });
         }
       }
 
@@ -1038,7 +1207,7 @@ export async function renderTimeline({
       const renderedOutputs = [];
       for (const item of stagedOutputs) {
         await moveFileAtomic(item.tempFile, item.destination);
-        renderedOutputs.push(item.record);
+        if (item.record) renderedOutputs.push(item.record);
       }
 
       return {

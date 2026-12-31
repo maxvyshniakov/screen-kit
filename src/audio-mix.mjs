@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { resolveChromiumExecutable } from './internal/chromium.mjs';
 import { EXTERNAL_MEDIA_RE, fileExists, resolveLocalPath, sha256 } from './internal/fs-paths.mjs';
 import { postGoogleGenAiJson } from './internal/google-genai.mjs';
 import { isFiniteNumber, isNonEmptyString, isObject, round } from './internal/values.mjs';
@@ -43,9 +45,30 @@ export const DEFAULT_SFX_CLICK_VOLUME = 0.28;
 export const DEFAULT_SFX_KEY_VOLUME = 0.22;
 export const DEFAULT_MIX_SAMPLE_RATE = 48000;
 
+export const RUIDO_TIMBRES = ['wood', 'glass', 'synth'];
+export const RUIDO_CUES = [
+  'tap', 'type', 'select', 'toggle', 'open', 'close', 'success', 'warning', 'error', 'notify', 'loading',
+];
+export const RUIDO_EMPHASES = ['subtle', 'normal', 'strong'];
+export const DEFAULT_RUIDO_TIMBRE = 'wood';
+export const DEFAULT_RUIDO_SEED = 1337;
+/**
+ * Linear gain of the cue stem (+8 dB), measured with ruido 0.2.4: a subtle `success` peaks near -8 dBFS and the
+ * loudest cue at normal emphasis near -4. Fixed, never derived from the mix, so one loud cue cannot duck the others.
+ */
+export const DEFAULT_RUIDO_STEM_GAIN = 2.5;
+/** Id of the track `mixTimelineAudio` attaches: its file already holds the narration, music and cues. */
+export const AUDIO_MIX_TRACK_ID = 'audio-mix';
+
+const RUIDO_BUNDLE = fileURLToPath(new URL('./vendor/ruido/ruido.iife.js', import.meta.url));
+const RUIDO_CEILING = 0.98;
+// Below this a sample counts as silence when a cue's onset is looked for (-66 dBFS).
+const RUIDO_ONSET_THRESHOLD = 0.0005;
+const SILENCE_DB = -180;
+
 const EPS = 1e-6;
 
-async function decodeToPcm16StereoWav(inputFile, outputFile, sampleRate = DEFAULT_MIX_SAMPLE_RATE) {
+async function decodeToPcm16StereoWav(inputFile, outputFile, sampleRate = DEFAULT_MIX_SAMPLE_RATE, signal) {
   await exec(
     'ffmpeg',
     [
@@ -64,7 +87,7 @@ async function decodeToPcm16StereoWav(inputFile, outputFile, sampleRate = DEFAUL
       'pcm_s16le',
       outputFile,
     ],
-    { timeout: 60000, maxBuffer: 10e6 }
+    { timeout: 60000, maxBuffer: 10e6, ...(signal ? { signal } : {}) }
   );
 }
 
@@ -167,8 +190,10 @@ export async function generateUiSfx({
 }
 
 /**
- * Collect UI SFX trigger events strictly from `timeline.overlays.ripples` and
- * `timeline.overlays.keystrokes` timestamps within `[0, duration)`.
+ * Collect UI SFX trigger events within `[0, duration)`: the semantic cues (`cues`, else
+ * `timeline.audio.cues`) as `kind: 'cue'` events when there are any, otherwise the timestamps of
+ * `timeline.overlays.ripples` and `timeline.overlays.keystrokes`. An explicit empty `cues` ignores
+ * the timeline's own cues.
  */
 export function collectUiSfxEvents(
   timeline,
@@ -178,8 +203,17 @@ export function collectUiSfxEvents(
     clickVolume = DEFAULT_SFX_CLICK_VOLUME,
     keystrokeVolume = DEFAULT_SFX_KEY_VOLUME,
     duration,
+    cues,
   } = {}
 ) {
+  const semanticCues = cues ?? timeline?.audio?.cues;
+  if (Array.isArray(semanticCues) && semanticCues.length > 0) {
+    const cueLimit = duration ?? timeline?.take?.duration ?? Infinity;
+    return semanticCues
+      .filter((cue) => !isFiniteNumber(cue?.t) || cue.t < cueLimit)
+      .map((cue) => ({ ...cue, kind: 'cue', variant: cue?.cue }))
+      .sort((a, b) => a.t - b.t);
+  }
   if (!isObject(timeline)) return [];
   const maxDuration = isFiniteNumber(duration)
     ? duration
@@ -286,6 +320,217 @@ async function renderSfxStemWav({
   const wavBuffer = encodePcm16Wav(pcmBytes, { sampleRate, channels: 2, bitsPerSample: 16 });
   await writeFile(outputFile, wavBuffer);
   return outputFile;
+}
+
+/** Runs in the page: replaces `Math.random`, ruido's only source of variation, with mulberry32. */
+function seedPageRandom(seed) {
+  let state = seed >>> 0;
+  Math.random = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Runs in the page: makes every sum of audio signals exact to the last bit. Chromium adds the inputs of a node in no
+ * fixed order, and three or more floats added in another order round differently. So each input after the first joins
+ * through a gain node of its own, and no node ever adds more than two signals: that sum is the same either way round.
+ */
+function fixPageSummingOrder() {
+  const connect = AudioNode.prototype.connect;
+  const lastJoint = new WeakMap();
+  AudioNode.prototype.connect = function connectInPairs(target, ...ports) {
+    if (!(target instanceof AudioNode) || ports.length > 0) return connect.call(this, target, ...ports);
+    const joint = new GainNode(target.context);
+    connect.call(joint, lastJoint.get(target) ?? target);
+    connect.call(this, joint);
+    lastJoint.set(target, joint);
+    return target;
+  };
+}
+
+/** Runs in the page: one cue as base64 Float32 PCM per channel. */
+async function renderCueInPage({ cue, timbre, options }) {
+  const buffer = await window.ruido.renderToBuffer(cue, { theme: window.ruido[timbre], ...options });
+  const encode = (channel) => {
+    const data = buffer.getChannelData(Math.min(channel, buffer.numberOfChannels - 1));
+    const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
+  };
+  return { left: encode(0), right: encode(1) };
+}
+
+function decodeFloat32(base64) {
+  // Copied out of the pooled Buffer: a Float32Array needs a 4-byte aligned offset.
+  return new Float32Array(new Uint8Array(Buffer.from(base64, 'base64')).buffer);
+}
+
+/** The default `cueRenderer`: the vendored ruido bundle in a headless Chromium of its own. */
+async function renderCuesInChromium({ cues, timbre, sampleRate, seed, executablePath, signal }) {
+  signal?.throwIfAborted();
+  const { chromium } = await import('playwright-core');
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: resolveChromiumExecutable({ playwrightChromium: chromium, executablePath }),
+    // The caller owns SIGINT, as in every other launch of this package.
+    handleSIGINT: false,
+  });
+  const onAbort = () => void browser.close().catch(() => {});
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    signal?.throwIfAborted();
+    const page = await browser.newPage();
+    await page.addScriptTag({ path: RUIDO_BUNDLE });
+    await page.evaluate(seedPageRandom, seed);
+    await page.evaluate(fixPageSummingOrder);
+    const rendered = [];
+    // One at a time: cues draw from one random sequence, so their order decides how each one sounds.
+    for (const { cue, emphasis, pitch, pan, volume } of cues) {
+      const pcm = await page.evaluate(renderCueInPage, {
+        cue,
+        timbre,
+        options: { emphasis, sampleRate, pitch, pan, volume },
+      });
+      rendered.push({ left: decodeFloat32(pcm.left), right: decodeFloat32(pcm.right) });
+    }
+    return rendered;
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    await browser.close();
+  }
+}
+
+function assertRuidoTimbre(timbre) {
+  if (!RUIDO_TIMBRES.includes(timbre)) {
+    throw Error(`timbre must be one of ${RUIDO_TIMBRES.join(', ')} (received ${String(timbre)})`);
+  }
+}
+
+function normalizeRuidoCue(cue, index) {
+  const label = `cues[${index}]`;
+  if (!isObject(cue)) throw Error(`${label} must be an object`);
+  if (!isFiniteNumber(cue.t) || cue.t < 0) throw Error(`${label}.t must be a non-negative number of seconds`);
+  if (!RUIDO_CUES.includes(cue.cue)) {
+    throw Error(`${label}.cue must be one of ${RUIDO_CUES.join(', ')} (received ${String(cue.cue)})`);
+  }
+  const emphasis = cue.emphasis ?? 'subtle';
+  if (!RUIDO_EMPHASES.includes(emphasis)) {
+    throw Error(`${label}.emphasis must be one of ${RUIDO_EMPHASES.join(', ')} (received ${String(emphasis)})`);
+  }
+  const normalized = { t: cue.t, cue: cue.cue, emphasis };
+  for (const key of ['pitch', 'pan', 'volume']) {
+    if (cue[key] === undefined) continue;
+    if (!isFiniteNumber(cue[key])) throw Error(`${label}.${key} must be a finite number`);
+    normalized[key] = cue[key];
+  }
+  return normalized;
+}
+
+const amplitudeToDb = (amplitude) => (amplitude > 0 ? Math.max(SILENCE_DB, round(20 * Math.log10(amplitude), 2)) : SILENCE_DB);
+
+/**
+ * Synthesize semantic UI cues (`{ t, cue, emphasis?, pitch?, pan?, volume? }`) with the vendored ruido
+ * library into one 16-bit stereo WAV exactly `duration` seconds long. Each cue is added at sample
+ * `Math.round(t * sampleRate)` at a fixed `gain`: the level of a cue never depends on the others.
+ * Equal input and `seed` give an equal file, byte for byte, on one machine and Chromium. Cues at or after `duration` are left out.
+ *
+ * `cuesReport` levels are those in the stem, after `gain`; `onsetMs` is how long after `t` the cue
+ * becomes audible, `null` for a silent one. `cueRenderer` replaces Chromium: it takes
+ * `{ cues, timbre, sampleRate, seed, executablePath, signal }` and returns `{ left, right }`
+ * Float32Arrays per cue.
+ */
+export async function renderRuidoCuesToWav({
+  cues,
+  duration,
+  timbre = DEFAULT_RUIDO_TIMBRE,
+  sampleRate = DEFAULT_MIX_SAMPLE_RATE,
+  gain = DEFAULT_RUIDO_STEM_GAIN,
+  seed = DEFAULT_RUIDO_SEED,
+  outputFile,
+  cueRenderer = renderCuesInChromium,
+  executablePath,
+  signal,
+} = {}) {
+  if (!Array.isArray(cues)) throw Error('renderRuidoCuesToWav requires a cues array');
+  if (!isFiniteNumber(duration) || duration <= 0) {
+    throw Error('renderRuidoCuesToWav requires a positive finite duration');
+  }
+  if (!isNonEmptyString(outputFile)) throw Error('renderRuidoCuesToWav requires an outputFile path');
+  if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 192000) {
+    throw Error('sampleRate must be an integer between 8000 and 192000');
+  }
+  if (!isFiniteNumber(gain) || gain < 0) throw Error('gain must be a non-negative finite number');
+  if (!Number.isInteger(seed)) throw Error('seed must be an integer');
+  assertRuidoTimbre(timbre);
+
+  const audible = cues
+    .map(normalizeRuidoCue)
+    .filter((cue) => cue.t < duration)
+    .sort((a, b) => a.t - b.t);
+  const rendered = audible.length > 0
+    ? await cueRenderer({ cues: audible, timbre, sampleRate, seed, executablePath, signal })
+    : [];
+  if (rendered.length !== audible.length) {
+    throw Error(`cueRenderer returned ${rendered.length} buffers for ${audible.length} cues`);
+  }
+
+  const totalFrames = Math.max(1, Math.round(duration * sampleRate));
+  const mix = new Float32Array(totalFrames * 2);
+  const cuesReport = audible.map((cue, index) => {
+    const { left, right } = rendered[index];
+    const startFrame = Math.round(cue.t * sampleRate);
+    let peak = 0;
+    let onset = -1;
+    for (let f = 0; f < left.length; f += 1) {
+      const level = Math.max(Math.abs(left[f]), Math.abs(right[f]));
+      if (level > peak) peak = level;
+      if (onset < 0 && level > RUIDO_ONSET_THRESHOLD) onset = f;
+      if (startFrame + f < totalFrames) {
+        mix[(startFrame + f) * 2] += left[f] * gain;
+        mix[(startFrame + f) * 2 + 1] += right[f] * gain;
+      }
+    }
+    return {
+      t: cue.t,
+      cue: cue.cue,
+      emphasis: cue.emphasis,
+      seconds: round(left.length / sampleRate, 4),
+      onsetMs: onset < 0 ? null : round((onset / sampleRate) * 1000, 2),
+      peakDb: amplitudeToDb(peak * gain),
+    };
+  });
+
+  let mixPeak = 0;
+  const pcmBytes = Buffer.alloc(totalFrames * 4);
+  for (let i = 0; i < mix.length; i += 1) {
+    const clamped = Math.max(-RUIDO_CEILING, Math.min(RUIDO_CEILING, mix[i]));
+    mixPeak = Math.max(mixPeak, Math.abs(clamped));
+    pcmBytes.writeInt16LE(Math.round(clamped * 32767), i * 2);
+  }
+  const file = resolve(outputFile);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, encodePcm16Wav(pcmBytes, { sampleRate, channels: 2, bitsPerSample: 16 }));
+
+  return {
+    file,
+    duration: round(totalFrames / sampleRate, 4),
+    sampleRate,
+    channels: 2,
+    timbre,
+    cueCount: audible.length,
+    cuesReport,
+    peakDb: amplitudeToDb(mixPeak),
+  };
 }
 
 /**
@@ -941,6 +1186,7 @@ async function buildNarrationStemWav({
   narrationVolume = 1,
   outputFile,
   scratchDir,
+  signal,
 }) {
   const totalFrames = Math.max(1, Math.round(duration * sampleRate));
   const mix = new Float32Array(totalFrames * 2);
@@ -949,9 +1195,9 @@ async function buildNarrationStemWav({
   for (let i = 0; i < tracks.length; i += 1) {
     const track = tracks[i];
     if (!isObject(track) || !isNonEmptyString(track.src)) continue;
-    const srcFile = resolveLocalPath(track.src, baseDir);
+    const srcFile = EXTERNAL_MEDIA_RE.test(track.src) ? track.src : resolveLocalPath(track.src, baseDir);
     const decodedWav = join(scratchDir, `narr-decoded-${i}-${randomUUID().slice(0, 8)}.wav`);
-    await decodeToPcm16StereoWav(srcFile, decodedWav, sampleRate);
+    await decodeToPcm16StereoWav(srcFile, decodedWav, sampleRate, signal);
     const sampleData = extractPcm16SamplesStereo(await readFile(decodedWav));
 
     const startSec = isFiniteNumber(track.start) ? Math.max(0, track.start) : 0;
@@ -993,14 +1239,28 @@ async function buildNarrationStemWav({
   return { file: outputFile, segments };
 }
 
+/** Length of the picture in seconds, read from the container without decoding a frame. */
+async function probePictureDuration(videoFile) {
+  const { stdout } = await exec('ffprobe', [
+    '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=duration:format=duration', '-of', 'json', videoFile,
+  ]);
+  const { streams, format } = JSON.parse(stdout);
+  if (!streams?.length) throw Error(`${videoFile}: no video stream`);
+  const duration = Number(streams[0].duration ?? format?.duration);
+  if (!(duration > 0)) throw Error(`${videoFile}: unknown video duration`);
+  return duration;
+}
+
 /**
- * Mux a mixed stereo audio file into a video file without re-encoding video frames (`-c:v copy -c:a aac`).
+ * Mux a mixed stereo audio file into a video file without re-encoding video frames (`-c:v copy -c:a aac`,
+ * Opus for WebM). Every video frame is kept: audio is padded or cut to the length of the picture.
  */
 export async function muxAudioIntoVideo({
   videoFile,
   audioFile,
   outFile,
   audioBitrate = '192k',
+  signal,
 } = {}) {
   if (!isNonEmptyString(videoFile) || !isNonEmptyString(audioFile) || !isNonEmptyString(outFile)) {
     throw Error('muxAudioIntoVideo requires videoFile, audioFile, and outFile');
@@ -1011,6 +1271,7 @@ export async function muxAudioIntoVideo({
   await mkdir(dirname(resolvedOut), { recursive: true });
 
   const ext = extname(resolvedOut).toLowerCase();
+  const videoDuration = await probePictureDuration(resolvedVideo);
   const audioCodecArgs =
     ext === '.webm'
       ? ['-c:a', 'libopus', '-b:a', audioBitrate]
@@ -1033,11 +1294,13 @@ export async function muxAudioIntoVideo({
       '1:a:0',
       '-c:v',
       'copy',
+      '-af',
+      `apad,atrim=end=${round(videoDuration, 6)}`,
       ...audioCodecArgs,
-      '-shortest',
+      ...(ext === '.webm' ? [] : ['-movflags', '+faststart']),
       resolvedOut,
     ],
-    { timeout: 120000, maxBuffer: 10e6 }
+    { timeout: 120000, maxBuffer: 10e6, ...(signal ? { signal } : {}) }
   );
 
   const audioInfo = await probeAudio(resolvedOut);
@@ -1047,6 +1310,117 @@ export async function muxAudioIntoVideo({
     audioFile: resolvedAudio,
     audio: audioInfo,
   };
+}
+
+/**
+ * Render the sound of a timeline as authored into one stereo WAV: every `audio.tracks` entry at its
+ * `start` and `volume`, plus the semantic cues. Unlike `mixTimelineAudio` it neither calibrates music
+ * nor ducks it. Returns `null` when the timeline has neither tracks nor cues.
+ *
+ * A track attached by `mixTimelineAudio` already contains the cues, so they are not added again, and
+ * asking for another `timbre` or other `cues` on top of it is an error.
+ */
+export async function renderTimelineSoundtrack({
+  timeline,
+  outputFile,
+  baseDir = process.cwd(),
+  cues,
+  timbre,
+  gain,
+  seed,
+  sampleRate = DEFAULT_MIX_SAMPLE_RATE,
+  cueRenderer,
+  executablePath,
+  signal,
+} = {}) {
+  assertValidTimeline(timeline);
+  if (!isNonEmptyString(outputFile)) throw Error('renderTimelineSoundtrack requires an outputFile path');
+  if (timbre !== undefined) assertRuidoTimbre(timbre);
+  const { tracks } = timeline.audio;
+  const { duration } = timeline.take;
+  const alreadyMixed = tracks.some((track) => track.id === AUDIO_MIX_TRACK_ID);
+  if (alreadyMixed && (timbre !== undefined || cues !== undefined)) {
+    throw Error(
+      `timeline.audio already holds a finished mix (track "${AUDIO_MIX_TRACK_ID}"): change its cues or timbre from the timeline it was mixed from`
+    );
+  }
+  const activeCues = alreadyMixed ? [] : (cues ?? timeline.audio.cues ?? []);
+  if (tracks.length === 0 && activeCues.length === 0) return null;
+
+  for (const [i, track] of tracks.entries()) {
+    if (EXTERNAL_MEDIA_RE.test(track.src)) continue;
+    const file = resolveLocalPath(track.src, baseDir);
+    if (!(await fileExists(file))) {
+      throw Error(`timeline.audio.tracks[${i}].src not found or unreadable (${file})`);
+    }
+  }
+
+  const scratchDir = await mkdtemp(join(tmpdir(), 'screen-kit-soundtrack-'));
+  try {
+    const stems = [];
+    if (tracks.length > 0) {
+      const { file } = await buildNarrationStemWav({
+        tracks,
+        baseDir,
+        duration,
+        sampleRate,
+        outputFile: join(scratchDir, 'tracks.wav'),
+        scratchDir,
+        signal,
+      });
+      stems.push(file);
+    }
+    let ruido = null;
+    if (activeCues.length > 0) {
+      ruido = await renderRuidoCuesToWav({
+        cues: activeCues,
+        duration,
+        timbre: timbre ?? timeline.audio.timbre,
+        gain,
+        seed,
+        sampleRate,
+        outputFile: join(scratchDir, 'cues.wav'),
+        cueRenderer,
+        executablePath,
+        signal,
+      });
+      stems.push(ruido.file);
+    }
+
+    const file = resolve(outputFile);
+    await mkdir(dirname(file), { recursive: true });
+    if (stems.length === 1) {
+      await copyFile(stems[0], file);
+    } else {
+      await exec(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-y',
+          ...stems.flatMap((stem) => ['-i', stem]),
+          '-filter_complex',
+          `amix=inputs=${stems.length}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.98:level=false:attack=5:release=50:latency=1[mixout]`,
+          '-map',
+          '[mixout]',
+          '-c:a',
+          'pcm_s16le',
+          file,
+        ],
+        { timeout: 60000, maxBuffer: 10e6, ...(signal ? { signal } : {}) }
+      );
+    }
+    return {
+      file,
+      duration: round(duration, 4),
+      sampleRate,
+      trackCount: tracks.length,
+      ...(ruido ? { timbre: ruido.timbre, cueCount: ruido.cueCount, cuesReport: ruido.cuesReport } : {}),
+    };
+  } finally {
+    await rm(scratchDir, { recursive: true, force: true });
+  }
 }
 
 function findSilentGapWindow(speechWindows, duration, attack, release, fadeIn, fadeOut) {
@@ -1074,16 +1448,24 @@ function findSilentGapWindow(speechWindows, duration, attack, release, fadeIn, f
 }
 
 /**
- * Mix narration tracks, background music (local file or opt-in Google Lyria bed), and procedural
- * UI SFX (`overlays.ripples` + `overlays.keystrokes`) with automatic voice ducking and `ebur128`
+ * Mix narration tracks, background music (local file or opt-in Google Lyria bed), and UI SFX with automatic voice ducking and `ebur128`
  * loudness verification, attaching the resulting stereo track cleanly to `timeline.audio.tracks`
  * (and optionally muxing into MP4).
+ *
+ * UI SFX are the semantic cues (`cues`, else `timeline.audio.cues`) rendered by ruido, whether or not
+ * `sfx` is set. Without cues, `sfx: true` places procedural clicks and keys at `overlays.ripples` and
+ * `overlays.keystrokes`. `cues: []` ignores the timeline's own cues.
  */
 export async function mixTimelineAudio({
   timeline: timelineInput,
   duration: durationOverride,
   music,
   sfx = false,
+  cues,
+  timbre,
+  seed,
+  cueRenderer,
+  executablePath,
   narrationTracks: explicitNarrationTracks,
   speechWindows: explicitSpeechWindows,
   outFile,
@@ -1183,15 +1565,34 @@ export async function mixTimelineAudio({
       narrationSegments = narrationStem.segments;
     }
 
-    // 2. Resolve UI SFX events & stem (strictly at overlays.ripples & overlays.keystrokes)
+    // 2. Resolve UI SFX events & stem (semantic cues, else overlays.ripples & overlays.keystrokes)
     const sfxConfig = sfx === true ? { enabled: true } : isObject(sfx) ? sfx : { enabled: false };
     const sfxEnabled = sfx === true || (isObject(sfx) && sfx.enabled !== false);
     let sfxEvents = [];
     let sfxAssets = null;
     let sfxStemFile = null;
+    let ruido = null;
+    const activeCues = cues ?? timeline?.audio?.cues ?? [];
+    const activeTimbre = timbre ?? timeline?.audio?.timbre ?? DEFAULT_RUIDO_TIMBRE;
+    const stemVolume = isFiniteNumber(sfxConfig.volume) ? sfxConfig.volume * sfxVolume : sfxVolume;
 
-    if (sfxEnabled && timeline) {
+    if (activeCues.length > 0) {
+      sfxEvents = collectUiSfxEvents(timeline, { cues: activeCues, duration });
+      sfxStemFile = join(stemsOutDir, 'sfx-stem.wav');
+      ruido = await renderRuidoCuesToWav({
+        cues: activeCues,
+        duration,
+        timbre: activeTimbre,
+        sampleRate,
+        gain: DEFAULT_RUIDO_STEM_GAIN * stemVolume,
+        seed,
+        outputFile: sfxStemFile,
+        cueRenderer,
+        executablePath,
+      });
+    } else if (sfxEnabled && timeline) {
       sfxEvents = collectUiSfxEvents(timeline, {
+        cues: [],
         clicks: sfxConfig.clicks !== false,
         keystrokes: sfxConfig.keystrokes !== false,
         ...(isFiniteNumber(sfxConfig.clickVolume) ? { clickVolume: sfxConfig.clickVolume } : {}),
@@ -1232,7 +1633,7 @@ export async function mixTimelineAudio({
           sfxFiles: sfxAssets.files,
           duration,
           sampleRate,
-          masterVolume: isFiniteNumber(sfxConfig.volume) ? sfxConfig.volume * sfxVolume : sfxVolume,
+          masterVolume: stemVolume,
           outputFile: sfxStemFile,
           scratchDir,
         });
@@ -1468,7 +1869,7 @@ export async function mixTimelineAudio({
           '-i',
           activeStemFiles[0],
           '-af',
-          `aresample=${sampleRate},aformat=sample_fmts=fltp:channel_layouts=stereo,alimiter=limit=0.89125:level=false:attack=5:release=50,atrim=0:${duration},asetpts=PTS-STARTPTS`,
+          `aresample=${sampleRate},aformat=sample_fmts=fltp:channel_layouts=stereo,alimiter=limit=0.89125:level=false:attack=5:release=50:latency=1,atrim=0:${duration},asetpts=PTS-STARTPTS`,
           ...codecArgs,
           resolvedOutFile,
         ],
@@ -1481,7 +1882,7 @@ export async function mixTimelineAudio({
         inputArgs.push('-i', stemPath);
         labels.push(`[${idx}:a]`);
       });
-      const filterGraph = `${labels.join('')}amix=inputs=${activeStemFiles.length}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.89125:level=false:attack=5:release=50,atrim=0:${duration},asetpts=PTS-STARTPTS[mixout]`;
+      const filterGraph = `${labels.join('')}amix=inputs=${activeStemFiles.length}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.89125:level=false:attack=5:release=50:latency=1,atrim=0:${duration},asetpts=PTS-STARTPTS[mixout]`;
 
       await exec(
         'ffmpeg',
@@ -1555,9 +1956,11 @@ export async function mixTimelineAudio({
       // overflow; use kind='sfx' for SFX-only mixes.
       const trackKind = hasContinuousProgram ? 'master' : 'sfx';
       updatedTimeline.audio = {
+        // Kept for review: what the mixed file is expected to sound like, and when.
+        ...(ruido ? { cues: structuredClone(activeCues), timbre: activeTimbre } : {}),
         tracks: [
           {
-            id: 'audio-mix',
+            id: AUDIO_MIX_TRACK_ID,
             kind: trackKind,
             src: trackSrc,
             start: 0,
@@ -1593,11 +1996,14 @@ export async function mixTimelineAudio({
       ducking: duckingReport,
       music: musicDetails,
       sfx: {
-        enabled: sfxEnabled,
+        enabled: sfxEnabled || Boolean(ruido),
         count: sfxEvents.length,
         clicks: sfxEvents.filter((e) => e.kind === 'click').length,
         keystrokes: sfxEvents.filter((e) => e.kind === 'keystroke').length,
         events: sfxEvents,
+        ...(ruido
+          ? { cues: ruido.cueCount, timbre: ruido.timbre, cuesReport: ruido.cuesReport, peakDb: ruido.peakDb }
+          : {}),
         ...(sfxAssets ? { files: sfxAssets.files } : {}),
         ...(keepStems && resolvedOutDir && sfxStemFile ? { stemFile: sfxStemFile } : {}),
       },
